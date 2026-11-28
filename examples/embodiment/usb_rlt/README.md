@@ -8,6 +8,7 @@ End-to-end closed-loop USB plug-and-return manipulation (`lift -> insert -> with
 - `stage1/`: Stage 1B official RLinf Joint RLT (`use_rlt=True, rlt_alpha=1.0`) Hydra config, training launcher, DCP-to-full-weights exporter, and `z_rl` representation probe.
 - `stage2/`: Pure robot-only contact proprioception and Jacobian utilities (`robot_contact_utils.py`), tri-stereo `SpatialSoftmax` + `z_rl` residual RLPD trainer (`P4` insertion and `P7` holder return), wide-brightness demo buffer collectors, and lightweight `P5 + P6 + P10 + P11` transit residual trainer.
 - `eval/`: Non-privileged proprioceptive phase switcher (`eval_v2_fast.py`) and unified closed-loop evaluator (`eval_full_cycle_pi05_rlt.py`) with velocity-lookahead single-finger limit protection, depth-gated rim-unjam retry, and motor-torque Jacobian admittance compliance.
+- `wide/`: Zero-depth, SE(2)-invariant wide-tabletop upgrade (`wide_rgb_localizer.py`, `wide_coarse_transit.py`, `wide_relative_switcher.py`, `wide_se2_local_skill.py`, `train_wide_se2_skill.py`, `eval_wide_cycle.py`) covering full reachable tabletop placement (`≤ 205 mm` including left-right swaps, `±45°` yaw) with `0.475M` total learned fp32 parameters and zero `π0.5`.
 
 ## Unified Deployment Architecture
 
@@ -51,3 +52,25 @@ All closed-loop results below are measured in MuJoCo 4.0 pure-friction simulatio
 1. **`--inhand-rand` helps `P7` (`+13.9%` to `96.2%`) but degrades `P4`**: `P7` runs after `P4+P5` contact where genuine in-hand slip exists and the holder slot is wide (`±2 mm`), whereas `P4` follows a clean vertical grasp (`<0.5 mm` slip) into a `±0.3 mm` metal socket. Removing `--inhand-rand` on `P4` cut auxiliary geometry error by `3.3x` and lifted unseen `P4` to `87/91 (95.6%, safety=0)`.
 2. **Phase-local `M=1` flow-matching seed alignment (`step_seed = 7317 + phase_step`)**: Matching live phase-entry noise seeds to offline Stage 2 training closed a `-12%` offline-to-live `P4` gap immediately (`insert` rose to `94.0%–97.3%` live across `val50b` and `blind37`).
 3. **Single-finger velocity lookahead (`fq_slam_guard`) + depth-gated rim-unjam (`p4_above_rim`)**: Predicting 1-step empty-air finger slams (`fq_min_vel < -0.0005` and `fq_min_now + fq_min_vel < 0.00010`) eliminated `Finger joint limit safety guard` completely (`0/171` across `val34`, `val50a`, `val50b`, and `blind37`), while restricting `P4` rim-unjam to `p4_entry_z - tcp_z < 0.015` eliminated upward yanks after seating (`0/37` insertion force stops on `blind37`).
+
+## Wide Tabletop Random Placement Upgrade (`wide/`)
+
+Direct reuse of frozen `P4-V8a`/`P7-V8` after coarse positioning drops to `0/8` beyond `~20–25 mm` / `±15°` due to four SE(2)-breaking modalities (`front`/`left_wrist` fixed views, absolute `q_right`/`rotvec`, world-anchored `π0.5` `z_rl`, and world-frame `act6`). The `wide/` stack replaces them with a strictly tool-frame SE(2)-invariant pipeline while leaving the frozen `π0.5 + RLT` baseline untouched:
+
+- **Two-stage zero-depth RGB localization (`wide_rgb_localizer.py`)**: Stage A monocular `front` RGB ray-plane projection + Stage B `right_wrist` sub-millimeter refinement (`0.152 mm` median / `0.399 mm` max on socket; `0.430 mm` median / `0.849 mm` max on holder across 48 wide dev scenes).
+- **World-free transit & relative switching (`wide_coarse_transit.py`, `wide_relative_switcher.py`)**: Robot-only URDF FK/Jacobian bounded-TRF IK with ray-preserving uniform `dq` scaling, exact tilted tabletop height `table_z_at(x, y)`, and zero hardcoded tabletop XY boxes.
+- **Tool-frame SE(2) local skills (`wide_se2_local_skill.py`, `train_wide_se2_skill.py`)**: Wrist-aligned compliant Cartesian-IK `P1/P2` + wrist-only `WristSE2Actor` for `P4` and `P7` (`237,255` fp32 params each = **`0.475M` total**, zero `π0.5`, trained on 400 strictly disjoint wide scenes).
+
+### One-Shot Sealed Wide-Tabletop (80) & `blind37` (37) Results (`eval_wide_cycle.py`)
+
+All 117 episodes verified with `teacher_planner_used = 0/117`, `attachment_active = 0/117`, `fg = 0/117`, and `0/117` robot/inter-arm/`25 N` safety stops:
+
+| Split / Tier | Scenes | Lift | Insert | Withdraw | Return | Release+Home | Full 6-Event | `fg` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sealed/tier0` (`±10 mm, ±5°`) | 15 | 15/15 | 15/15 | 15/15 | 14/15 | 14/15 | **14/15 (93.3%)** | 0/15 |
+| `sealed/tier1` (`±35 mm, ±15°`) | 20 | 17/20 | 17/17 | 17/17 | 17/17 | 17/17 | **17/20 (85.0%)** | 0/20 |
+| `sealed/tier2` (`≤ 205 mm, ±30°`, 15 swapped) | 30 | 28/30 | 26/28 | 26/26 | 24/26 | 24/24 | **24/30 (80.0%)** | 0/30 |
+| `sealed/tier3` (`±45°`, 7 swapped) | 15 | 14/15 | 14/14 | 14/14 | 14/14 | 14/14 | **14/15 (93.3%)** | 0/15 |
+| **Overall Sealed Wide (80 scenes)** | **80** | **74/80** | **72/74** | **72/72** | **69/72** | **69/69** | **69/80 (86.2%)** | **0/80** |
+| — *Tier 2+3 Left-Right Swapped* | 22 | 21/22 | 20/21 | 20/20 | 20/20 | 20/20 | **20/22 (90.9%)** | 0/22 |
+| **`blind37` Regression (wide stack)** | **37** | **36/37** | **35/36** | **34/35** | **34/34** | **33/34** | **33/37 (89.2%)** | **0/37** |
