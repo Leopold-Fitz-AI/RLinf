@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from .wide_types import TransitStatus, Z_TABLE_TOP, table_z_at
+try:
+    from .wide_types import TransitStatus, Z_TABLE_TOP, table_z_at
+except ImportError:
+    from wide_types import TransitStatus, Z_TABLE_TOP, table_z_at
 
 
 def compute_fq_slam_guard(
@@ -29,7 +32,11 @@ def compute_fq_slam_guard(
     """
     fq_min_now = float(np.min(fq_margin))
     fq_min_vel = fq_min_now - float(prev_fq_min)
-    fq_slam_guard = (fq_min_vel < -0.0005) and ((fq_min_now + fq_min_vel) < 0.00010)
+    fq_slam_guard = (
+        (fq_min_now < 0.00065)
+        and (fq_min_vel < -0.0005)
+        and ((fq_min_now + fq_min_vel) < 0.00010)
+    )
     return fq_slam_guard, fq_min_now
 
 
@@ -109,6 +116,7 @@ class WideRelativeSwitcher:
         # Finger guard & retry state
         self.grasp_retries: int = 0
         self.empty_grasp_events: int = 0
+        self.empty_grasp_streak: int = 0
         self.retract_steps: int = 0
         self.retract_q_target: np.ndarray | None = None
         self.open_lift_steps: int = 0
@@ -193,10 +201,14 @@ class WideRelativeSwitcher:
         if self.retract_steps > 0:
             self.retract_steps -= 1
             tgt = self.retract_q_target if self.retract_q_target is not None else q_cur
+            diff_r = tgt - q_cur
+            max_dr = float(np.max(np.abs(diff_r)))
+            step_r = diff_r * min(1.0, 0.016 / max(max_dr, 1e-9))
             cmd = np.zeros(8, dtype=np.float32)
-            cmd[:7] = q_cur + np.clip(tgt - q_cur, -0.015, 0.015)
+            cmd[:7] = q_cur + step_r
             cmd[7] = 0.0
-            if self.retract_steps == 0:
+            if max_dr < 0.015 or self.retract_steps == 0:
+                self.retract_steps = 0
                 self.phase = 1
                 self.settle_steps = 0
                 self.phase_entry_tcp = np.asarray(raw14[:3], dtype=np.float64).copy()
@@ -212,16 +224,24 @@ class WideRelativeSwitcher:
                 )
             return self.phase, cmd, True, False
 
-        # Empty-grasp abort BEFORE PolicyExecutor's lower - 0.00015 guard
-        if (
+        # Empty-grasp abort BEFORE PolicyExecutor's lower - 0.00015 guard.
+        # Require 3 consecutive steps (or severe <0.05 mm margin) so a 1-step force-mode
+        # engagement bounce does not abort a valid grasp while clamp_gripper_command guards per-step.
+        empty_now = (
             self.phase in (1, 2)
             and grip >= 0.65
-            and ((fq_sum < 0.00085 and fq_min < 0.00025) or fq_min < 0.00012)
-        ):
+            and ((fq_sum < 0.00080 and fq_min < 0.00022) or fq_min < 0.00010)
+        )
+        if empty_now:
+            self.empty_grasp_streak += 1
+        else:
+            self.empty_grasp_streak = 0
+        if empty_now and (self.empty_grasp_streak >= 3 or fq_min < 0.00004):
+            self.empty_grasp_streak = 0
             self.empty_grasp_events += 1
             if self.grasp_retries < self.max_grasp_retries:
                 self.grasp_retries += 1
-                self.retract_steps = 30
+                self.retract_steps = 60
                 self.retract_q_target = (
                     self.p1_entry_q.copy() if self.p1_entry_q is not None else q_cur.copy()
                 )

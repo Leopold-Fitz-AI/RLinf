@@ -15,24 +15,43 @@ from __future__ import annotations
 
 import mujoco
 import numpy as np
+from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation, Slerp
 
-from .wide_relative_switcher import clamp_gripper_command
-from .wide_types import (
-    TABLE_BOX_HALF_EXTENTS,
-    TABLE_BOX_POS,
-    TABLE_ROT,
-    TABLE_X_MIN,
-    Z_CLEAR_ABOVE_PLUG,
-    Z_HOLDER_INSPECT,
-    Z_SOCKET_INSPECT,
-    Z_SOCKET_TRANSIT,
-    Z_STAGING_HIGH,
-    TargetEstimate2D,
-    TransitPlan,
-    TransitStatus,
-    target_rotation_from_yaw,
-)
+try:
+    from .wide_relative_switcher import clamp_gripper_command
+    from .wide_types import (
+        TABLE_BOX_HALF_EXTENTS,
+        TABLE_BOX_POS,
+        TABLE_ROT,
+        TABLE_X_MIN,
+        Z_CLEAR_ABOVE_PLUG,
+        Z_HOLDER_INSPECT,
+        Z_SOCKET_INSPECT,
+        Z_SOCKET_TRANSIT,
+        Z_STAGING_HIGH,
+        TargetEstimate2D,
+        TransitPlan,
+        TransitStatus,
+        target_rotation_from_yaw,
+    )
+except ImportError:
+    from wide_relative_switcher import clamp_gripper_command
+    from wide_types import (
+        TABLE_BOX_HALF_EXTENTS,
+        TABLE_BOX_POS,
+        TABLE_ROT,
+        TABLE_X_MIN,
+        Z_CLEAR_ABOVE_PLUG,
+        Z_HOLDER_INSPECT,
+        Z_SOCKET_INSPECT,
+        Z_SOCKET_TRANSIT,
+        Z_STAGING_HIGH,
+        TargetEstimate2D,
+        TransitPlan,
+        TransitStatus,
+        target_rotation_from_yaw,
+    )
 
 # Strict whitelist of robot body prefixes (excludes world, usb_holder, socket, plug).
 _ROBOT_BODY_PREFIXES = (
@@ -420,6 +439,40 @@ class RobotOnlyKinematics:
 
         candidates.sort(key=lambda item: item[0])
         _, best_q, best_info = candidates[0]
+
+        # Active-set bounded TRF polish when a joint hits its box bound (e.g. wrist_yaw near +1.60):
+        # exact box-constrained TRF redistributes the residual across the remaining free DoFs.
+        if best_info["pos_err_m"] > 0.0005 or best_info["rot_err_rad"] > np.deg2rad(0.4):
+            lo_b = self._ik_lo.copy()
+            hi_b = self._ik_hi.copy()
+            p_goal = np.asarray(p_tgt, dtype=np.float64)
+            R_goal = np.asarray(R_tgt, dtype=np.float64)
+
+            def _trf_res(q_vec: np.ndarray) -> np.ndarray:
+                pc, Rc = self.fk(q_vec)
+                dp = (pc - p_goal) * 1000.0
+                dr = Rotation.from_matrix(R_goal @ Rc.T).as_rotvec() * 200.0
+                return np.concatenate([dp, dr])
+
+            for seed_trf in (best_q, _DEFAULT_IK_SEEDS[2], _DEFAULT_IK_SEEDS[3]):
+                x0 = np.clip(seed_trf, lo_b + 1e-4, hi_b - 1e-4)
+                fit = least_squares(_trf_res, x0, bounds=(lo_b, hi_b), max_nfev=80, ftol=1e-8, xtol=1e-8)
+                q_t = fit.x
+                pc, Rc = self.fk(q_t)
+                ep_t = float(np.linalg.norm(pc - p_goal))
+                er_t = float(np.linalg.norm(Rotation.from_matrix(R_goal @ Rc.T).as_rotvec()))
+                ok_t, clr_t = self.check_config_safety(
+                    q_t,
+                    min_interarm_m=min_interarm_m,
+                    min_self_m=min_self_m,
+                    min_table_m=min_table_m,
+                )
+                if ok_t and (ep_t + er_t * 0.1) < (best_info["pos_err_m"] + best_info["rot_err_rad"] * 0.1):
+                    best_q = q_t
+                    best_info = dict(pos_err_m=ep_t, rot_err_rad=er_t, safe=1.0, **clr_t)
+                    if ep_t <= 0.0003 and er_t <= np.deg2rad(0.2):
+                        break
+
         return best_q, best_info
 
 
@@ -1045,7 +1098,9 @@ class WideCoarseTransit:
                 and pos_err <= max(arrive_pos_tol_m, 0.0035)
                 and rot_err <= max(arrive_rot_tol_rad, np.deg2rad(1.8))
             )
-            arrived = at_final_wp and (pose_ok or settled_fallback)
+            # If the arm physically reached plan.target_q to < 0.004 rad, never spin forever
+            exact_joint_reached = q_err <= 0.004 and pos_err <= 0.010 and rot_err <= np.deg2rad(3.0)
+            arrived = at_final_wp and (pose_ok or settled_fallback or exact_joint_reached)
         else:
             arrived = at_final_wp and (q_err <= arrive_q_tol_rad)
 
@@ -1111,8 +1166,14 @@ def step_axial_z_jacobian(
         N_exact = np.eye(7) - np.linalg.pinv(J, rcond=1e-4) @ J
         dq = dq + 0.15 * (N_exact @ push)
 
-    dq = np.clip(dq, -max_dq_rad, max_dq_rad)
-    qt_new = np.clip(qc + np.clip((qt + dq) - qc, -q_clamp_rad, q_clamp_rad), kin.lo + 0.002, kin.hi - 0.002)
+    max_abs = float(np.max(np.abs(dq)))
+    if max_abs > float(max_dq_rad):
+        dq = dq * (float(max_dq_rad) / max_abs)
+    diff = (qt + dq) - qc
+    max_diff = float(np.max(np.abs(diff)))
+    if max_diff > float(q_clamp_rad):
+        diff = diff * (float(q_clamp_rad) / max_diff)
+    qt_new = np.clip(qc + diff, kin.lo + 0.002, kin.hi - 0.002)
     cmd = np.zeros(8, dtype=np.float32)
     cmd[:7] = qt_new.astype(np.float32)
     cmd[7] = clamp_gripper_command(grip_cmd, fq_margin, fq_slam_guard)
