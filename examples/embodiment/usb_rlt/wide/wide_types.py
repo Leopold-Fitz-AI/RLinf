@@ -1,0 +1,177 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Shared robot-only types, workstation constants, and module contracts for wide placement."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+# Fixed physical workstation table geometry (robot base frame, meters).
+# Constant across all random tabletop placements; zero object/socket/holder pose.
+TABLE_BOX_POS: np.ndarray = np.array(
+    [0.61578359973315044, -0.010508039244378133, 0.78921131364973629], dtype=np.float64
+)
+TABLE_BOX_QUAT_WXYZ: np.ndarray = np.array(
+    [0.99981297521467827, -0.00014544175780621012, -0.0083323527242279861, -0.017451800398446606],
+    dtype=np.float64,
+)
+TABLE_BOX_HALF_EXTENTS: np.ndarray = np.array(
+    [0.30000002682209, 0.60000002384186, 0.01579087967993], dtype=np.float64
+)
+TABLE_ROT: np.ndarray = Rotation.from_quat(
+    [TABLE_BOX_QUAT_WXYZ[1], TABLE_BOX_QUAT_WXYZ[2], TABLE_BOX_QUAT_WXYZ[3], TABLE_BOX_QUAT_WXYZ[0]]
+).as_matrix().astype(np.float64)
+TABLE_NORMAL: np.ndarray = TABLE_ROT[:, 2].copy()
+TABLE_TOP_CENTER: np.ndarray = TABLE_BOX_POS + TABLE_BOX_HALF_EXTENTS[2] * TABLE_NORMAL
+
+Z_TABLE_TOP: float = float(TABLE_TOP_CENTER[2])
+TABLE_X_MIN: float = 0.3158
+TABLE_X_MAX: float = 0.9158
+TABLE_Y_MIN: float = -0.6105
+TABLE_Y_MAX: float = 0.5895
+
+
+def table_z_at(x: float | np.ndarray, y: float | np.ndarray) -> float | np.ndarray:
+    """Return static tilted workbench top-surface height Z [m] at world (x, y)."""
+    z = TABLE_TOP_CENTER[2] - (
+        TABLE_NORMAL[0] * (x - TABLE_TOP_CENTER[0]) + TABLE_NORMAL[1] * (y - TABLE_TOP_CENTER[1])
+    ) / TABLE_NORMAL[2]
+    return float(z) if np.isscalar(x) and np.isscalar(y) else z
+
+# Physical clearance heights above table for collision-free transit and overhead inspection.
+# Note: plug_h81_stub top sits at 0.8801 m, while finger collision bottoms sit at tcp_z + 0.0277 m,
+# so z_inspect = 0.875 m gives +22.6 mm finger-bottom clearance above the upright plug.
+Z_PLUG_TOP_MAX: float = 0.8801
+Z_HOLDER_INSPECT: float = 0.875
+Z_HOLDER_HOVER: float = 0.832
+Z_SOCKET_TRANSIT: float = 0.865
+Z_SOCKET_INSPECT: float = 0.865
+Z_SOCKET_MOUTH_HOVER: float = 0.828
+Z_CLEAR_ABOVE_PLUG: float = 0.885
+Z_STAGING_HIGH: float = 0.920
+
+# Canonical downward wide-grasp tool orientation (matches demo rotvec ~ [0.04, pi, 0]):
+#   tool +X = -X_world (Dex1-1 finger pinch axis)
+#   tool +Y = +Y_world (wrist camera mounted at +62.5 mm along +Y_tool)
+#   tool +Z = -Z_world (insertion axis pointing straight downward)
+R_TOOL_NOM: np.ndarray = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
+
+
+def target_rotation_from_yaw(
+    yaw_rad: float,
+    base_rotation: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build world-frame downward tool rotation matrix for a tabletop target yaw.
+
+    Args:
+        yaw_rad: Target yaw rotation about +Z_world in radians relative to canonical pose.
+        base_rotation: Optional 3x3 canonical downward tool rotation (defaults to ``R_TOOL_NOM``).
+
+    Returns:
+        3x3 rotation matrix ``Rz(yaw_rad) @ base_rotation``.
+    """
+    base = R_TOOL_NOM if base_rotation is None else np.asarray(base_rotation, dtype=np.float64)
+    return (Rotation.from_euler("z", float(yaw_rad), degrees=False).as_matrix() @ base).astype(np.float64)
+
+
+@dataclass(frozen=True)
+class TargetEstimate2D:
+    """Zero-privilege tabletop pose estimate from pure RGB perception + robot FK."""
+
+    xy_m: tuple[float, float]
+    yaw_rad: float
+    confidence: float
+    stage: Literal["coarse_front", "fine_wrist"]
+    holder_center_xy_m: tuple[float, float] | None = None
+    occupied_slot_idx: int | None = None
+    reproj_err_px: float = 0.0
+
+    def as_xyz(self, z_m: float) -> np.ndarray:
+        """Return 3D world-frame target point at height ``z_m``."""
+        return np.array([float(self.xy_m[0]), float(self.xy_m[1]), float(z_m)], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class TransitStatus:
+    """Real-time progress and robot-only clearance status of a coarse transit plan."""
+
+    active: bool = False
+    arrived: bool = False
+    pos_err_m: float = float("inf")
+    rot_err_rad: float = float("inf")
+    joint_err_rad: float = float("inf")
+    min_interarm_m: float = float("inf")
+    waypoint_idx: int = 0
+    num_waypoints: int = 0
+    reason: str = ""
+
+
+@dataclass
+class TransitPlan:
+    """Collision-free, inter-arm-safe joint-space waypoint plan for right-arm transit."""
+
+    waypoints_q: list[np.ndarray]
+    description: str
+    max_dq_rad: float = 0.026
+    hold_usb: bool = False
+    target_pos_m: np.ndarray | None = None
+    target_R: np.ndarray | None = None
+    target_q: np.ndarray | None = None
+    min_planned_interarm_m: float = float("inf")
+    min_planned_self_m: float = float("inf")
+    wp_idx: int = 0
+    step_count: int = 0
+    metadata: dict = field(default_factory=dict)
+
+
+class WideLocalizerProtocol(Protocol):
+    """Interface implemented by ``wide_rgb_localizer.py`` (strictly RGB + robot FK)."""
+
+    def localize_coarse_front(
+        self,
+        task,
+        obs: dict,
+    ) -> tuple[TargetEstimate2D, TargetEstimate2D]:
+        """Stage A: Return ``(holder_plug_est, socket_est)`` from front RGB + robot FK."""
+        ...
+
+    def refine_overhead_wrist(
+        self,
+        task,
+        obs: dict,
+        target_kind: Literal["holder", "socket"],
+        coarse_est: TargetEstimate2D,
+    ) -> TargetEstimate2D:
+        """Stage B: Refine overhead target estimate from wrist RGB + robot FK."""
+        ...
+
+
+class LocalSkillProtocol(Protocol):
+    """Uniform interface for local contact/vision precision phases (P1/P2, P4, P7)."""
+
+    def reset_phase(
+        self,
+        phase: int,
+        obs: dict,
+        task,
+        target_est: TargetEstimate2D | None = None,
+    ) -> None:
+        """Reset phase-local buffers when entering a local manipulation phase."""
+        ...
+
+    def compute_action(
+        self,
+        phase: int,
+        step: int,
+        obs: dict,
+        task,
+        fq_margin: np.ndarray,
+        fq_slam_guard: bool,
+        target_est: TargetEstimate2D | None = None,
+    ) -> np.ndarray:
+        """Return bounded 8D robot action ``[q_right(7), grip(1)]``."""
+        ...
