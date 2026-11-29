@@ -101,6 +101,33 @@ def estimate_tool_wrench(
     return wrench_tool, float(np.linalg.norm(f_tool))
 
 
+def estimate_tool_wrench_damped(
+    kin: RobotOnlyKinematics,
+    task,
+    q_cur: np.ndarray,
+    R_tool: np.ndarray,
+    tau_entry: np.ndarray,
+    tau_g_entry: np.ndarray,
+    *,
+    damping: float = 0.05,
+) -> tuple[np.ndarray, float]:
+    """Estimate gravity-compensated damped 6D tool-frame wrench from robot torques + URDF J.
+
+    Subtracts configuration-dependent URDF gravity shift ``tau_g(q_cur) - tau_g(q_entry)``
+    and uses damped least squares so near-singular arm postures never amplify free-air
+    gravity changes into phantom contact forces.
+    """
+    tau_cur = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64)
+    dtau = (tau_cur - kin.gravity_torque(q_cur)) - (tau_entry - tau_g_entry)
+    J = kin.jacobian(q_cur)
+    jjt = J @ J.T + (float(damping) ** 2) * np.eye(6, dtype=np.float64)
+    wrench_w = np.linalg.solve(jjt, J @ (-dtau))
+    f_tool = R_tool.T @ wrench_w[:3]
+    m_tool = R_tool.T @ wrench_w[3:]
+    wrench_tool = np.concatenate([f_tool, m_tool], axis=0)
+    return wrench_tool, float(np.linalg.norm(f_tool))
+
+
 def extract_se2_tool_proprio(
     kin: RobotOnlyKinematics,
     task,
@@ -824,6 +851,7 @@ class WideP1P2GraspController:
         self._q_tgt: np.ndarray | None = None
         self._q_hold: np.ndarray | None = None
         self._tau_free: np.ndarray | None = None
+        self._tau_g_free: np.ndarray | None = None
         self._xy_target: np.ndarray | None = None
         self._R_target: np.ndarray | None = None
         self._z_grasp_target: float = 0.7985
@@ -855,6 +883,7 @@ class WideP1P2GraspController:
         self._q_tgt = q_cur.copy()
         self._q_hold = q_cur.copy()
         self._tau_free = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+        self._tau_g_free = self.kin.gravity_torque(q_cur)
 
         if phase == 1:
             if target_est is not None:
@@ -908,12 +937,21 @@ class WideP1P2GraspController:
             self._lifting = False
 
     def _step_p1(self, q_cur: np.ndarray, task) -> np.ndarray:
-        assert self._q_tgt is not None and self._xy_target is not None and self._R_target is not None and self._tau_free is not None
+        assert (
+            self._q_tgt is not None
+            and self._xy_target is not None
+            and self._R_target is not None
+            and self._tau_free is not None
+            and self._tau_g_free is not None
+        )
         p_cur, R_cur = self.kin.fk(q_cur)
-        _, f_n = estimate_tool_wrench(self.kin, task, q_cur, R_cur, self._tau_free)
+        w_d, f_n = estimate_tool_wrench_damped(
+            self.kin, task, q_cur, R_cur, self._tau_free, self._tau_g_free, damping=0.05
+        )
+        contact_blocked = f_n > self.contact_force_guard_n or abs(float(w_d[2])) > 12.0
 
         if self._p1_waypoints:
-            if f_n > self.contact_force_guard_n:
+            if contact_blocked:
                 cmd = np.zeros(8, dtype=np.float32)
                 cmd[:7] = q_cur.astype(np.float32)
                 cmd[7] = 0.0
@@ -936,7 +974,7 @@ class WideP1P2GraspController:
         err_xy = self._xy_target - p_cur[:2]
         dx_xy = np.clip(0.35 * err_xy, -0.0008, 0.0008)
         err_z = self._z_grasp_target - float(p_cur[2])
-        dz = 0.0 if (f_n > self.contact_force_guard_n and err_z < 0.0) else float(np.clip(0.45 * err_z, -self.descend_step_m, self.descend_step_m))
+        dz = 0.0 if (contact_blocked and err_z < 0.0) else float(np.clip(0.45 * err_z, -self.descend_step_m, self.descend_step_m))
         drot = np.clip(0.30 * Rotation.from_matrix(self._R_target @ R_cur.T).as_rotvec(), -0.015, 0.015)
 
         dx_w = np.array([dx_xy[0], dx_xy[1], dz, drot[0], drot[1], drot[2]], dtype=np.float64)
@@ -954,12 +992,14 @@ class WideP1P2GraspController:
             N_exact = np.eye(7) - np.linalg.pinv(J, rcond=1e-4) @ J
             dq = dq + 0.15 * (N_exact @ push)
 
-        dq = np.clip(dq, -0.018, 0.018)
-        self._q_tgt = np.clip(
-            q_cur + np.clip((self._q_tgt + dq) - q_cur, -0.020, 0.020),
-            self.kin.lo + 0.002,
-            self.kin.hi - 0.002,
-        )
+        max_dq = float(np.max(np.abs(dq)))
+        if max_dq > 0.018:
+            dq = dq * (0.018 / max_dq)
+        diff_t = (self._q_tgt + dq) - q_cur
+        max_dt = float(np.max(np.abs(diff_t)))
+        if max_dt > 0.020:
+            diff_t = diff_t * (0.020 / max_dt)
+        self._q_tgt = np.clip(q_cur + diff_t, self.kin.lo + 0.002, self.kin.hi - 0.002)
         cmd = np.zeros(8, dtype=np.float32)
         cmd[:7] = self._q_tgt.astype(np.float32)
         cmd[7] = 0.0

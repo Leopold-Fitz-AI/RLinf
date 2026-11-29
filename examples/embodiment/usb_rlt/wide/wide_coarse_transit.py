@@ -245,6 +245,17 @@ class RobotOnlyKinematics:
             self._kd.site_xmat[self._rtool].reshape(3, 3).copy(),
         )
 
+    def gravity_torque(self, q7: np.ndarray) -> np.ndarray:
+        """Compute robot-only URDF static gravity torque ``tau_g(q7)`` via ``mj_rne``."""
+        self._set_q(q7)
+        self._kd.qvel[:] = 0.0
+        self._kd.qacc[:] = 0.0
+        mujoco.mj_comPos(self._rm, self._kd)
+        mujoco.mj_crb(self._rm, self._kd)
+        tau = np.zeros(self._rm.nv, dtype=np.float64)
+        mujoco.mj_rne(self._rm, self._kd, 0, tau)
+        return tau[self._ad].copy()
+
     def jacobian(self, q7: np.ndarray) -> np.ndarray:
         """Compute exact 6x7 right-arm TCP Jacobian from robot-only URDF model."""
         self._set_q(q7)

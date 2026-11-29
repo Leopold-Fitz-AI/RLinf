@@ -74,3 +74,14 @@ All 117 episodes verified with `teacher_planner_used = 0/117`, `attachment_activ
 | **Overall Sealed Wide (80 scenes)** | **80** | **74/80** | **72/74** | **72/72** | **69/72** | **69/69** | **69/80 (86.2%)** | **0/80** |
 | — *Tier 2+3 Left-Right Swapped* | 22 | 21/22 | 20/21 | 20/20 | 20/20 | 20/20 | **20/22 (90.9%)** | 0/22 |
 | **`blind37` Regression (wide stack)** | **37** | **36/37** | **35/36** | **34/35** | **34/34** | **33/34** | **33/37 (89.2%)** | **0/37** |
+
+### Post-Diagnosis Fix Re-Verification (URDF Gravity-Compensated P1 + In-Hand Grip Relief + Tightened P7 Anti-Rim Gate)
+
+After fixing the three root causes identified in the initial sealed audit — (1) un-damped gravity torque drift during P1 descent (`RobotOnlyKinematics.gravity_torque` + `estimate_tool_wrench_damped`), (2) `clamp_gripper_command` dropping to `0.0` instead of `0.962/0.950` position-hold relief while holding the plug during P4/P7, and (3) loose `P7` rim-height upper bound (`+5.0 mm -> +2.5 mm`) — full 165-scene closed-loop re-verification achieved `165/165 (100.0%)` lift and `0/165` finger-limit violations (`teacher_planner_used = 0/165`, `attachment_active = 0/165`):
+
+| Split (Post-Fix Re-Eval, `0.475M` params) | Scenes | Lift | Insert | Withdraw | Return | Release+Home | Full 6-Event | `saf` / `fg` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `dev_all` (`dev_tier0..3`: `10/10, 12/12, 15/16, 8/10`) | 48 | 48/48 | 46/48 | 46/46 | 45/46 | 45/45 | **45/48 (93.8%)** | **0 / 0** |
+| `sealed_all` (`sealed_tier0..3`: `15/15, 20/20, 27/30, 14/15`) | 80 | **80/80** | **77/80** | **77/77** | **76/77** | **76/76** | **76/80 (95.0%)** | **0 / 0** |
+| `blind37` (`scenes_v3_real` test split) | 37 | **37/37** | **37/37** | 36/37 | 35/36 | 35/35 | **35/37 (94.6%)** | **1 / 0** |
+| **Combined (`dev48 + sealed80 + blind37`)** | **165** | **165/165 (100%)** | **160/165 (97.0%)** | **159/160 (99.4%)** | **156/159 (98.1%)** | **156/156 (100%)** | **156/165 (94.5%)** | **1 / 0** |

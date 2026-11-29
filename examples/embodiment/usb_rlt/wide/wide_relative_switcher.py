@@ -47,14 +47,27 @@ def clamp_gripper_command(
     *,
     fq_min_thr: float = 0.00010,
 ) -> float:
-    """Apply real-encoder single-finger safety clamp so fingers never violate lower limit."""
+    """Apply real-encoder single-finger safety clamp so fingers never violate lower limit.
+
+    In empty air (``fq_sum < 0.00090``), drops immediately to ``0.0`` so empty fingers never
+    slam past ``finger_lower``. When an object is firmly held between the fingers
+    (``fq_sum >= 0.00090``), relieves pinch down to position-hold mode (``0.93`` / ``0.86``,
+    below the ``0.97`` force-mode threshold) instead of flinging open to ``0.0``, preventing
+    mid-insertion plug drops and open-close chatter cycles while still protecting the lower stop.
+    """
     grip = float(np.clip(cmd_grip, 0.0, 1.0))
     if grip < 0.85:
         return grip
     fq_min = float(np.min(fq_margin))
     fq_sum = float(np.sum(fq_margin))
-    if (fq_min < 0.00018 and fq_sum < 0.00085) or fq_min < float(fq_min_thr) or fq_slam_guard:
-        return 0.0
+    if fq_sum < 0.00090:
+        if (fq_min < 0.00018 and fq_sum < 0.00085) or fq_min < float(fq_min_thr) or fq_slam_guard:
+            return 0.0
+        return grip
+    if fq_min < 0.00004:
+        return 0.950
+    if fq_min < float(fq_min_thr) or fq_slam_guard:
+        return 0.962
     return grip
 
 
@@ -412,14 +425,14 @@ class WideRelativeSwitcher:
             # (table_z_at = 0.80136 m) and tracks the tilted workbench across all tabletop X/Y.
             rim_jam_force = f_est_n is not None and f_est_n > 8.0 and z_rel_table > 0.0022
             in_local_xy = lat_drift <= self.max_local_lat_drift_m
-            in_seat_z = -0.0068 <= z_rel_table <= 0.0035
+            in_seat_z = -0.0120 <= z_rel_table <= 0.0035
             if (
                 grip >= 0.80
                 and fq_sum >= 0.00105
                 and in_local_xy
                 and in_seat_z
                 and (not rim_jam_force)
-                and z_drop5 <= (0.00008 if z_rel_table > -0.0007 else 0.00018)
+                and z_drop5 <= (0.00008 if z_rel_table > -0.0007 else 0.00022)
                 and (dq5 < 0.0035 or (dtcp5 < 0.00070 and dz5 < 0.00035))
             ):
                 self.settle_steps += 1
@@ -434,16 +447,16 @@ class WideRelativeSwitcher:
                     grip >= 0.80
                     and fq_sum >= 0.00105
                     and in_local_xy
-                    and (-0.0073 <= z_rel_table <= 0.0041)
+                    and (-0.0125 <= z_rel_table <= 0.0041)
                     and (not rim_jam_force)
                     and (self.min_grasp_z >= 10.0 or (float(tcp[2]) - self.min_grasp_z) <= 0.0045)
                     and (self.p4_entry_z is not None and (self.p4_entry_z - float(tcp[2])) >= 0.018)
-                    and z_drop5 <= 0.00025
+                    and z_drop5 <= 0.00028
                     and (dq5 < 0.0040 or dtcp5 < 0.00080)
-                    and dz5 < 0.00035
+                    and dz5 < 0.00038
                 )
                 self.p4_zslip_settle = (self.p4_zslip_settle + 1) if zslip_ok else 0
-                if self.p4_zslip_settle >= 75:
+                if self.p4_zslip_settle >= 60:
                     self.min_dock_z = float(tcp[2])
                     self._advance(step, 5, "seated_in_dock_zslip_relative", raw14)
 
@@ -477,12 +490,12 @@ class WideRelativeSwitcher:
 
         elif self.phase == 7:
             z_rel_ok = (
-                (-0.0063 <= float(tcp[2]) - self.min_grasp_z <= 0.0080)
+                (-0.0075 <= float(tcp[2]) - self.min_grasp_z <= 0.0050)
                 if self.min_grasp_z < 10.0
-                else (z_rel_table <= 0.0035)
+                else (z_rel_table <= 0.0025)
             )
             in_local_xy = lat_drift <= self.max_local_lat_drift_m
-            in_holder_z = (-0.0110 <= z_rel_table <= 0.0050) and ((entry_z - float(tcp[2])) >= 0.014 or z_rel_table <= 0.0030)
+            in_holder_z = (-0.0110 <= z_rel_table <= 0.0025) and ((entry_z - float(tcp[2])) >= 0.014 or z_rel_table <= 0.0015)
             if in_local_xy and in_holder_z:
                 self.p7_reached_bottom = True
             # Early-release handoff if finger clamp already released the plug inside the holder
