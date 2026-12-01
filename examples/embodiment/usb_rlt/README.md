@@ -97,3 +97,18 @@ Eliminating the four structural bottlenecks from first principles — (1) Stage 
 | `blind37` (`scenes_v3_real` test) | 37 | **37/37 (100.0%)** | **0 / 0** | `1332 / 1437` | `12.563 / 12.601 mm` | `0.050 / 0.245 mm` | `0.003 / 0.052 mm` | `0.113 / 0.279 mm` |
 | **ONE-SHOT `sealed_v2_80` (strictly untouched `830000..833999`, `--save-video`)** | **80** | **80/80 (100.0%)** | **0 / 0** | **`1347 / 1967`** | **`12.593 / 12.602 mm`** | **`0.040 / 0.199 mm`** | **`0.001 / 0.165 mm`** | **`0.125 / 0.353 mm`** |
 | **GRAND TOTAL (All 4 Splits)** | **245** | **245/245 (100.0%)** | **0 / 0** | **`1343 / 1967`** | **`12.563 / 12.602 mm`** | **`0.038 / 0.245 mm`** | **`0.001 / 0.260 mm`** | **`0.125 / 0.356 mm`** |
+
+### Table-Height (`±20 mm`) & Tilt (`±1.5°`) Calibration-Error Generalization (`6df3ba7b` + `be07c51d`, Zero Depth, Zero Retraining)
+
+To handle Sim-to-Real table-calibration errors without depth sensors or privileged table-pose reads (Red Line #7 verified via AST + line audit: `0` reads of `table`/`workbench` on `task.m`/`task.rm`/`task.d`/`task.rd`), Stage B was upgraded to 4-DoF `(x, y, z_table_m, yaw)` monocular pinhole CAD-scale localization (`wide_rgb_localizer.py`), and `z_table_m` is propagated across `RobotOnlyKinematics`, `WideCoarseTransit`, `WideP1P2GraspController`, `extract_se2_tool_proprio`, `WristSE2LocalSkill`, and `WideRelativeSwitcher` (still reusing the exact frozen `0.475M` `WristSE2Actor` checkpoints with zero retraining):
+
+| Split / Tier (Integrated `6df3ba7b` + `be07c51d`) | Scenes | Full 6-Event | `saf` / `fg` | `H \|z_err\|` (med / max) | `S \|z_err\|` (med / p95) | `dep_min` | `hdz_max` (pass) | Steps (med / max) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `dev_z_32` (`±5 / ±12 / ±20 mm` & `±15 mm ± 1.5°`) | 32 | **32/32 (100.0%)** | **0 / 0** | `0.490 / 1.653 mm` | `0.692 / 1.446 mm` | `12.550 mm` | `0.341 mm` | `1426 / 1825` |
+| **ONE-SHOT `sealed_z_80` — `ztier0_5mm` (`\|Δz\| ≤ 5 mm`)** | 20 | **19/20 (95.0%)** | **0 / 0** | `0.337 / 0.974 mm` | `0.529 / 1.299 mm` | `12.592 mm` | `0.220 mm` | `1419 / 3600` |
+| **ONE-SHOT `sealed_z_80` — `ztier1_12mm` (`5–12 mm`)** | 20 | **20/20 (100.0%)** | **0 / 0** | `0.557 / 1.398 mm` | `0.730 / 3.089 mm` | `12.224 mm` | `0.224 mm` | `1416 / 2015` |
+| **ONE-SHOT `sealed_z_80` — `ztier2_20mm` (`12–20 mm`)** | 20 | **20/20 (100.0%)** | **0 / 0** | `0.253 / 1.109 mm` | `0.319 / 1.778 mm` | `12.378 mm` | `0.264 mm` | `1499 / 2211` |
+| **ONE-SHOT `sealed_z_80` — `ztier3_z_plus_tilt` (`±15 mm, ±1.5°`)** | 20 | **20/20 (100.0%)** | **0 / 0** | `0.507 / 1.424 mm` | `0.643 / 1.842 mm` | `12.528 mm` | `0.256 mm` | `1397 / 1830` |
+| **ONE-SHOT `sealed_z_80` TOTAL (`840000..843019`, `--save-video`)** | **80** | **79/80 (98.8%)** | **0 / 0** | **`0.377 / 1.424 mm`** | **`0.574 / 1.985 mm`** | **`12.224 mm`** | **`0.264 mm`** | **`1428 / 2211`** |
+| Nominal `Δz=0` Regression (`dev48` + `sealed_v2_80` + `blind37`) | 165 | **165/165 (100.0%)** | **0 / 0** | `0.433 / 1.810 mm` | `0.693 / 1.695 mm` | `11.715 mm` | `1.136 mm` | `1395 / 2039` |
+| **COMBINED ALL 5 SPLITS (`277` scenes)** | **277** | **276/277 (99.6%)** | **0 / 0** | — | — | — | — | — |
