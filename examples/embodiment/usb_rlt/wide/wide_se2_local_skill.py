@@ -36,11 +36,11 @@ from scipy.spatial.transform import Rotation
 try:
     from .wide_coarse_transit import RobotOnlyKinematics, step_axial_z_jacobian
     from .wide_relative_switcher import clamp_gripper_command
-    from .wide_types import TargetEstimate2D, table_z_at, target_rotation_from_yaw
+    from .wide_types import TargetEstimate2D, table_z_at, target_rotation_from_yaw, tool_axial_axis
 except ImportError:
     from wide_coarse_transit import RobotOnlyKinematics, step_axial_z_jacobian
     from wide_relative_switcher import clamp_gripper_command
-    from wide_types import TargetEstimate2D, table_z_at, target_rotation_from_yaw
+    from wide_types import TargetEstimate2D, table_z_at, target_rotation_from_yaw, tool_axial_axis
 
 _ARM_ACT_SLICE = slice(24, 31)
 SE2_PROPRIO_DIM: int = 37
@@ -109,7 +109,7 @@ def estimate_tool_wrench_damped(
     tau_entry: np.ndarray,
     tau_g_entry: np.ndarray,
     *,
-    damping: float = 0.05,
+    damping: float = 0.04,
 ) -> tuple[np.ndarray, float]:
     """Estimate gravity-compensated damped 6D tool-frame wrench from robot torques + URDF J.
 
@@ -408,20 +408,28 @@ def tool_action_to_dq(
     dx_w[3:] = R_tool @ (a[3:] * float(scale_rot_rad))
 
     J = kin.jacobian(qc)
-    eff_damp = float(damping) if exact_nullspace else 0.02
+    sigma_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+    base_damp = float(damping) if exact_nullspace else 0.02
+    if sigma_min < 0.015:
+        t_sing = max(0.0, (0.015 - sigma_min) / 0.015)
+        eff_damp = max(base_damp, base_damp + 0.025 * t_sing)
+    else:
+        eff_damp = base_damp
     J_pinv = J.T @ np.linalg.inv(J @ J.T + (eff_damp ** 2) * np.eye(6))
     dq = J_pinv @ dx_w
 
     if exact_nullspace:
-        push = np.zeros(7, dtype=np.float64)
-        for k in range(7):
-            if (qc[k] - kin.lo[k]) < 0.12:
-                push[k] = 0.12 - (qc[k] - kin.lo[k])
-            elif (kin.hi[k] - qc[k]) < 0.12:
-                push[k] = -(0.12 - (kin.hi[k] - qc[k]))
-        if np.any(push != 0.0):
-            N_exact = np.eye(7) - np.linalg.pinv(J, rcond=1e-4) @ J
-            dq = dq + 0.15 * (N_exact @ push)
+        ns_scale = float(np.clip((sigma_min - 0.005) / 0.010, 0.0, 1.0))
+        if ns_scale > 0.0:
+            push = np.zeros(7, dtype=np.float64)
+            for k in range(7):
+                if (qc[k] - kin.lo[k]) < 0.12:
+                    push[k] = 0.12 - (qc[k] - kin.lo[k])
+                elif (kin.hi[k] - qc[k]) < 0.12:
+                    push[k] = -(0.12 - (kin.hi[k] - qc[k]))
+            if np.any(push != 0.0):
+                N_damp = np.eye(7) - J_pinv @ J
+                dq = dq + (0.15 * ns_scale) * (N_damp @ push)
 
     # Uniformly scale dq (never elementwise clip!) so near-singular postures preserve the
     # exact Cartesian motion direction instead of inverting coupled axes.
@@ -445,8 +453,19 @@ def step_tool_frame_action(
     enable_admittance: bool = True,
     admittance_force_n: float = 5.5,
     fq_min_thr: float = 0.00010,
+    tau_g_entry: np.ndarray | None = None,
+    wrench_damping: float = 0.04,
+    above_rim: bool = False,
+    above_rim_admittance_n: float = 2.8,
+    directional_admittance: bool = True,
+    enable_tactile_x_relief: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Advance persistent ``q_tgt`` by one substep with 5.5 N admittance and finger guard.
+    """Advance persistent ``q_tgt`` by one substep with damped admittance and finger guard.
+
+    When ``tau_g_entry`` is provided, uses gravity-compensated damped wrench estimation
+    (``estimate_tool_wrench_damped``), above-rim low-force cutoff with directional unload
+    (preserving ``-Z_tool`` retract while attenuating tangential rim drag), singularity-tightened
+    servo lag cap, and optional early tactile ``tool_X`` relief for held objects.
 
     Returns:
         Tuple ``(cmd8, new_q_tgt, f_est_n)``.
@@ -457,11 +476,68 @@ def step_tool_frame_action(
     q_cl = float(q_clamp_rad)
 
     _, R_tool = kin.fk(qc)
-    _, f_est_n = estimate_tool_wrench(kin, task, qc, R_tool, tau_entry)
-    if enable_admittance and f_est_n > float(admittance_force_n):
+    use_damped = tau_g_entry is not None
+    if use_damped:
+        wrench_tool, f_est_n = estimate_tool_wrench_damped(
+            kin, task, qc, R_tool, tau_entry, tau_g_entry, damping=wrench_damping
+        )
+    else:
+        wrench_tool, f_est_n = estimate_tool_wrench(kin, task, qc, R_tool, tau_entry)
+
+    J: np.ndarray | None = None
+    sigma_min: float | None = None
+    if use_damped or enable_tactile_x_relief:
+        J = kin.jacobian(qc)
+        sigma_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+
+    # Early tactile tool_X unloading for held objects before fq_min hits the hard guard floor.
+    if enable_tactile_x_relief and J is not None and sigma_min is not None and sigma_min > 0.015:
+        fq_sum = float(np.sum(fq_margin))
+        fq_min = float(np.min(fq_margin))
+        fq_asym = float(fq_margin[0] - fq_margin[1])
+        if fq_sum >= 0.00090 and fq_min < 0.00035 and abs(fq_asym) > 0.00008:
+            dx_tx = float(np.clip(-0.65 * fq_asym, -0.00028, 0.00028))
+            dx_relief = np.zeros(6, dtype=np.float64)
+            dx_relief[:3] = R_tool[:, 0] * dx_tx
+            J_pinv_r = J.T @ np.linalg.inv(J @ J.T + (0.012 ** 2) * np.eye(6))
+            dq_relief = J_pinv_r @ dx_relief
+            max_r = float(np.max(np.abs(dq_relief)))
+            if max_r > 0.008:
+                dq_relief = dq_relief * (0.008 / max_r)
+            dq_s = dq_s + dq_relief
+
+    eff_adm_n = float(above_rim_admittance_n) if (use_damped and above_rim) else float(admittance_force_n)
+    if enable_admittance and f_est_n > eff_adm_n:
         qt = qc + 0.80 * (qt - qc)
-        dq_s = np.zeros_like(dq_s)
         q_cl = min(q_cl, 0.0090)
+        if use_damped and directional_admittance and J is not None:
+            twist_w = J @ dq_s
+            dp_t = R_tool.T @ twist_w[:3]
+            dr_t = R_tool.T @ twist_w[3:]
+            if above_rim:
+                # Never block force-relieving -Z_tool retract; attenuate tangential rim drag.
+                dp_new = np.array([0.10 * dp_t[0], 0.10 * dp_t[1], min(float(dp_t[2]), 0.0)], dtype=np.float64)
+                dr_new = np.zeros(3, dtype=np.float64)
+            else:
+                # Below rim: remove force-increasing component (-f_tool) while preserving -Z_tool retract.
+                f_hat = wrench_tool[:3] / max(f_est_n, 1e-6)
+                proj = float(np.dot(dp_t, f_hat))
+                dp_new = dp_t - min(proj, 0.0) * f_hat
+                if dp_t[2] < 0.0:
+                    dp_new[2] = min(float(dp_new[2]), float(dp_t[2]))
+                dr_new = 0.25 * dr_t
+            dx_filt = np.concatenate([R_tool @ dp_new, R_tool @ dr_new], axis=0)
+            damp_a = 0.025 if (sigma_min is not None and sigma_min < 0.015) else 0.012
+            J_pinv_a = J.T @ np.linalg.inv(J @ J.T + (damp_a ** 2) * np.eye(6))
+            dq_s = J_pinv_a @ dx_filt
+            max_a = float(np.max(np.abs(dq_s)))
+            if max_a > 0.010:
+                dq_s = dq_s * (0.010 / max_a)
+        else:
+            dq_s = np.zeros_like(dq_s)
+
+    if sigma_min is not None and sigma_min < 0.015:
+        q_cl = min(q_cl, 0.010 + 0.012 * (sigma_min / 0.015))
 
     diff = (qt + dq_s) - qc
     max_diff = float(np.max(np.abs(diff)))
@@ -500,15 +576,43 @@ def load_wrist_se2_actor(ckpt_path: str | Path, device: torch.device) -> tuple[W
 class WristSE2LocalSkill:
     """Closed-loop deployment controller wrapping a trained ``WristSE2Actor`` for P4 or P7."""
 
+    # Y-first Nyquist-dense probes (re-center at anchor first, then 0.55 mm Y / 0.45 mm X,
+    # |off_y| <= 2.2 mm, |off_x| <= 0.9 mm).
     _RIM_SEARCH_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
-        (0.0000, 0.0013),
-        (0.0000, -0.0013),
-        (0.0008, 0.0011),
-        (0.0008, -0.0011),
-        (-0.0008, 0.0011),
-        (-0.0008, -0.0011),
-        (0.0000, 0.0022),
-        (0.0000, -0.0022),
+        (0.00000, 0.00000),
+        (0.00000, 0.00055),
+        (0.00000, -0.00055),
+        (0.00000, 0.00110),
+        (0.00000, -0.00110),
+        (0.00000, 0.00165),
+        (0.00000, -0.00165),
+        (0.00000, 0.00220),
+        (0.00000, -0.00220),
+        (0.00045, 0.00000),
+        (-0.00045, 0.00000),
+        (0.00045, 0.00055),
+        (-0.00045, 0.00055),
+        (0.00045, -0.00055),
+        (-0.00045, -0.00055),
+        (0.00045, 0.00110),
+        (-0.00045, 0.00110),
+        (0.00045, -0.00110),
+        (-0.00045, -0.00110),
+        (0.00045, 0.00165),
+        (-0.00045, 0.00165),
+        (0.00045, -0.00165),
+        (-0.00045, -0.00165),
+    )
+    # Bounded wider P7 retry probes after +18 mm lift (strictly within ±3.5 mm Y, inside 12/22 mm slot pitch).
+    _P7_EXTENDED_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
+        (0.00000, 0.00275),
+        (0.00000, -0.00275),
+        (0.00000, 0.00330),
+        (0.00000, -0.00330),
+        (0.00045, 0.00220),
+        (-0.00045, 0.00220),
+        (0.00045, -0.00220),
+        (-0.00045, -0.00220),
     )
 
     def __init__(
@@ -520,15 +624,15 @@ class WristSE2LocalSkill:
         *,
         subtask: str = "p4_insert",
         enable_p4_unjam: bool = True,
-        unjam_trigger_steps: int = 200,
-        max_unjam_retries: int = 8,
+        unjam_trigger_steps: int = 180,
+        max_unjam_retries: int = 23,
     ) -> None:
         self.kin = kin
         self.actor = actor.eval()
         self.cfg = dict(cfg)
         self.device = device
         self.subtask = str(subtask)
-        self.enable_p4_unjam = bool(enable_p4_unjam and subtask == "p4_insert")
+        self.enable_p4_unjam = bool(enable_p4_unjam)
         self.unjam_trigger_steps = int(unjam_trigger_steps)
         self.max_unjam_retries = int(max_unjam_retries)
 
@@ -539,18 +643,98 @@ class WristSE2LocalSkill:
         self._tcp_entry: np.ndarray | None = None
         self._R_entry: np.ndarray | None = None
         self._tau_entry: np.ndarray | None = None
+        self._tau_g_entry: np.ndarray | None = None
+        self._target_anchor_xy: np.ndarray | None = None
+        self._target_anchor_z: float = 0.825
         self._prev_act6: np.ndarray = np.zeros(6, dtype=np.float32)
         self._pending_dq: list[np.ndarray] = []
         self._stall_steps: int = 0
         self._local_step: int = 0
         self._rim_jam_steps: int = 0
         self._unjam_retries: int = 0
-        self._unjam_stage: int = 0  # 0=idle, 1=lift, 2=shift_y, 3=probe_down
+        self._unjam_stage: int = 0  # 0=idle, 1=lift, 2=shift_xy, 3=probe_down, 4=p7_retry_lift
         self._unjam_stage_steps: int = 0
         self._unjam_lift_steps: int = 0
         self._unjam_target_xy: np.ndarray | None = None
+        self._unjam_target_p: np.ndarray | None = None
+        self._unjam_stage_q_goal: np.ndarray | None = None
+        self._unjam_probe_wps: list[np.ndarray] = []
+        self._unjam_probe_wp_idx: int = 0
+        self._unjam_lift_start_z: float = 0.0
         self._unjam_probe_ref_z: float = 0.0
+        self._unjam_probe_hit_steps: int = 0
+        self._active_offsets: tuple[tuple[float, float], ...] = self._RIM_SEARCH_OFFSETS_XY_M
+        self._p7_extended_done: bool = False
+
+        # Slip-invariant free-drop, tactile seating creep, and post-seat freeze state
+        self._drop_start_z: float | None = None
+        self._drop_min_z: float | None = None
+        self._fz_free_samples: list[float] = []
+        self.free_drop_verified: bool = False
+        self._prev_tcp_z: float | None = None
+        self._kiss_steps: int = 0
+        self.p4_creeping: bool = False
+        self._p4_creep_cmd_m: float = 0.0
+        self.seat_frozen: bool = False
+        self._q_seat_hold: np.ndarray | None = None
+        self._p7_unload_m: float = 0.0
+        self.needs_retract_retry: bool = False
         self.last_f_est_n: float = 0.0
+        self.last_wrench_tool: np.ndarray = np.zeros(6, dtype=np.float64)
+
+    def _reset_free_drop(self) -> None:
+        self._drop_start_z = None
+        self._drop_min_z = None
+        self._fz_free_samples = []
+        self.free_drop_verified = False
+        self._kiss_steps = 0
+        self.p4_creeping = False
+        self._p4_creep_cmd_m = 0.0
+        self.seat_frozen = False
+        self._q_seat_hold = None
+        self._p7_unload_m = 0.0
+
+    def _fz_free_median(self) -> float:
+        if not self._fz_free_samples:
+            return 0.0
+        return float(np.median(self._fz_free_samples[-24:]))
+
+    def _update_free_drop(self, z_rel: float, wrench_tool: np.ndarray, f_damped: float) -> None:
+        if self.free_drop_verified:
+            return
+        if -0.0030 <= z_rel <= 0.0110 and f_damped < 2.2:
+            fz_up = float(-wrench_tool[2])
+            if self._drop_start_z is None or self._drop_min_z is None:
+                self._drop_start_z = z_rel
+                self._drop_min_z = z_rel
+                if f_damped < 1.6:
+                    self._fz_free_samples = [fz_up]
+            elif z_rel <= self._drop_min_z + 0.0004:
+                if z_rel < self._drop_min_z:
+                    self._drop_min_z = z_rel
+                    if f_damped < 1.6:
+                        self._fz_free_samples.append(fz_up)
+                if (self._drop_start_z - self._drop_min_z) >= 0.0050:
+                    self.free_drop_verified = True
+            else:
+                self._drop_start_z = z_rel
+                self._drop_min_z = z_rel
+                self._fz_free_samples = [fz_up] if f_damped < 1.6 else []
+        else:
+            self._drop_start_z = None
+            self._drop_min_z = None
+            self._fz_free_samples = []
+
+    def measure_wrench(self, task, q_cur: np.ndarray, R_cur: np.ndarray) -> tuple[np.ndarray, float]:
+        """Return unified gravity-compensated damped tool wrench and force norm [N]."""
+        if self._tau_entry is None or self._tau_g_entry is None:
+            return np.zeros(6, dtype=np.float64), 0.0
+        w_d, f_d = estimate_tool_wrench_damped(
+            self.kin, task, q_cur, R_cur, self._tau_entry, self._tau_g_entry, damping=0.04
+        )
+        self.last_wrench_tool = w_d
+        self.last_f_est_n = f_d
+        return w_d, f_d
 
     def reset_phase(
         self,
@@ -568,6 +752,13 @@ class WristSE2LocalSkill:
         self._tcp_entry = p_cur.copy()
         self._R_entry = R_cur.copy()
         self._tau_entry = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+        self._tau_g_entry = self.kin.gravity_torque(q_cur)
+        if self.subtask == "p4_insert" and target_est is not None:
+            self._target_anchor_xy = np.array([float(target_est.xy_m[0]), float(target_est.xy_m[1])], dtype=np.float64)
+            self._target_anchor_z = float(table_z_at(float(target_est.xy_m[0]), float(target_est.xy_m[1]))) + 0.0203
+        else:
+            self._target_anchor_xy = p_cur[:2].copy()
+            self._target_anchor_z = float(p_cur[2])
         self._prev_act6 = np.zeros(6, dtype=np.float32)
         self._pending_dq = []
         self._stall_steps = 0
@@ -578,22 +769,71 @@ class WristSE2LocalSkill:
         self._unjam_stage_steps = 0
         self._unjam_lift_steps = 0
         self._unjam_target_xy = None
+        self._unjam_target_p = None
+        self._unjam_stage_q_goal = None
+        self._unjam_probe_wps = []
+        self._unjam_probe_wp_idx = 0
+        self._unjam_lift_start_z = float(p_cur[2])
         self._unjam_probe_ref_z = float(p_cur[2])
+        self._unjam_probe_hit_steps = 0
+        self._active_offsets = self._RIM_SEARCH_OFFSETS_XY_M
+        self._p7_extended_done = False
+        self._prev_tcp_z = float(p_cur[2])
+        self._reset_free_drop()
+        self.needs_retract_retry = False
         self.last_f_est_n = 0.0
+        self.last_wrench_tool = np.zeros(6, dtype=np.float64)
 
-    def _start_next_rim_search(self, p_cur: np.ndarray) -> None:
+    def _solve_rim_ik(self, p_goal: np.ndarray, R_goal: np.ndarray, q_seed: np.ndarray) -> np.ndarray | None:
+        q_gn, ep, er = self.kin._damped_gn_ik(
+            p_goal, R_goal, q_seed, damping=0.006, max_iters=30, nullspace_gain=0.0, joint_pad=0.004
+        )
+        if ep <= 0.0004 and er <= np.deg2rad(0.8):
+            return q_gn
+        q_s, info = self.kin.solve_ik(
+            p_goal, R_goal, q_seed, min_interarm_m=0.023, min_self_m=0.002, min_table_m=-0.008, prefer_continuity=True
+        )
+        if float(info["pos_err_m"]) <= 0.0015 and float(info["rot_err_rad"]) <= np.deg2rad(2.0):
+            return q_s
+        return q_gn if (ep <= 0.0015 and er <= np.deg2rad(2.0)) else None
+
+    def _start_next_rim_search(self, p_cur: np.ndarray, q_cur: np.ndarray | None = None) -> None:
         assert self._tcp_entry is not None and self._R_entry is not None
-        idx = min(self._unjam_retries, len(self._RIM_SEARCH_OFFSETS_XY_M) - 1)
-        off_x, off_y = self._RIM_SEARCH_OFFSETS_XY_M[idx]
+        is_p4 = self.subtask == "p4_insert"
+        anchor_xy = self._target_anchor_xy if self._target_anchor_xy is not None else self._tcp_entry[:2]
+        axis_up = tool_axial_axis()
+        z_tbl = float(table_z_at(float(anchor_xy[0]), float(anchor_xy[1])))
+        z_nom_clear = z_tbl + (0.0155 if is_p4 else 0.0145)
+        z_clear = max(float(p_cur[2]) + 0.0045, z_nom_clear) if float(p_cur[2]) < (z_tbl + 0.0125) else max(float(p_cur[2]) + 0.0020, z_nom_clear)
+
+        idx = min(self._unjam_retries, len(self._active_offsets) - 1)
+        off_x, off_y = self._active_offsets[idx]
         self._unjam_retries += 1
+
+        # Project anchor along tool_axial_axis (+TABLE_NORMAL) to z_clear so tilted table introduces zero XY bias.
+        anchor_3d = np.array([float(anchor_xy[0]), float(anchor_xy[1]), float(self._target_anchor_z)], dtype=np.float64)
+        anchor_at_z = anchor_3d + ((z_clear - anchor_3d[2]) / max(float(axis_up[2]), 1e-6)) * axis_up
         delta_w = self._R_entry @ np.array([off_x, off_y, 0.0], dtype=np.float64)
-        self._unjam_target_xy = (self._tcp_entry[:2] + delta_w[:2]).copy()
+        p_stage2 = anchor_at_z + delta_w
+        self._unjam_target_p = p_stage2.copy()
+        self._unjam_target_xy = p_stage2[:2].copy()
+
         self._unjam_stage = 1
-        self._unjam_stage_steps = 12
-        self._unjam_lift_steps = 12
+        self._unjam_stage_steps = 14
+        self._unjam_lift_steps = 14
+        self._unjam_lift_start_z = float(p_cur[2])
+        self._unjam_probe_hit_steps = 0
+        self._unjam_probe_wps = []
+        self._unjam_probe_wp_idx = 0
+        if q_cur is not None:
+            p_stage1 = p_cur + ((z_clear - float(p_cur[2])) / max(float(axis_up[2]), 1e-6)) * axis_up
+            self._unjam_stage_q_goal = self._solve_rim_ik(p_stage1, self._R_entry, q_cur)
+        else:
+            self._unjam_stage_q_goal = None
         self._pending_dq.clear()
         self._rim_jam_steps = 0
         self._stall_steps = 0
+        self._reset_free_drop()
         self._prev_act6 = np.zeros(6, dtype=np.float32)
 
     def _step_rim_search(
@@ -602,17 +842,25 @@ class WristSE2LocalSkill:
         p_cur: np.ndarray,
         R_cur: np.ndarray,
         z_rel: float,
+        dz_step: float,
+        wrench_tool: np.ndarray,
         f_est_n: float,
         fq_margin: np.ndarray,
         fq_slam_guard: bool,
         is_p4: bool,
         task,
     ) -> np.ndarray:
-        assert self._q_tgt is not None and self._R_entry is not None and self._unjam_target_xy is not None and self._tau_entry is not None
+        assert (
+            self._q_tgt is not None
+            and self._R_entry is not None
+            and self._tau_entry is not None
+            and self._tau_g_entry is not None
+        )
+        fq_thr = 0.00010 if is_p4 else 0.00014
+        axis_up = tool_axial_axis()
         self._unjam_stage_steps -= 1
-        if self._unjam_stage == 1:
-            # Stage 1: axial +Z lift to unload rim friction
-            self._unjam_lift_steps = self._unjam_stage_steps
+        if self._unjam_stage == 4:
+            # P7 extended retract-and-retry: +18 mm free-air lift, refresh (tau, tau_g), wider ±3.5 mm Y probes
             cmd, self._q_tgt = step_axial_z_jacobian(
                 self.kin,
                 q_cur,
@@ -623,74 +871,189 @@ class WristSE2LocalSkill:
                 fq_slam_guard=fq_slam_guard,
                 q_clamp_rad=0.018,
                 max_dq_rad=0.018,
+                axis_w=axis_up,
+                fq_min_thr=fq_thr,
             )
             if self._unjam_stage_steps <= 0:
-                self._unjam_stage = 2
-                self._unjam_stage_steps = 14
+                self._tau_entry = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+                self._tau_g_entry = self.kin.gravity_torque(q_cur)
+                self._active_offsets = self._P7_EXTENDED_OFFSETS_XY_M
+                self._unjam_retries = 0
+                self._p7_extended_done = True
                 self._q_tgt = q_cur.copy()
-        elif self._unjam_stage == 2:
-            # Stage 2: shift TCP horizontally to bracketed tool-Y offset above mouth/slot
-            err_xy = self._unjam_target_xy - p_cur[:2]
-            err_w = np.array([err_xy[0], err_xy[1], 0.0], dtype=np.float64)
-            err_t = R_cur.T @ err_w
-            act_xy = np.clip(err_t / 0.0007, -1.0, 1.0)
-            rot_err_t = R_cur.T @ Rotation.from_matrix(self._R_entry @ R_cur.T).as_rotvec()
-            act6 = np.array(
-                [act_xy[0], act_xy[1], 0.0, np.clip(rot_err_t[0] / 0.02, -0.5, 0.5), np.clip(rot_err_t[1] / 0.02, -0.5, 0.5), np.clip(rot_err_t[2] / 0.02, -0.5, 0.5)],
-                dtype=np.float64,
-            )
-            dq = tool_action_to_dq(
-                self.kin, q_cur, act6, scale_xyz_m=0.0007, scale_rot_rad=0.012, max_dq_rad=0.016, exact_nullspace=True
-            )
-            cmd, self._q_tgt, self.last_f_est_n = step_tool_frame_action(
-                self.kin,
-                task,
-                q_cur,
-                self._q_tgt,
-                dq,
-                self._tau_entry,
-                fq_margin,
-                fq_slam_guard,
-                q_clamp_rad=0.018,
-                enable_admittance=False,
-                fq_min_thr=0.00010 if is_p4 else 0.00014,
-            )
-            if float(np.linalg.norm(err_xy)) < 0.00025 or self._unjam_stage_steps <= 0:
-                self._unjam_stage = 3
-                self._unjam_stage_steps = 26
-                self._unjam_probe_ref_z = float(p_cur[2])
-                self._q_tgt = q_cur.copy()
-        else:
-            # Stage 3: gentle axial -Z drop probe through rim chamfer; abort early if rim hit again
-            z_clear_thr = 0.0065 if is_p4 else 0.0040
-            if f_est_n >= 3.2 and z_rel > z_clear_thr and (self._unjam_probe_ref_z - float(p_cur[2])) > 0.003:
-                if self._unjam_retries < self.max_unjam_retries:
-                    self._start_next_rim_search(p_cur)
-                else:
-                    self._unjam_stage = 0
+                self._start_next_rim_search(p_cur, q_cur)
+            self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+            return cmd
+
+        assert self._unjam_target_xy is not None and self._unjam_target_p is not None
+        if self._unjam_stage == 1:
+            # Stage 1: direct Cartesian-IK axial lift until genuinely unloaded in free air above the rim.
+            self._unjam_lift_steps = self._unjam_stage_steps
+            if self._unjam_stage_q_goal is not None:
+                diff1 = self._unjam_stage_q_goal - q_cur
+                max_d1 = float(np.max(np.abs(diff1)))
+                step1 = diff1 * min(1.0, 0.018 / max(max_d1, 1e-9))
+                self._q_tgt = np.clip(q_cur + step1, self.kin.lo + 0.002, self.kin.hi - 0.002)
                 cmd = np.zeros(8, dtype=np.float32)
-                cmd[:7] = q_cur.astype(np.float32)
-                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=0.00010 if is_p4 else 0.00014)
+                cmd[:7] = self._q_tgt.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
             else:
                 cmd, self._q_tgt = step_axial_z_jacobian(
                     self.kin,
                     q_cur,
                     self._q_tgt,
-                    -0.00075,
+                    +0.0010,
                     grip_cmd=0.98,
                     fq_margin=fq_margin,
                     fq_slam_guard=fq_slam_guard,
-                    q_clamp_rad=0.016,
-                    max_dq_rad=0.016,
+                    q_clamp_rad=0.018,
+                    max_dq_rad=0.018,
+                    axis_w=axis_up,
+                    fq_min_thr=fq_thr,
                 )
-                if z_rel <= z_clear_thr or self._unjam_stage_steps <= 0:
-                    # Dropped inside chamfer (or probe complete) -> hand back to WristSE2Actor to seat!
+            min_clear_z_rel = 0.0145 if is_p4 else 0.0135
+            lifted_ok = (
+                ((float(p_cur[2]) - self._unjam_lift_start_z) >= 0.0038 or float(self._unjam_lift_start_z) >= (float(table_z_at(float(p_cur[0]), float(p_cur[1]))) + min_clear_z_rel))
+                and z_rel >= min_clear_z_rel
+                and f_est_n < 0.55
+            )
+            if lifted_ok or self._unjam_stage_steps <= 0:
+                self._unjam_stage = 2
+                self._unjam_stage_steps = 14
+                self._q_tgt = q_cur.copy()
+                self._unjam_stage_q_goal = self._solve_rim_ik(self._unjam_target_p, self._R_entry, q_cur)
+        elif self._unjam_stage == 2:
+            # Stage 2: zero-overshoot Cartesian-IK lateral alignment in free air to Nyquist-bracketed XY.
+            err_xy = self._unjam_target_p[:2] - p_cur[:2]
+            if self._unjam_stage_q_goal is not None:
+                diff2 = self._unjam_stage_q_goal - q_cur
+                max_d2 = float(np.max(np.abs(diff2)))
+                step2 = diff2 * min(1.0, 0.014 / max(max_d2, 1e-9))
+                self._q_tgt = np.clip(q_cur + step2, self.kin.lo + 0.002, self.kin.hi - 0.002)
+                cmd = np.zeros(8, dtype=np.float32)
+                cmd[:7] = self._q_tgt.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+                settled2 = float(np.linalg.norm(err_xy)) < 0.00025 and max_d2 < 0.008
+            else:
+                err_w = np.array([err_xy[0], err_xy[1], 0.0], dtype=np.float64)
+                err_t = R_cur.T @ err_w
+                act_xy = np.clip(err_t / 0.0007, -1.0, 1.0)
+                rot_err_t = R_cur.T @ Rotation.from_matrix(self._R_entry @ R_cur.T).as_rotvec()
+                act6 = np.array(
+                    [
+                        act_xy[0],
+                        act_xy[1],
+                        0.0,
+                        np.clip(rot_err_t[0] / 0.02, -0.5, 0.5),
+                        np.clip(rot_err_t[1] / 0.02, -0.5, 0.5),
+                        np.clip(rot_err_t[2] / 0.02, -0.5, 0.5),
+                    ],
+                    dtype=np.float64,
+                )
+                dq = tool_action_to_dq(
+                    self.kin, q_cur, act6, scale_xyz_m=0.0007, scale_rot_rad=0.012, max_dq_rad=0.014, exact_nullspace=True
+                )
+                self._q_tgt = np.clip(q_cur + dq, self.kin.lo + 0.002, self.kin.hi - 0.002)
+                cmd = np.zeros(8, dtype=np.float32)
+                cmd[:7] = self._q_tgt.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+                settled2 = float(np.linalg.norm(err_xy)) < 0.00025
+            if settled2 or self._unjam_stage_steps <= 0:
+                # Pre-solve exact pure-axial Cartesian-IK probe waypoints down to z_rel = +2.0 mm
+                z_tbl = float(table_z_at(float(self._unjam_target_p[0]), float(self._unjam_target_p[1])))
+                z_bot = z_tbl + 0.0020
+                dz_tot = max(0.006, float(p_cur[2]) - z_bot)
+                self._unjam_stage = 3
+                self._unjam_stage_steps = max(36, int(np.ceil(dz_tot / 0.00028)) + 8)
+                self._unjam_probe_ref_z = float(p_cur[2])
+                self._unjam_probe_hit_steps = 0
+                self._q_tgt = q_cur.copy()
+                self._unjam_probe_wps = []
+                self._unjam_probe_wp_idx = 0
+                q_seed = q_cur.copy()
+                wps_p: list[np.ndarray] = []
+                for k in range(1, 6):
+                    pk = self._unjam_target_p - ((float(k) / 5.0) * dz_tot / max(float(axis_up[2]), 1e-6)) * axis_up
+                    qk = self._solve_rim_ik(pk, self._R_entry, q_seed)
+                    if qk is None:
+                        wps_p = []
+                        break
+                    wps_p.append(qk)
+                    q_seed = qk
+                self._unjam_probe_wps = wps_p
+        else:
+            # Stage 3: pure axial Cartesian-IK drop probe; feed free-drop tracker and abort early on
+            # either force (f_damped >= 1.8 N) OR rim kinematic arrest (dz < 0.12 mm/step & f >= 0.45 N).
+            self._update_free_drop(z_rel, wrench_tool, f_est_n)
+            z_clear_thr = 0.0055 if is_p4 else 0.0040
+            max_retries = len(self._active_offsets) if self._p7_extended_done else min(self.max_unjam_retries, len(self._active_offsets))
+            dropped_m = self._unjam_probe_ref_z - float(p_cur[2])
+            force_hit = f_est_n >= 1.8 and dropped_m > 0.0008
+            arrest_hit = dropped_m > 0.0015 and dz_step < 0.00012 and f_est_n >= 0.45
+            if (force_hit or arrest_hit) and z_rel > z_clear_thr:
+                self._unjam_probe_hit_steps += 1
+            else:
+                self._unjam_probe_hit_steps = 0
+            hit_abort = (force_hit and self._unjam_probe_hit_steps >= 2) or self._unjam_probe_hit_steps >= 3
+            if hit_abort:
+                if self._unjam_retries < max_retries:
+                    self._start_next_rim_search(p_cur, q_cur)
+                else:
+                    self._unjam_stage = 0
+                    self._q_tgt = q_cur.copy()
+                cmd = np.zeros(8, dtype=np.float32)
+                cmd[:7] = q_cur.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+            else:
+                if self._unjam_probe_wps:
+                    while self._unjam_probe_wp_idx < len(self._unjam_probe_wps) - 1:
+                        if float(np.max(np.abs(self._unjam_probe_wps[self._unjam_probe_wp_idx] - q_cur))) < 0.008:
+                            self._unjam_probe_wp_idx += 1
+                        else:
+                            break
+                    diff3 = self._unjam_probe_wps[self._unjam_probe_wp_idx] - q_cur
+                    max_d3 = float(np.max(np.abs(diff3)))
+                    step3 = diff3 * min(1.0, 0.014 / max(max_d3, 1e-9))
+                    dp3 = float(np.linalg.norm(self.kin.jacobian(q_cur)[:3] @ step3))
+                    if dp3 > 0.00075:
+                        step3 = step3 * (0.00075 / dp3)
+                    self._q_tgt = np.clip(q_cur + step3, self.kin.lo + 0.002, self.kin.hi - 0.002)
+                    cmd = np.zeros(8, dtype=np.float32)
+                    cmd[:7] = self._q_tgt.astype(np.float32)
+                    cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+                else:
+                    cmd, self._q_tgt = step_axial_z_jacobian(
+                        self.kin,
+                        q_cur,
+                        self._q_tgt,
+                        -0.00075,
+                        grip_cmd=0.98,
+                        fq_margin=fq_margin,
+                        fq_slam_guard=fq_slam_guard,
+                        q_clamp_rad=0.014,
+                        max_dq_rad=0.014,
+                        axis_w=axis_up,
+                        fq_min_thr=fq_thr,
+                    )
+                if z_rel <= z_clear_thr:
+                    # Dropped inside chamfer -> hand back to WristSE2Actor to seat!
                     self._unjam_stage = 0
                     self._unjam_lift_steps = 0
                     self._local_step = 0
                     self._rim_jam_steps = 0
                     self._q_tgt = q_cur.copy()
                     self._pending_dq.clear()
+                elif self._unjam_stage_steps <= 0:
+                    # Probe expired above rim without dropping -> advance directly to next probe (never let actor crush rim).
+                    if self._unjam_retries < max_retries:
+                        self._start_next_rim_search(p_cur, q_cur)
+                    else:
+                        self._unjam_stage = 0
+                        self._unjam_lift_steps = 0
+                        self._local_step = 0
+                        self._rim_jam_steps = 0
+                        self._q_tgt = q_cur.copy()
+                        self._pending_dq.clear()
         self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
         return cmd
 
@@ -706,12 +1069,19 @@ class WristSE2LocalSkill:
         *,
         p4_above_rim: bool = True,
         switcher_settle_steps: int = 0,
+        remaining_steps: int = 3600,
     ) -> np.ndarray:
         raw14 = np.asarray(obs["observation.state"][:14], dtype=np.float64)
         q_cur = raw14[6:13]
         if self._q_tgt is None:
             self.reset_phase(phase, obs, task, target_est=target_est)
-        assert self._q_tgt is not None and self._tcp_entry is not None and self._R_entry is not None and self._tau_entry is not None
+        assert (
+            self._q_tgt is not None
+            and self._tcp_entry is not None
+            and self._R_entry is not None
+            and self._tau_entry is not None
+            and self._tau_g_entry is not None
+        )
 
         self._q_hist.append(q_cur.copy())
         if len(self._q_hist) > 5:
@@ -721,41 +1091,171 @@ class WristSE2LocalSkill:
         )
 
         is_p4 = self.subtask == "p4_insert"
+        fq_thr = 0.00010 if is_p4 else 0.00014
         p_cur, R_cur = self.kin.fk(q_cur)
         z_rel = float(p_cur[2] - table_z_at(float(p_cur[0]), float(p_cur[1])))
-        _, f_est_n = estimate_tool_wrench(self.kin, task, q_cur, R_cur, self._tau_entry)
-        self.last_f_est_n = f_est_n
+        dz_step = abs(float(p_cur[2]) - self._prev_tcp_z) if self._prev_tcp_z is not None else 1.0
+        self._prev_tcp_z = float(p_cur[2])
 
-        # Active rim-search retry (pure robot torque + table-relative height, zero privilege)
+        wrench_tool, f_est_n = self.measure_wrench(task, q_cur, R_cur)
+
+        # Active rim-search or P7 extended retry lift (pure robot torque + table height, zero privilege)
         if self._unjam_stage > 0:
             return self._step_rim_search(
-                q_cur, p_cur, R_cur, z_rel, f_est_n, fq_margin, fq_slam_guard, is_p4, task
+                q_cur, p_cur, R_cur, z_rel, dz_step, wrench_tool, f_est_n, fq_margin, fq_slam_guard, is_p4, task
             )
 
-        # Detect rim catch BEFORE plug slips in fingers: elevated torque while still above bottom
+        # Update slip-invariant free-drop channel tracker
+        self._update_free_drop(z_rel, wrench_tool, f_est_n)
+        delta_fz = float(-wrench_tool[2]) - self._fz_free_median()
+        desc_from_entry = float(self._tcp_entry[2]) - float(p_cur[2])
+
+        # Post-seat freeze (P4: lock q_tgt = q_cur during 1.17s hold; P7: gentle shoulder unload/hold)
+        if self.seat_frozen and self._q_seat_hold is not None:
+            if (not is_p4) and f_est_n >= 2.0 and self._p7_unload_m < 0.0008:
+                cmd_u, self._q_seat_hold = step_axial_z_jacobian(
+                    self.kin,
+                    q_cur,
+                    self._q_seat_hold,
+                    +0.00015,
+                    grip_cmd=0.98,
+                    fq_margin=fq_margin,
+                    fq_slam_guard=fq_slam_guard,
+                    q_clamp_rad=0.008,
+                    max_dq_rad=0.008,
+                    axis_w=tool_axial_axis(),
+                    fq_min_thr=fq_thr,
+                )
+                self._p7_unload_m += 0.00015
+                self._q_tgt = self._q_seat_hold.copy()
+                self._last_cmd_q7 = cmd_u[:7].astype(np.float64).copy()
+                self._local_step += 1
+                return cmd_u
+            cmd = np.zeros(8, dtype=np.float32)
+            cmd[:7] = self._q_seat_hold.astype(np.float32)
+            cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+            self._q_tgt = self._q_seat_hold.copy()
+            self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+            self._local_step += 1
+            return cmd
+
+        if is_p4 and self.free_drop_verified and z_rel <= 0.0025 and desc_from_entry >= 0.015:
+            if delta_fz >= 1.85 and dz_step < 0.00006:
+                self._kiss_steps += 1
+            else:
+                self._kiss_steps = 0
+            if self._kiss_steps >= 3 or z_rel <= -0.0025 or self._p4_creep_cmd_m >= 0.0035:
+                self.seat_frozen = True
+                self.p4_creeping = False
+                self._q_seat_hold = q_cur.copy()
+                self._q_tgt = q_cur.copy()
+                self._pending_dq.clear()
+                cmd = np.zeros(8, dtype=np.float32)
+                cmd[:7] = self._q_seat_hold.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+                self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+                self._local_step += 1
+                return cmd
+
+            # Tactile bottom-out seating creep: once actor decelerates with low axial force, glide
+            # purely along -TABLE_NORMAL at 0.25 mm/step until shoulder kiss or +3.5 mm / -2.5 mm cap.
+            if (not self.p4_creeping) and self._local_step >= 10 and abs(float(self._prev_act6[2])) < 0.08 and delta_fz < 1.4:
+                self.p4_creeping = True
+                self._q_tgt = q_cur.copy()
+                self._pending_dq.clear()
+            if self.p4_creeping:
+                cmd, self._q_tgt = step_axial_z_jacobian(
+                    self.kin,
+                    q_cur,
+                    self._q_tgt,
+                    -0.00025,
+                    grip_cmd=0.98,
+                    fq_margin=fq_margin,
+                    fq_slam_guard=fq_slam_guard,
+                    q_clamp_rad=0.012,
+                    max_dq_rad=0.012,
+                    axis_w=tool_axial_axis(),
+                    fq_min_thr=fq_thr,
+                )
+                self._p4_creep_cmd_m += 0.00025
+                self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+                self._local_step += 1
+                return cmd
+
+        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0015 and desc_from_entry >= 0.014:
+            if (delta_fz >= 1.4 or f_est_n >= 1.75) and dz_step < 0.00006:
+                self._kiss_steps += 1
+            else:
+                self._kiss_steps = 0
+            if self._kiss_steps >= 2 or z_rel <= -0.0030:
+                self.seat_frozen = True
+                self._q_seat_hold = q_cur.copy()
+                self._q_tgt = q_cur.copy()
+                self._pending_dq.clear()
+                cmd = np.zeros(8, dtype=np.float32)
+                cmd[:7] = self._q_seat_hold.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+                self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+                self._local_step += 1
+                return cmd
+
+        # Early slip-preventing rim-jam detection: 11 steps @ 2.0 N above rim (before ~3.5 N slip)
         rim_z_thr = 0.0055 if is_p4 else 0.0040
-        rim_f_thr = 2.8 if is_p4 else 3.2
+        rim_f_thr = 2.0
         if z_rel > rim_z_thr and f_est_n >= rim_f_thr:
             self._rim_jam_steps += 1
         elif z_rel <= rim_z_thr - 0.0015:
             self._rim_jam_steps = 0
+        elif f_est_n < rim_f_thr - 0.35:
+            self._rim_jam_steps = max(0, self._rim_jam_steps - 1)
 
-        jam_detected = self._rim_jam_steps >= (32 if is_p4 else 45)
+        jam_detected = self._rim_jam_steps >= 10
         timeout_above_rim = (
             self._local_step >= self.unjam_trigger_steps
             and switcher_settle_steps < 5
             and (z_rel > rim_z_thr)
             and (p4_above_rim if is_p4 else True)
         )
-        if (
+        max_retries = len(self._active_offsets) if self._p7_extended_done else min(self.max_unjam_retries, len(self._active_offsets))
+        if self.enable_p4_unjam and (jam_detected or timeout_above_rim):
+            if self._unjam_retries < max_retries:
+                self._start_next_rim_search(p_cur, q_cur)
+                return self._step_rim_search(
+                    q_cur, p_cur, R_cur, z_rel, dz_step, wrench_tool, f_est_n, fq_margin, fq_slam_guard, is_p4, task
+                )
+            if not self.free_drop_verified:
+                if is_p4:
+                    self.needs_retract_retry = True
+                elif (not self._p7_extended_done) and remaining_steps > 900:
+                    # Trigger +18 mm P7 retract-and-retry with wider ±3.5 mm Y probes
+                    self._unjam_stage = 4
+                    self._unjam_stage_steps = 20
+                    self._pending_dq.clear()
+                    self._rim_jam_steps = 0
+                    self._reset_free_drop()
+                    self._q_tgt = q_cur.copy()
+                    return self._step_rim_search(
+                        q_cur, p_cur, R_cur, z_rel, dz_step, wrench_tool, f_est_n, fq_margin, fq_slam_guard, is_p4, task
+                    )
+        elif (
             self.enable_p4_unjam
-            and self._unjam_retries < self.max_unjam_retries
-            and (jam_detected or timeout_above_rim)
+            and self._unjam_retries >= max_retries
+            and (not self.free_drop_verified)
+            and self._local_step >= 45
+            and z_rel > rim_z_thr
         ):
-            self._start_next_rim_search(p_cur)
-            return self._step_rim_search(
-                q_cur, p_cur, R_cur, z_rel, f_est_n, fq_margin, fq_slam_guard, is_p4, task
-            )
+            if is_p4:
+                self.needs_retract_retry = True
+            elif (not self._p7_extended_done) and remaining_steps > 900:
+                self._unjam_stage = 4
+                self._unjam_stage_steps = 20
+                self._pending_dq.clear()
+                self._rim_jam_steps = 0
+                self._reset_free_drop()
+                self._q_tgt = q_cur.copy()
+                return self._step_rim_search(
+                    q_cur, p_cur, R_cur, z_rel, dz_step, wrench_tool, f_est_n, fq_margin, fq_slam_guard, is_p4, task
+                )
 
         if not self._pending_dq:
             w_crop = render_wrist_hires_128(task)
@@ -805,8 +1305,14 @@ class WristSE2LocalSkill:
             fq_slam_guard,
             q_clamp_rad=self.cfg["q_clamp_rad"],
             enable_admittance=True,
-            admittance_force_n=5.5 if is_p4 else 6.5,
-            fq_min_thr=0.00010 if is_p4 else 0.00014,
+            admittance_force_n=5.5,
+            fq_min_thr=fq_thr,
+            tau_g_entry=self._tau_g_entry,
+            wrench_damping=0.04,
+            above_rim=(z_rel > rim_z_thr),
+            above_rim_admittance_n=2.8,
+            directional_admittance=True,
+            enable_tactile_x_relief=True,
         )
         self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
         self._local_step += 1
@@ -862,6 +1368,7 @@ class WideP1P2GraspController:
         self._p2_lift_idx: int = 0
         self._p_hold: np.ndarray | None = None
         self._R_hold: np.ndarray | None = None
+        self._p_lift_start: np.ndarray | None = None
         self._cum_center_dx_m: float = 0.0
         self._close_step: int = 0
         self._center_steps: int = 0
@@ -894,24 +1401,24 @@ class WideP1P2GraspController:
                 self._R_target = R_cur.copy()
             z_t = float(table_z_at(float(self._xy_target[0]), float(self._xy_target[1])))
             self._z_grasp_target = z_t + self.grasp_z_offset_m
-            # Pre-solve exact bounded-TRF Cartesian-IK vertical descent so TCP stays centered
-            # to < 0.3 mm even near the q[3]=1.44 elbow extension wall or q[6]=+1.60 limit.
+            # Pre-solve exact bounded-TRF Cartesian-IK axial descent along -tool_axial_axis() so
+            # TCP stays centered to < 0.3 mm even near the q[3]=1.44 elbow extension wall.
             self._p1_waypoints = []
             self._p1_wp_idx = 0
             n_wp = 8
             q_seed = q_cur.copy()
             wps: list[np.ndarray] = []
             ok_ik = True
+            axis_up = tool_axial_axis()
+            p_grasp_end = np.array(
+                [float(self._xy_target[0]), float(self._xy_target[1]), self._z_grasp_target],
+                dtype=np.float64,
+            )
+            dz_p1 = max(0.0, float(p_cur[2]) - self._z_grasp_target)
+            p_start_ax = p_grasp_end + (dz_p1 / max(float(axis_up[2]), 1e-6)) * axis_up
             for k in range(1, n_wp + 1):
                 s = float(k) / float(n_wp)
-                pk = np.array(
-                    [
-                        float(self._xy_target[0]),
-                        float(self._xy_target[1]),
-                        (1.0 - s) * float(p_cur[2]) + s * self._z_grasp_target,
-                    ],
-                    dtype=np.float64,
-                )
+                pk = (1.0 - s) * p_start_ax + s * p_grasp_end
                 qk, info_k = self.kin.solve_ik(
                     pk, self._R_target, q_seed, min_table_m=-0.005
                 )
@@ -926,6 +1433,7 @@ class WideP1P2GraspController:
             self._z_grasp_actual = float(p_cur[2])
             self._p_hold = p_cur.copy()
             self._R_hold = R_cur.copy()
+            self._p_lift_start = p_cur.copy()
             self._cum_center_dx_m = 0.0
             self._p2_lift_waypoints = []
             self._p2_lift_idx = 0
@@ -979,18 +1487,22 @@ class WideP1P2GraspController:
 
         dx_w = np.array([dx_xy[0], dx_xy[1], dz, drot[0], drot[1], drot[2]], dtype=np.float64)
         J = self.kin.jacobian(q_cur)
-        J_pinv = J.T @ np.linalg.inv(J @ J.T + (0.010 ** 2) * np.eye(6))
+        sigma_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+        eff_damp = 0.010 if sigma_min >= 0.015 else (0.010 + 0.025 * (0.015 - sigma_min) / 0.015)
+        J_pinv = J.T @ np.linalg.inv(J @ J.T + (eff_damp ** 2) * np.eye(6))
         dq = J_pinv @ dx_w
 
-        push = np.zeros(7, dtype=np.float64)
-        for k in range(7):
-            if (q_cur[k] - self.kin.lo[k]) < 0.12:
-                push[k] = 0.12 - (q_cur[k] - self.kin.lo[k])
-            elif (self.kin.hi[k] - q_cur[k]) < 0.12:
-                push[k] = -(0.12 - (self.kin.hi[k] - q_cur[k]))
-        if np.any(push != 0.0):
-            N_exact = np.eye(7) - np.linalg.pinv(J, rcond=1e-4) @ J
-            dq = dq + 0.15 * (N_exact @ push)
+        ns_scale = float(np.clip((sigma_min - 0.005) / 0.010, 0.0, 1.0))
+        if ns_scale > 0.0:
+            push = np.zeros(7, dtype=np.float64)
+            for k in range(7):
+                if (q_cur[k] - self.kin.lo[k]) < 0.12:
+                    push[k] = 0.12 - (q_cur[k] - self.kin.lo[k])
+                elif (self.kin.hi[k] - q_cur[k]) < 0.12:
+                    push[k] = -(0.12 - (self.kin.hi[k] - q_cur[k]))
+            if np.any(push != 0.0):
+                N_damp = np.eye(7) - J_pinv @ J
+                dq = dq + (0.15 * ns_scale) * (N_damp @ push)
 
         max_dq = float(np.max(np.abs(dq)))
         if max_dq > 0.018:
@@ -1101,18 +1613,22 @@ class WideP1P2GraspController:
                 self._q_tgt = q_cur.copy()
                 p_cur, R_cur = self.kin.fk(q_cur)
                 self._z_grasp_actual = float(p_cur[2])
-                # Pre-solve exact Cartesian-IK pure axial +Z lift so TCP holds XY to <0.3 mm
-                # even near the q[3]=1.44 elbow extension wall (prevents P2->P3 XY drift).
+                self._p_lift_start = p_cur.copy()
+                # Pre-solve exact Cartesian-IK axial lift along +tool_axial_axis() (+TABLE_NORMAL)
+                # with dense 2 mm waypoints over the first 12 mm slot breakaway.
                 self._p2_lift_waypoints = []
                 self._p2_lift_idx = 0
                 q_seed = q_cur.copy()
                 wps_l: list[np.ndarray] = []
                 ok_l = True
-                for k in range(1, 9):
-                    pk = np.array(
-                        [p_cur[0], p_cur[1], p_cur[2] + (float(k) / 8.0) * self.lift_target_dz_m],
-                        dtype=np.float64,
-                    )
+                axis_up = tool_axial_axis()
+                breakaway_m = min(0.012, self.lift_target_dz_m)
+                dists = [
+                    *(breakaway_m * (float(k) / 6.0) for k in range(1, 7)),
+                    *(breakaway_m + (self.lift_target_dz_m - breakaway_m) * (float(k) / 6.0) for k in range(1, 7)),
+                ]
+                for dist_k in dists:
+                    pk = p_cur + (dist_k / max(float(axis_up[2]), 1e-6)) * axis_up
                     qk, info_k = self.kin.solve_ik(pk, R_cur, q_seed, min_table_m=-0.005)
                     if float(info_k["pos_err_m"]) > 0.0015 or float(info_k["rot_err_rad"]) > np.deg2rad(2.0):
                         ok_l = False
@@ -1127,24 +1643,47 @@ class WideP1P2GraspController:
             cmd[7] = cmd_grip
             return cmd
 
+        p_cur, _ = self.kin.fk(q_cur)
+        axis_up = tool_axial_axis()
+        lifted_m = (
+            float(np.dot(p_cur - self._p_lift_start, axis_up))
+            if self._p_lift_start is not None
+            else (float(p_cur[2]) - self._z_grasp_actual)
+        )
+        in_breakaway = lifted_m < 0.012
+
         if self._p2_lift_waypoints:
+            wp_tol = 0.008 if in_breakaway else 0.014
             while self._p2_lift_idx < len(self._p2_lift_waypoints) - 1:
-                if float(np.max(np.abs(self._p2_lift_waypoints[self._p2_lift_idx] - q_cur))) < 0.012:
+                if float(np.max(np.abs(self._p2_lift_waypoints[self._p2_lift_idx] - self._q_tgt))) < wp_tol:
                     self._p2_lift_idx += 1
                 else:
                     break
-            diff_l = self._p2_lift_waypoints[self._p2_lift_idx] - q_cur
+            # Advance persistent _q_tgt smoothly along waypoints at 0.35 mm/step during first 12 mm
+            # breakaway (bounded servo lag <= 0.016 rad) so PD smoothly overcomes static slot friction
+            # without yanking or stalling.
+            diff_l = self._p2_lift_waypoints[self._p2_lift_idx] - self._q_tgt
             max_dl = float(np.max(np.abs(diff_l)))
-            step_l = diff_l * min(1.0, 0.016 / max(max_dl, 1e-9))
-            self._q_tgt = np.clip(q_cur + step_l, self.kin.lo + 0.002, self.kin.hi - 0.002)
+            dq_cap = 0.012 if in_breakaway else 0.018
+            step_l = diff_l * min(1.0, dq_cap / max(max_dl, 1e-9))
+            if in_breakaway:
+                dp_step = float(np.linalg.norm(self.kin.jacobian(q_cur)[:3] @ step_l))
+                if dp_step > 0.00035:
+                    step_l = step_l * (0.00035 / dp_step)
+            lag = (self._q_tgt + step_l) - q_cur
+            max_lag = float(np.max(np.abs(lag)))
+            lag_cap = 0.016 if in_breakaway else 0.022
+            if max_lag > lag_cap:
+                lag = lag * (lag_cap / max_lag)
+            self._q_tgt = np.clip(q_cur + lag, self.kin.lo + 0.002, self.kin.hi - 0.002)
             cmd = np.zeros(8, dtype=np.float32)
             cmd[:7] = self._q_tgt.astype(np.float32)
             cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard)
             return cmd
 
-        p_cur, _ = self.kin.fk(q_cur)
         rem_z = (self._z_grasp_actual + self.lift_target_dz_m) - float(p_cur[2])
-        dz_cmd = float(np.clip(0.35 * rem_z, 0.0, self.lift_step_m))
+        step_cap = 0.00035 if in_breakaway else self.lift_step_m
+        dz_cmd = float(np.clip(0.35 * rem_z, 0.0, step_cap))
         cmd, self._q_tgt = step_axial_z_jacobian(
             self.kin,
             q_cur,
@@ -1153,8 +1692,9 @@ class WideP1P2GraspController:
             grip_cmd=0.98,
             fq_margin=fq_margin,
             fq_slam_guard=fq_slam_guard,
-            q_clamp_rad=0.018,
-            max_dq_rad=0.018,
+            q_clamp_rad=0.012 if in_breakaway else 0.018,
+            max_dq_rad=0.012 if in_breakaway else 0.018,
+            axis_w=axis_up,
         )
         return cmd
 

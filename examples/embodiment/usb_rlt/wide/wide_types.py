@@ -60,22 +60,52 @@ Z_STAGING_HIGH: float = 0.920
 #   tool +Z = -Z_world (insertion axis pointing straight downward)
 R_TOOL_NOM: np.ndarray = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
 
+# Shortest-arc tilt rotation mapping world +Z onto TABLE_NORMAL (zero Z-yaw shift).
+_TABLE_TILT_AXIS: np.ndarray = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), TABLE_NORMAL)
+_TABLE_TILT_SIN: float = float(np.linalg.norm(_TABLE_TILT_AXIS))
+_TABLE_TILT_ANGLE: float = float(np.arctan2(_TABLE_TILT_SIN, float(TABLE_NORMAL[2])))
+R_TABLE_TILT: np.ndarray = (
+    Rotation.from_rotvec((_TABLE_TILT_AXIS / _TABLE_TILT_SIN) * _TABLE_TILT_ANGLE)
+    .as_matrix()
+    .astype(np.float64)
+    if _TABLE_TILT_SIN > 1e-12
+    else np.eye(3, dtype=np.float64)
+)
+
+# Align +Z_tool with -TABLE_NORMAL and P1/P2/P5/P9 axial trajectories with ±TABLE_NORMAL.
+ALIGN_TOOL_TO_TABLE_NORMAL: bool = True
+
+
+def tool_axial_axis(align_table_normal: bool | None = None) -> np.ndarray:
+    """Return unit upward insertion/withdraw axis (+TABLE_NORMAL when aligned, else +Z_world)."""
+    use_tilt = ALIGN_TOOL_TO_TABLE_NORMAL if align_table_normal is None else bool(align_table_normal)
+    return TABLE_NORMAL.copy() if use_tilt else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
 
 def target_rotation_from_yaw(
     yaw_rad: float,
     base_rotation: np.ndarray | None = None,
+    *,
+    align_table_normal: bool | None = None,
 ) -> np.ndarray:
     """Build world-frame downward tool rotation matrix for a tabletop target yaw.
 
     Args:
         yaw_rad: Target yaw rotation about +Z_world in radians relative to canonical pose.
         base_rotation: Optional 3x3 canonical downward tool rotation (defaults to ``R_TOOL_NOM``).
+        align_table_normal: If True (defaults to ``ALIGN_TOOL_TO_TABLE_NORMAL``), tilt the
+            resulting orientation by ``R_TABLE_TILT`` so ``+Z_tool`` aligns with ``-TABLE_NORMAL``
+            with zero Z-yaw offset.
 
     Returns:
-        3x3 rotation matrix ``Rz(yaw_rad) @ base_rotation``.
+        3x3 rotation matrix aligning ``+Z_tool`` downward along ``-TABLE_NORMAL`` (or ``-Z_world``).
     """
     base = R_TOOL_NOM if base_rotation is None else np.asarray(base_rotation, dtype=np.float64)
-    return (Rotation.from_euler("z", float(yaw_rad), degrees=False).as_matrix() @ base).astype(np.float64)
+    rot = Rotation.from_euler("z", float(yaw_rad), degrees=False).as_matrix() @ base
+    use_tilt = ALIGN_TOOL_TO_TABLE_NORMAL if align_table_normal is None else bool(align_table_normal)
+    if use_tilt:
+        rot = R_TABLE_TILT @ rot
+    return rot.astype(np.float64)
 
 
 @dataclass(frozen=True)
@@ -125,6 +155,9 @@ class TransitPlan:
     min_planned_self_m: float = float("inf")
     wp_idx: int = 0
     step_count: int = 0
+    arrive_pos_tol_m: float | None = None
+    arrive_rot_tol_rad: float | None = None
+    wp_advance_tol_rad: float = 0.045
     metadata: dict = field(default_factory=dict)
 
 

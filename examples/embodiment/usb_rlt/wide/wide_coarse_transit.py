@@ -34,6 +34,7 @@ try:
         TransitPlan,
         TransitStatus,
         target_rotation_from_yaw,
+        tool_axial_axis,
     )
 except ImportError:
     from wide_relative_switcher import clamp_gripper_command
@@ -51,6 +52,7 @@ except ImportError:
         TransitPlan,
         TransitStatus,
         target_rotation_from_yaw,
+        tool_axial_axis,
     )
 
 # Strict whitelist of robot body prefixes (excludes world, usb_holder, socket, plug).
@@ -264,6 +266,11 @@ class RobotOnlyKinematics:
         jacr = np.zeros((3, self._rm.nv), dtype=np.float64)
         mujoco.mj_jacSite(self._rm, self._kd, jacp, jacr, self._rtool)
         return np.vstack([jacp[:, self._ad], jacr[:, self._ad]])
+
+    def min_singular_value(self, q7: np.ndarray) -> float:
+        """Return smallest singular value ``sigma_min(J(q7))`` from robot-only URDF Jacobian."""
+        J = self.jacobian(q7)
+        return float(np.linalg.svd(J, compute_uv=False)[-1])
 
     def _min_pair_dist(
         self,
@@ -791,13 +798,14 @@ class WideCoarseTransit:
         return TransitPlan(
             waypoints_q=wps,
             description="p0_home_to_holder_inspect",
-            max_dq_rad=self.default_max_dq if max_dq_rad is None else float(max_dq_rad),
+            max_dq_rad=0.044 if max_dq_rad is None else float(max_dq_rad),
             hold_usb=False,
             target_pos_m=p_insp,
             target_R=R_tgt,
             target_q=wps[-1].copy(),
             min_planned_interarm_m=min_inter,
             min_planned_self_m=min_self,
+            wp_advance_tol_rad=0.080,
             metadata=dict(z_inspect=z_inspect, stage="p0_inspect"),
         )
 
@@ -810,22 +818,26 @@ class WideCoarseTransit:
         hold_usb: bool = False,
         description: str = "align_and_descend",
         max_dq_rad: float = 0.018,
+        arrive_pos_tol_m: float = 0.0008,
+        arrive_rot_tol_rad: float = float(np.deg2rad(0.8)),
     ) -> TransitPlan:
-        """Horizontally align ``(xy, yaw)`` at current safe height, then descend vertically."""
+        """Horizontally align ``(xy, yaw)`` at current safe height, then descend along tool axis."""
         q0 = np.asarray(q_cur, dtype=np.float64).copy()
         p_cur, R_cur = self.kin.fk(q0)
         R_tgt = target_rotation_from_yaw(target_est.yaw_rad)
         z_safe = max(float(p_cur[2]), float(z_target))
-        p_align = _est_xyz(target_est, z_safe)
         p_final = _est_xyz(target_est, z_target)
+        axis_up = tool_axial_axis()
+        dz_up = max(0.0, z_safe - float(z_target))
+        p_align = p_final + (dz_up / max(float(axis_up[2]), 1e-6)) * axis_up
         rot_err = float(np.linalg.norm(Rotation.from_matrix(R_tgt @ R_cur.T).as_rotvec()))
 
         wps: list[np.ndarray] = []
         di1 = ds1 = float("inf")
         if (
-            float(np.linalg.norm(p_align[:2] - p_cur[:2])) > 0.0008
-            or float(np.linalg.norm(p_align - p_cur)) > 0.001
-            or rot_err > np.deg2rad(0.4)
+            float(np.linalg.norm(p_align[:2] - p_cur[:2])) > 0.0006
+            or float(np.linalg.norm(p_align - p_cur)) > 0.0008
+            or rot_err > np.deg2rad(0.35)
         ):
             seg1, di1, ds1 = self._build_cartesian_segment(q0, p_align, R_tgt, step_m=0.010, min_table_m=0.005)
             wps.extend(seg1)
@@ -843,6 +855,97 @@ class WideCoarseTransit:
             target_q=wps[-1].copy(),
             min_planned_interarm_m=min(di1, di2),
             min_planned_self_m=min(ds1, ds2),
+            arrive_pos_tol_m=float(arrive_pos_tol_m),
+            arrive_rot_tol_rad=float(arrive_rot_tol_rad),
+            wp_advance_tol_rad=0.030,
+        )
+
+    def plan_vertical_lift_waypoints(
+        self,
+        q_cur: np.ndarray,
+        dz_m: float,
+        *,
+        axis_w: np.ndarray | None = None,
+        n_waypoints: int = 8,
+        min_table_m: float = -0.008,
+    ) -> list[np.ndarray]:
+        """Pre-solve bounded-TRF Cartesian-IK vertical waypoints preserving XY/R near wall poses.
+
+        Returns an empty list if any waypoint exceeds pose tolerance or safety clearance so
+        callers can seamlessly fall back to singularity-safe Jacobian motion.
+        """
+        q0 = np.asarray(q_cur, dtype=np.float64).copy()
+        p0, R0 = self.kin.fk(q0)
+        ax = tool_axial_axis() if axis_w is None else np.asarray(axis_w, dtype=np.float64).reshape(3)
+        ax_n = float(np.linalg.norm(ax))
+        ax = ax / max(ax_n, 1e-9)
+        dist = float(dz_m) / max(abs(float(ax[2])), 1e-6) if abs(float(dz_m)) > 0.0 else 0.0
+        n_wp = max(2, int(n_waypoints))
+        q_seed = q0
+        wps: list[np.ndarray] = []
+        for k in range(1, n_wp + 1):
+            pk = p0 + (float(k) / float(n_wp)) * dist * ax
+            qk, info_k = self.kin.solve_ik(
+                pk,
+                R0,
+                q_seed,
+                min_interarm_m=self.step_interarm_m,
+                min_self_m=self.step_self_m,
+                min_table_m=float(min_table_m),
+                prefer_continuity=True,
+            )
+            if (
+                float(info_k["pos_err_m"]) > 0.0015
+                or float(info_k["rot_err_rad"]) > np.deg2rad(2.0)
+                or float(info_k["interarm_m"]) < self.step_interarm_m
+                or float(info_k["self_m"]) < self.step_self_m
+            ):
+                return []
+            ok_e, _, _ = self.verify_edge(
+                q_seed,
+                qk,
+                min_interarm_m=self.step_interarm_m,
+                min_self_m=self.step_self_m,
+                min_table_m=float(min_table_m),
+            )
+            if not ok_e:
+                return []
+            wps.append(qk)
+            q_seed = qk
+        return wps
+
+    def plan_vertical_retract(
+        self,
+        q_cur: np.ndarray,
+        dz_m: float,
+        *,
+        hold_usb: bool = True,
+        axis_w: np.ndarray | None = None,
+        description: str = "vertical_retract",
+        max_dq_rad: float = 0.018,
+    ) -> TransitPlan:
+        """Build a pure axial retract ``TransitPlan`` for budget-gated retry lifts."""
+        q0 = np.asarray(q_cur, dtype=np.float64).copy()
+        p0, R0 = self.kin.fk(q0)
+        ax = tool_axial_axis() if axis_w is None else np.asarray(axis_w, dtype=np.float64).reshape(3)
+        ax = ax / max(float(np.linalg.norm(ax)), 1e-9)
+        dist = float(dz_m) / max(abs(float(ax[2])), 1e-6)
+        p_end = p0 + dist * ax
+        wps = self.plan_vertical_lift_waypoints(q0, dz_m, axis_w=ax, n_waypoints=6, min_table_m=-0.008)
+        di = ds = float("inf")
+        if not wps:
+            wps, di, ds = self._build_cartesian_segment(q0, p_end, R0, step_m=0.008, min_table_m=-0.005)
+        return TransitPlan(
+            waypoints_q=wps,
+            description=description,
+            max_dq_rad=float(max_dq_rad),
+            hold_usb=bool(hold_usb),
+            target_pos_m=p_end,
+            target_R=R0,
+            target_q=wps[-1].copy(),
+            min_planned_interarm_m=di,
+            min_planned_self_m=ds,
+            wp_advance_tol_rad=0.035,
         )
 
     def plan_holder_to_socket_inspect(
@@ -952,7 +1055,7 @@ class WideCoarseTransit:
         q_home0: np.ndarray,
         *,
         z_clear: float = Z_CLEAR_ABOVE_PLUG,
-        max_dq_rad: float = 0.028,
+        max_dq_rad: float = 0.044,
     ) -> TransitPlan:
         """P10: Vertical clear above upright plug (z >= 0.885 m), then reverse high P0 trace to Home.
 
@@ -977,21 +1080,49 @@ class WideCoarseTransit:
         # Downsample reversed high-clearance P0 breadcrumbs (enforce chord plug clearance over table!)
         over_table_z_floor = Z_HOLDER_INSPECT - 0.005
         last_wp = wps[-1] if wps else q0
+        trace_wps: list[np.ndarray] = []
         for q_pt in reversed(p0_q_trace):
             qf = np.asarray(q_pt, dtype=np.float64)
             p_pt, _ = self.kin.fk(qf)
             if p_pt[0] >= TABLE_X_MIN - 0.04 and p_pt[2] < over_table_z_floor:
                 continue
-            if float(np.max(np.abs(qf - last_wp))) < 0.055:
+            if float(np.max(np.abs(qf - last_wp))) < 0.095:
                 continue
             ok_e, di, ds = self.verify_edge(
                 last_wp, qf, min_table_m=0.008, min_tcp_z_over_table=over_table_z_floor
             )
             if ok_e:
-                wps.append(qf.copy())
+                trace_wps.append(qf.copy())
                 last_wp = qf
                 min_inter = min(min_inter, di)
                 min_self = min(min_self, ds)
+
+        # Greedy collision-verified shortcutting over high-air trace waypoints for fast smooth return
+        if len(trace_wps) > 2:
+            anchor = wps[-1] if wps else q0
+            chain = [anchor, *trace_wps]
+            short: list[np.ndarray] = []
+            cur_i = 0
+            while cur_i < len(chain) - 1:
+                nxt_i = len(chain) - 1
+                while nxt_i > cur_i + 1:
+                    ok_s, di_s, ds_s = self.verify_edge(
+                        chain[cur_i],
+                        chain[nxt_i],
+                        min_table_m=0.010,
+                        min_tcp_z_over_table=over_table_z_floor,
+                    )
+                    if ok_s:
+                        min_inter = min(min_inter, di_s)
+                        min_self = min(min_self, ds_s)
+                        break
+                    nxt_i -= 1
+                short.append(chain[nxt_i])
+                cur_i = nxt_i
+            wps.extend(short)
+            last_wp = wps[-1]
+        else:
+            wps.extend(trace_wps)
 
         # Ensure safe return via verified high-side staging if p0_q_trace was empty or incomplete
         if not wps or float(np.max(np.abs(last_wp - qh))) > 0.25:
@@ -1030,6 +1161,7 @@ class WideCoarseTransit:
             target_q=qh,
             min_planned_interarm_m=min_inter,
             min_planned_self_m=min_self,
+            wp_advance_tol_rad=0.085,
         )
 
     def step_plan(
@@ -1052,8 +1184,9 @@ class WideCoarseTransit:
             cmd[7] = clamp_gripper_command(0.98 if plan.hold_usb else 0.0, fq_margin, fq_slam_guard)
             return cmd, TransitStatus(active=False, arrived=True, reason="empty_plan")
 
+        wp_tol = float(getattr(plan, "wp_advance_tol_rad", 0.045))
         while plan.wp_idx < n_wps - 1:
-            if float(np.max(np.abs(qc - plan.waypoints_q[plan.wp_idx]))) <= 0.045:
+            if float(np.max(np.abs(qc - plan.waypoints_q[plan.wp_idx]))) <= wp_tol:
                 plan.wp_idx += 1
             else:
                 break
@@ -1102,15 +1235,28 @@ class WideCoarseTransit:
         )
         q_err = float(np.max(np.abs(qc - plan.target_q))) if plan.target_q is not None else 0.0
         at_final_wp = plan.wp_idx >= n_wps - 1
+        eff_pos_tol = float(plan.arrive_pos_tol_m) if plan.arrive_pos_tol_m is not None else float(arrive_pos_tol_m)
+        eff_rot_tol = float(plan.arrive_rot_tol_rad) if plan.arrive_rot_tol_rad is not None else float(arrive_rot_tol_rad)
         if plan.target_pos_m is not None and plan.target_R is not None:
-            pose_ok = pos_err <= arrive_pos_tol_m and rot_err <= arrive_rot_tol_rad
-            settled_fallback = (
-                q_err <= arrive_q_tol_rad
-                and pos_err <= max(arrive_pos_tol_m, 0.0035)
-                and rot_err <= max(arrive_rot_tol_rad, np.deg2rad(1.8))
-            )
-            # If the arm physically reached plan.target_q to < 0.004 rad, never spin forever
-            exact_joint_reached = q_err <= 0.004 and pos_err <= 0.010 and rot_err <= np.deg2rad(3.0)
+            pose_ok = pos_err <= eff_pos_tol and rot_err <= eff_rot_tol
+            if plan.arrive_pos_tol_m is not None:
+                settled_fallback = (
+                    q_err <= 0.0035
+                    and pos_err <= max(eff_pos_tol, 0.0014)
+                    and rot_err <= max(eff_rot_tol, np.deg2rad(1.2))
+                )
+                exact_joint_reached = (
+                    (q_err <= 0.0025 and pos_err <= 0.0022 and rot_err <= np.deg2rad(2.0))
+                    or (plan.step_count >= 160 and q_err <= 0.0055 and pos_err <= 0.0040)
+                )
+            else:
+                settled_fallback = (
+                    q_err <= arrive_q_tol_rad
+                    and pos_err <= max(eff_pos_tol, 0.0035)
+                    and rot_err <= max(eff_rot_tol, np.deg2rad(1.8))
+                )
+                # If the arm physically reached plan.target_q to < 0.004 rad, never spin forever
+                exact_joint_reached = q_err <= 0.004 and pos_err <= 0.010 and rot_err <= np.deg2rad(3.0)
             arrived = at_final_wp and (pose_ok or settled_fallback or exact_joint_reached)
         else:
             arrived = at_final_wp and (q_err <= arrive_q_tol_rad)
@@ -1152,10 +1298,13 @@ def step_axial_z_jacobian(
     q_clamp_rad: float = 0.020,
     max_dq_rad: float = 0.020,
     damping: float = 0.008,
+    axis_w: np.ndarray | None = None,
+    fq_min_thr: float = 0.00010,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pure SE(2)-invariant axial +Z Jacobian step for P5 withdraw, P9 clear, and P4 rim-unjam.
+    """Pure SE(2)-invariant axial Jacobian step for P5 withdraw, P9 clear, P4 creep, and rim-unjam.
 
-    Uses exact nullspace joint-limit avoidance and strictly robot-only URDF Jacobian.
+    Uses singularity-safe damped nullspace projection (``N_damp = I - J_pinv @ J`` ramped to 0
+    for ``sigma_min(J) < 0.015``) and strictly robot-only URDF Jacobian.
 
     Returns:
         Tuple ``(cmd8, new_q_tgt)``.
@@ -1163,31 +1312,48 @@ def step_axial_z_jacobian(
     qc = np.asarray(q_cur, dtype=np.float64)
     qt = np.asarray(q_tgt, dtype=np.float64)
     J = kin.jacobian(qc)
-    dx_w = np.array([0.0, 0.0, float(dz_m), 0.0, 0.0, 0.0], dtype=np.float64)
-    J_pinv = J.T @ np.linalg.inv(J @ J.T + (damping ** 2) * np.eye(6))
+    sigma_min = float(np.linalg.svd(J, compute_uv=False)[-1])
+
+    if axis_w is None:
+        ax = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        ax = np.asarray(axis_w, dtype=np.float64).reshape(3)
+        ax = ax / max(float(np.linalg.norm(ax)), 1e-9)
+    dx_w = np.array([float(dz_m) * ax[0], float(dz_m) * ax[1], float(dz_m) * ax[2], 0.0, 0.0, 0.0], dtype=np.float64)
+
+    eff_damp = float(damping)
+    if sigma_min < 0.015:
+        t_sing = max(0.0, (0.015 - sigma_min) / 0.015)
+        eff_damp = max(eff_damp, eff_damp + 0.025 * t_sing)
+    J_pinv = J.T @ np.linalg.inv(J @ J.T + (eff_damp ** 2) * np.eye(6))
     dq = J_pinv @ dx_w
 
-    push = np.zeros(7, dtype=np.float64)
-    for k in range(7):
-        if (qc[k] - kin.lo[k]) < 0.12:
-            push[k] = 0.12 - (qc[k] - kin.lo[k])
-        elif (kin.hi[k] - qc[k]) < 0.12:
-            push[k] = -(0.12 - (kin.hi[k] - qc[k]))
-    if np.any(push != 0.0):
-        N_exact = np.eye(7) - np.linalg.pinv(J, rcond=1e-4) @ J
-        dq = dq + 0.15 * (N_exact @ push)
+    ns_scale = float(np.clip((sigma_min - 0.005) / 0.010, 0.0, 1.0))
+    if ns_scale > 0.0:
+        push = np.zeros(7, dtype=np.float64)
+        for k in range(7):
+            if (qc[k] - kin.lo[k]) < 0.12:
+                push[k] = 0.12 - (qc[k] - kin.lo[k])
+            elif (kin.hi[k] - qc[k]) < 0.12:
+                push[k] = -(0.12 - (kin.hi[k] - qc[k]))
+        if np.any(push != 0.0):
+            N_damp = np.eye(7) - J_pinv @ J
+            dq = dq + (0.15 * ns_scale) * (N_damp @ push)
 
     max_abs = float(np.max(np.abs(dq)))
     if max_abs > float(max_dq_rad):
         dq = dq * (float(max_dq_rad) / max_abs)
+    q_cl = float(q_clamp_rad)
+    if sigma_min < 0.015:
+        q_cl = min(q_cl, 0.010 + 0.010 * (sigma_min / 0.015))
     diff = (qt + dq) - qc
     max_diff = float(np.max(np.abs(diff)))
-    if max_diff > float(q_clamp_rad):
-        diff = diff * (float(q_clamp_rad) / max_diff)
+    if max_diff > q_cl:
+        diff = diff * (q_cl / max_diff)
     qt_new = np.clip(qc + diff, kin.lo + 0.002, kin.hi - 0.002)
     cmd = np.zeros(8, dtype=np.float32)
     cmd[:7] = qt_new.astype(np.float32)
-    cmd[7] = clamp_gripper_command(grip_cmd, fq_margin, fq_slam_guard)
+    cmd[7] = clamp_gripper_command(grip_cmd, fq_margin, fq_slam_guard, fq_min_thr=fq_min_thr)
     return cmd, qt_new
 
 

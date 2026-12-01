@@ -70,7 +70,6 @@ try:
         WideP1P2GraspController,
         WristSE2LocalSkill,
         close_wrist_hires_renderer,
-        estimate_tool_wrench,
         load_wrist_se2_actor,
     )
     from .wide_types import (
@@ -82,6 +81,7 @@ try:
         Z_SOCKET_INSPECT,
         Z_SOCKET_TRANSIT,
         table_z_at,
+        tool_axial_axis,
     )
 except ImportError:
     import wide_rgb_localizer as wloc
@@ -102,7 +102,6 @@ except ImportError:
         WideP1P2GraspController,
         WristSE2LocalSkill,
         close_wrist_hires_renderer,
-        estimate_tool_wrench,
         load_wrist_se2_actor,
     )
     from wide_types import (
@@ -114,6 +113,7 @@ except ImportError:
         Z_SOCKET_INSPECT,
         Z_SOCKET_TRANSIT,
         table_z_at,
+        tool_axial_axis,
     )
 
 CAMERAS = ("front", "left_wrist", "wrist")
@@ -122,6 +122,15 @@ _ARM_ACT_SLICE = slice(24, 31)
 
 class _HoldStubSkill:
     """Safe stationary placeholder when no P4 or P7 checkpoint is supplied."""
+
+    free_drop_verified: bool = True
+    p4_creeping: bool = False
+    seat_frozen: bool = False
+    needs_retract_retry: bool = False
+
+    def measure_wrench(self, task, q_cur: np.ndarray, R_cur: np.ndarray) -> tuple[np.ndarray, float]:
+        del task, q_cur, R_cur
+        return np.zeros(6, dtype=np.float64), 0.0
 
     def reset_phase(self, phase: int, obs: dict, task, target_est: TargetEstimate2D | None = None) -> None:
         self._q_hold = np.asarray(obs["observation.state"][6:13], dtype=np.float32).copy()
@@ -209,7 +218,7 @@ def run_episode(
             else _HoldStubSkill()
         )
         p7_skill = (
-            WristSE2LocalSkill(kin, p7_bundle[0], p7_bundle[1], dev, subtask="p7_holder", enable_p4_unjam=False)
+            WristSE2LocalSkill(kin, p7_bundle[0], p7_bundle[1], dev, subtask="p7_holder", enable_p4_unjam=True)
             if p7_bundle is not None
             else _HoldStubSkill()
         )
@@ -240,7 +249,14 @@ def run_episode(
         p0_q_trace: list[np.ndarray] = [q_home0.astype(np.float64).copy()]
         q_tgt: np.ndarray = q_home0.astype(np.float64).copy()
         q_p8_hold: np.ndarray = q_home0.astype(np.float32).copy()
-        tau_p4_free: np.ndarray = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+        p5_ik_wps: list[np.ndarray] = []
+        p5_ik_idx: int = 0
+        p9_ik_wps: list[np.ndarray] = []
+        p9_ik_idx: int = 0
+        p4_retry_stage: int = 0  # 0=none, 1=lifting, 2=descending
+        p4_retry_count: int = 0
+        p4_retry_settle: int = 0
+        p4_retry_plan: TransitPlan | None = None
         prev_fq_min = 0.050
         step_done = 0
 
@@ -263,9 +279,19 @@ def run_episode(
                 p0_q_trace.append(q_cur.copy())
 
             f_est_n = None
+            free_drop_ok: bool | None = None
+            p4_creeping = False
+            p4_seat_frozen = False
             if cur_phase == 4:
                 _, R_cur = kin.fk(q_cur)
-                _, f_est_n = estimate_tool_wrench(kin, task, q_cur, R_cur, tau_p4_free)
+                _, f_est_n = p4_skill.measure_wrench(task, q_cur, R_cur)
+                free_drop_ok = bool(getattr(p4_skill, "free_drop_verified", True))
+                p4_creeping = bool(getattr(p4_skill, "p4_creeping", False))
+                p4_seat_frozen = bool(getattr(p4_skill, "seat_frozen", False))
+            elif cur_phase == 7:
+                _, R_cur = kin.fk(q_cur)
+                _, f_est_n = p7_skill.measure_wrench(task, q_cur, R_cur)
+                free_drop_ok = bool(getattr(p7_skill, "free_drop_verified", True))
 
             sw_transit_status: TransitStatus | None = last_transit_status
             if cur_phase == 0 and not p0_refined:
@@ -281,6 +307,10 @@ def run_episode(
                 transit_status=sw_transit_status,
                 fq_qpos=fq_qpos,
                 f_est_n=f_est_n,
+                free_drop_verified=free_drop_ok,
+                p4_creeping=p4_creeping,
+                p4_seat_frozen=p4_seat_frozen,
+                p4_retrying=(cur_phase == 4 and p4_retry_stage > 0),
             )
 
             if new_phase != cur_phase:
@@ -289,7 +319,13 @@ def run_episode(
                 q_tgt = q_cur.copy()
                 last_transit_status = TransitStatus(active=False, arrived=False)
                 active_plan = None
-                tau_p4_free = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+                p5_ik_wps = []
+                p5_ik_idx = 0
+                p9_ik_wps = []
+                p9_ik_idx = 0
+                p4_retry_stage = 0
+                p4_retry_settle = 0
+                p4_retry_plan = None
 
                 if args.stop_after_phase is not None and cur_phase >= args.stop_after_phase:
                     break
@@ -311,7 +347,13 @@ def run_episode(
                     )
                     last_transit_status = TransitStatus(active=True, arrived=False)
                 elif cur_phase == 4:
+                    p4_retry_count = 0
                     p4_skill.reset_phase(4, obs, task, target_est=socket_est)
+                elif cur_phase == 5:
+                    if float(q_cur[3]) > 1.25 or kin.min_singular_value(q_cur) < 0.02:
+                        p5_ik_wps = transit.plan_vertical_lift_waypoints(
+                            q_cur, 0.042, axis_w=tool_axial_axis(), n_waypoints=10, min_table_m=-0.010
+                        )
                 elif cur_phase == 6:
                     q_mem = sw.q_p2_lift_mem.astype(np.float64) if sw.q_p2_lift_mem is not None else q_cur
                     active_plan = transit.plan_socket_to_holder_mem(q_cur, q_mem, z_transit=Z_SOCKET_TRANSIT)
@@ -320,6 +362,16 @@ def run_episode(
                     p7_skill.reset_phase(7, obs, task, target_est=holder_est)
                 elif cur_phase == 8:
                     q_p8_hold = raw_st[6:13].copy()
+                elif cur_phase == 9:
+                    if float(q_cur[3]) > 1.25 or kin.min_singular_value(q_cur) < 0.02:
+                        z_tgt9_init = max(
+                            Z_CLEAR_ABOVE_PLUG,
+                            sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else Z_CLEAR_ABOVE_PLUG,
+                        )
+                        dz9_init = max(0.030, z_tgt9_init - float(raw_st[2]))
+                        p9_ik_wps = transit.plan_vertical_lift_waypoints(
+                            q_cur, dz9_init, axis_w=tool_axial_axis(), n_waypoints=8, min_table_m=-0.008
+                        )
                 elif cur_phase == 10:
                     active_plan = transit.plan_clear_to_home(
                         q_cur, p0_q_trace, q_home0.astype(np.float64), z_clear=Z_CLEAR_ABOVE_PLUG
@@ -362,47 +414,139 @@ def run_episode(
                     )
                     last_transit_status = TransitStatus(active=True, arrived=False)
             elif cur_phase == 4:
-                cmd = p4_skill.compute_action(
-                    4,
-                    phase_step,
-                    obs,
-                    task,
-                    fq_margin,
-                    fq_slam_guard,
-                    target_est=socket_est,
-                    p4_above_rim=sw.p4_above_rim(float(raw_st[2])),
-                    switcher_settle_steps=sw.settle_steps,
-                )
+                if (
+                    p4_retry_stage == 0
+                    and getattr(p4_skill, "needs_retract_retry", False)
+                    and p4_retry_count < 1
+                    and i < args.max_steps - 900
+                ):
+                    p4_retry_count += 1
+                    p4_retry_settle = 0
+                    p_cur4, _ = kin.fk(q_cur)
+                    dz_retry = max(0.025, float(Z_SOCKET_INSPECT) - float(p_cur4[2]))
+                    p4_retry_plan = transit.plan_vertical_retract(
+                        q_cur, dz_retry, hold_usb=True, description="p4_retract_retry_lift"
+                    )
+                    p4_retry_stage = 1
+                if p4_retry_stage == 1:
+                    assert p4_retry_plan is not None
+                    cmd, st_r = transit.step_plan(p4_retry_plan, q_cur, fq_margin, fq_slam_guard)
+                    if st_r.arrived:
+                        new_sock = wloc.refine_overhead_wrist(task, obs, "socket", socket_est)
+                        shift_m = float(np.linalg.norm(np.array(new_sock.xy_m) - np.array(socket_est.xy_m)))
+                        if np.isfinite(shift_m) and shift_m <= 0.0025 and float(new_sock.confidence) > 0.0:
+                            socket_est = new_sock
+                            loc_diag["socket_b_retry_conf"] = round(float(socket_est.confidence), 3)
+                        z_socket_hover = float(table_z_at(*socket_est.xy_m)) + 0.0267
+                        p4_retry_plan = transit.plan_vertical_align_and_descend(
+                            q_cur, socket_est, z_socket_hover, hold_usb=True, description="p4_retry_descend"
+                        )
+                        p4_retry_stage = 2
+                        p4_retry_settle = 0
+                elif p4_retry_stage == 2:
+                    assert p4_retry_plan is not None
+                    cmd, st_r = transit.step_plan(p4_retry_plan, q_cur, fq_margin, fq_slam_guard)
+                    if st_r.arrived:
+                        p4_retry_settle += 1
+                        if p4_retry_settle >= 2:
+                            p4_skill.reset_phase(4, obs, task, target_est=socket_est)
+                            sw.p4_entry_z = float(raw_st[2])
+                            p4_retry_stage = 0
+                            p4_retry_plan = None
+                else:
+                    cmd = p4_skill.compute_action(
+                        4,
+                        phase_step,
+                        obs,
+                        task,
+                        fq_margin,
+                        fq_slam_guard,
+                        target_est=socket_est,
+                        p4_above_rim=sw.p4_above_rim(float(raw_st[2])),
+                        switcher_settle_steps=sw.settle_steps,
+                        remaining_steps=args.max_steps - i,
+                    )
             elif cur_phase == 5:
-                rem_w = (sw.min_dock_z + 0.042) - float(raw_st[2]) if np.isfinite(sw.min_dock_z) else 0.042
-                dz_w = float(np.clip(0.35 * rem_w, 0.0, 0.0010))
-                cmd, q_tgt = step_axial_z_jacobian(
-                    kin, q_cur, q_tgt, dz_w, grip_cmd=0.98, fq_margin=fq_margin, fq_slam_guard=fq_slam_guard
-                )
+                if p5_ik_wps:
+                    while p5_ik_idx < len(p5_ik_wps) - 1:
+                        if float(np.max(np.abs(p5_ik_wps[p5_ik_idx] - q_cur))) < 0.012:
+                            p5_ik_idx += 1
+                        else:
+                            break
+                    diff5 = p5_ik_wps[p5_ik_idx] - q_cur
+                    max_d5 = float(np.max(np.abs(diff5)))
+                    dq_cap5 = 0.012 if p5_ik_idx < 3 else 0.018
+                    step5 = diff5 * min(1.0, dq_cap5 / max(max_d5, 1e-9))
+                    q_tgt = np.clip(q_cur + step5, kin.lo + 0.002, kin.hi - 0.002)
+                    cmd = np.zeros(8, dtype=np.float32)
+                    cmd[:7] = q_tgt.astype(np.float32)
+                    cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard)
+                else:
+                    rem_w = (sw.min_dock_z + 0.042) - float(raw_st[2]) if np.isfinite(sw.min_dock_z) else 0.042
+                    dz_w = float(np.clip(0.35 * rem_w, 0.0, 0.0010))
+                    cmd, q_tgt = step_axial_z_jacobian(
+                        kin,
+                        q_cur,
+                        q_tgt,
+                        dz_w,
+                        grip_cmd=0.98,
+                        fq_margin=fq_margin,
+                        fq_slam_guard=fq_slam_guard,
+                        axis_w=tool_axial_axis(),
+                    )
             elif cur_phase == 6:
                 assert active_plan is not None
                 cmd, last_transit_status = transit.step_plan(active_plan, q_cur, fq_margin, fq_slam_guard)
             elif cur_phase == 7:
                 cmd = p7_skill.compute_action(
-                    7, phase_step, obs, task, fq_margin, fq_slam_guard, target_est=holder_est
+                    7,
+                    phase_step,
+                    obs,
+                    task,
+                    fq_margin,
+                    fq_slam_guard,
+                    target_est=holder_est,
+                    switcher_settle_steps=sw.settle_steps,
+                    remaining_steps=args.max_steps - i,
                 )
             elif cur_phase == 8:
                 cmd = step_smooth_release(q_p8_hold, phase_step, ramp_steps=30, start_grip=0.98)
             elif cur_phase == 9:
-                z_tgt9 = max(
-                    Z_CLEAR_ABOVE_PLUG,
-                    sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else Z_CLEAR_ABOVE_PLUG,
-                )
-                rem9 = z_tgt9 - float(raw_st[2])
-                dz9 = float(np.clip(0.40 * rem9, 0.0, 0.0014))
-                cmd, q_tgt = step_axial_z_jacobian(
-                    kin, q_cur, q_tgt, dz9, grip_cmd=0.0, fq_margin=fq_margin, fq_slam_guard=fq_slam_guard
-                )
+                if p9_ik_wps:
+                    while p9_ik_idx < len(p9_ik_wps) - 1:
+                        if float(np.max(np.abs(p9_ik_wps[p9_ik_idx] - q_cur))) < 0.015:
+                            p9_ik_idx += 1
+                        else:
+                            break
+                    diff9 = p9_ik_wps[p9_ik_idx] - q_cur
+                    max_d9 = float(np.max(np.abs(diff9)))
+                    step9 = diff9 * min(1.0, 0.024 / max(max_d9, 1e-9))
+                    q_tgt = np.clip(q_cur + step9, kin.lo + 0.002, kin.hi - 0.002)
+                    cmd = np.zeros(8, dtype=np.float32)
+                    cmd[:7] = q_tgt.astype(np.float32)
+                    cmd[7] = 0.0
+                else:
+                    z_tgt9 = max(
+                        Z_CLEAR_ABOVE_PLUG,
+                        sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else Z_CLEAR_ABOVE_PLUG,
+                    )
+                    rem9 = z_tgt9 - float(raw_st[2])
+                    dz9 = float(np.clip(0.40 * rem9, 0.0, 0.0014))
+                    cmd, q_tgt = step_axial_z_jacobian(
+                        kin,
+                        q_cur,
+                        q_tgt,
+                        dz9,
+                        grip_cmd=0.0,
+                        fq_margin=fq_margin,
+                        fq_slam_guard=fq_slam_guard,
+                        axis_w=tool_axial_axis(),
+                    )
             elif cur_phase == 10:
                 assert active_plan is not None
                 cmd, last_transit_status = transit.step_plan(active_plan, q_cur, fq_margin, fq_slam_guard)
             else:
-                cmd = step_home_brake(q_cur, q_home0.astype(np.float64), max_dq_rad=0.025)
+                cmd = step_home_brake(q_cur, q_home0.astype(np.float64), max_dq_rad=0.030)
 
             # Eval-only ground-truth telemetry AFTER action computation (zero leakage to controller)
             _record_eval_telemetry(task, cur_phase, raw_st, q_home0, stats)
