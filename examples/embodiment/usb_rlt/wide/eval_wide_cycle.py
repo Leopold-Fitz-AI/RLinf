@@ -73,13 +73,20 @@ try:
         load_wrist_se2_actor,
     )
     from .wide_types import (
+        BLIND_TABLE_Z_SAFETY_PAD_M,
         TargetEstimate2D,
         TransitPlan,
         TransitStatus,
-        Z_CLEAR_ABOVE_PLUG,
-        Z_HOLDER_INSPECT,
+        Z_CLEAR_ABOVE_PLUG_REL_M,
+        Z_HOLDER_HOVER_REL_M,
+        Z_HOLDER_INSPECT_BLIND_MIN,
+        Z_HOLDER_INSPECT_REL_M,
+        Z_OVER_TABLE_FLOOR_REL_M,
+        Z_SOCKET_HOVER_REL_M,
         Z_SOCKET_INSPECT,
-        Z_SOCKET_TRANSIT,
+        Z_SOCKET_INSPECT_REL_M,
+        Z_SOCKET_TRANSIT_REL_M,
+        resolve_table_z,
         table_z_at,
         tool_axial_axis,
     )
@@ -105,13 +112,20 @@ except ImportError:
         load_wrist_se2_actor,
     )
     from wide_types import (
+        BLIND_TABLE_Z_SAFETY_PAD_M,
         TargetEstimate2D,
         TransitPlan,
         TransitStatus,
-        Z_CLEAR_ABOVE_PLUG,
-        Z_HOLDER_INSPECT,
+        Z_CLEAR_ABOVE_PLUG_REL_M,
+        Z_HOLDER_HOVER_REL_M,
+        Z_HOLDER_INSPECT_BLIND_MIN,
+        Z_HOLDER_INSPECT_REL_M,
+        Z_OVER_TABLE_FLOOR_REL_M,
+        Z_SOCKET_HOVER_REL_M,
         Z_SOCKET_INSPECT,
-        Z_SOCKET_TRANSIT,
+        Z_SOCKET_INSPECT_REL_M,
+        Z_SOCKET_TRANSIT_REL_M,
+        resolve_table_z,
         table_z_at,
         tool_axial_axis,
     )
@@ -132,7 +146,15 @@ class _HoldStubSkill:
         del task, q_cur, R_cur
         return np.zeros(6, dtype=np.float64), 0.0
 
-    def reset_phase(self, phase: int, obs: dict, task, target_est: TargetEstimate2D | None = None) -> None:
+    def reset_phase(
+        self,
+        phase: int,
+        obs: dict,
+        task,
+        target_est: TargetEstimate2D | None = None,
+        **kwargs,
+    ) -> None:
+        del phase, task, target_est, kwargs
         self._q_hold = np.asarray(obs["observation.state"][6:13], dtype=np.float32).copy()
 
     def compute_action(
@@ -229,18 +251,41 @@ def run_episode(
         dt_loc_a_ms = (time.time() - t_loc_a) * 1000.0
         holder_est: TargetEstimate2D = holder_est_a
         socket_est: TargetEstimate2D = socket_est_a
+        z_holder_a = getattr(holder_est_a, "z_table_m", None)
+        z_socket_a = getattr(socket_est_a, "z_table_m", None)
+        z_holder_tbl = resolve_table_z(holder_est_a.xy_m, holder_est_a)
+        z_socket_tbl = resolve_table_z(socket_est_a.xy_m, socket_est_a)
         loc_diag: dict[str, float | str | int | None] = dict(
             stage_a_ms=round(dt_loc_a_ms, 1),
             holder_a_conf=round(float(holder_est_a.confidence), 3),
             socket_a_conf=round(float(socket_est_a.confidence), 3),
             holder_a_slot=getattr(holder_est_a, "occupied_slot_idx", None),
+            holder_a_z_m=round(float(z_holder_a), 5) if (z_holder_a is not None and np.isfinite(z_holder_a)) else None,
+            socket_a_z_m=round(float(z_socket_a), 5) if (z_socket_a is not None and np.isfinite(z_socket_a)) else None,
         )
 
-        # Initial P0 Part 1 plan: Home -> high side staging -> holder_inspect (z = 0.875 m)
+        # Conservative table-AABB safety ceiling during initial blind P0 transit (before Stage B).
+        dz_a_h = (
+            (z_holder_tbl - float(table_z_at(*holder_est_a.xy_m)))
+            if (z_holder_a is not None and np.isfinite(z_holder_a))
+            else 0.0
+        )
+        kin.set_table_z_offset(max(BLIND_TABLE_Z_SAFETY_PAD_M, dz_a_h + 0.010))
+
+        # Initial P0 Part 1 plan: Home -> high side staging -> safe holder_inspect above raised plug.
+        # When Stage A gives high-confidence z_table_m, adapt inspect height (~+88 mm above table,
+        # >= +26 mm finger clearance above upright plug) for optimal wrist camera depth; else blind 0.898 m.
+        if z_holder_a is not None and np.isfinite(z_holder_a) and float(holder_est_a.confidence) >= 0.7:
+            p0_z_inspect = float(np.clip(z_holder_tbl + Z_HOLDER_INSPECT_REL_M, 0.875, 0.900))
+        else:
+            p0_z_inspect = float(Z_HOLDER_INSPECT_BLIND_MIN)
+        p0_z_high = min(0.912, p0_z_inspect + 0.012)
         active_plan: TransitPlan | None = transit.plan_home_to_holder_inspect(
-            q_home0.astype(np.float64), holder_est_a, z_inspect=Z_HOLDER_INSPECT
+            q_home0.astype(np.float64), holder_est_a, z_high=p0_z_high, z_inspect=p0_z_inspect
         )
         p0_refined = False
+        p0_reinspect_done = False
+        p0_prev_cand: TargetEstimate2D | None = None
         p3_refined = False
         last_transit_status: TransitStatus = TransitStatus(active=True, arrived=False)
 
@@ -275,7 +320,7 @@ def run_episode(
             fq_margin = np.asarray(fq_qpos - task.finger_lower, dtype=np.float32)
             fq_slam_guard, prev_fq_min = compute_fq_slam_guard(fq_margin, prev_fq_min)
 
-            if cur_phase == 0 and (not p0_refined) and should_record_p0_trace(raw_st[:3]):
+            if cur_phase == 0 and (not p0_refined) and should_record_p0_trace(raw_st[:3], z_floor=p0_z_inspect - 0.002):
                 p0_q_trace.append(q_cur.copy())
 
             f_est_n = None
@@ -299,6 +344,7 @@ def run_episode(
             elif cur_phase == 3 and not p3_refined:
                 sw_transit_status = TransitStatus(active=True, arrived=False, reason="awaiting_stage_b_socket")
 
+            active_z_table_ref = z_socket_tbl if cur_phase in (3, 4, 5) else z_holder_tbl
             new_phase, cmd_ov = sw.step_update(
                 i,
                 raw_st,
@@ -311,6 +357,7 @@ def run_episode(
                 p4_creeping=p4_creeping,
                 p4_seat_frozen=p4_seat_frozen,
                 p4_retrying=(cur_phase == 4 and p4_retry_stage > 0),
+                z_table_ref=active_z_table_ref,
             )
 
             if new_phase != cur_phase:
@@ -331,50 +378,83 @@ def run_episode(
                     break
 
                 if cur_phase == 0:
-                    z_holder_hover = float(table_z_at(*holder_est.xy_m)) + 0.0307
+                    kin.set_table_z_ref(holder_est.xy_m, z_holder_tbl)
+                    z_holder_hover = z_holder_tbl + Z_HOLDER_HOVER_REL_M
                     active_plan = transit.plan_vertical_align_and_descend(
                         q_cur, holder_est, z_holder_hover, hold_usb=False, description="p0_retry_align"
                     )
                     last_transit_status = TransitStatus(active=True, arrived=False)
                 elif cur_phase == 1:
-                    p12_skill.reset_phase(1, obs, task, target_est=holder_est)
+                    kin.set_table_z_ref(holder_est.xy_m, z_holder_tbl)
+                    p12_skill.reset_phase(1, obs, task, target_est=holder_est, z_table_ref=z_holder_tbl)
                 elif cur_phase == 2:
-                    p12_skill.reset_phase(2, obs, task, target_est=holder_est)
+                    kin.set_table_z_ref(holder_est.xy_m, z_holder_tbl)
+                    p12_skill.reset_phase(2, obs, task, target_est=holder_est, z_table_ref=z_holder_tbl)
                 elif cur_phase == 3:
                     p3_refined = False
+                    z_sock_prior_a = (
+                        resolve_table_z(socket_est_a.xy_m, socket_est_a)
+                        if (z_socket_a is not None and np.isfinite(z_socket_a))
+                        else z_holder_tbl
+                    )
+                    # Conservative ceiling accounts for up to ±1.5 deg table tilt between holder and socket.
+                    z_sock_base = max(z_holder_tbl, z_sock_prior_a)
+                    z_sock_ceiling = z_sock_base + 0.008
+                    z_socket_tbl = z_sock_prior_a
+                    kin.set_table_z_ref(socket_est_a.xy_m, z_sock_ceiling)
+                    z_sock_inspect = float(np.clip(z_sock_base + Z_SOCKET_INSPECT_REL_M, Z_SOCKET_INSPECT, 0.905))
+                    z_sock_transit = max(z_sock_inspect, z_sock_base + Z_SOCKET_TRANSIT_REL_M)
                     active_plan = transit.plan_holder_to_socket_inspect(
-                        q_cur, socket_est_a, z_transit=Z_SOCKET_TRANSIT, z_inspect=Z_SOCKET_INSPECT
+                        q_cur, socket_est_a, z_transit=z_sock_transit, z_inspect=z_sock_inspect
                     )
                     last_transit_status = TransitStatus(active=True, arrived=False)
                 elif cur_phase == 4:
                     p4_retry_count = 0
-                    p4_skill.reset_phase(4, obs, task, target_est=socket_est)
+                    kin.set_table_z_ref(socket_est.xy_m, z_socket_tbl)
+                    p4_skill.reset_phase(4, obs, task, target_est=socket_est, z_table_ref=z_socket_tbl)
                 elif cur_phase == 5:
+                    kin.set_table_z_ref(socket_est.xy_m, z_socket_tbl)
                     if float(q_cur[3]) > 1.25 or kin.min_singular_value(q_cur) < 0.02:
                         p5_ik_wps = transit.plan_vertical_lift_waypoints(
                             q_cur, 0.042, axis_w=tool_axial_axis(), n_waypoints=10, min_table_m=-0.010
                         )
                 elif cur_phase == 6:
+                    dz_h = z_holder_tbl - float(table_z_at(*holder_est.xy_m))
+                    dz_s = z_socket_tbl - float(table_z_at(*socket_est.xy_m))
+                    kin.set_table_z_offset(max(dz_h, dz_s) + 0.006)
+                    z_p6_transit = max(z_holder_tbl, z_socket_tbl) + Z_SOCKET_TRANSIT_REL_M
                     q_mem = sw.q_p2_lift_mem.astype(np.float64) if sw.q_p2_lift_mem is not None else q_cur
-                    active_plan = transit.plan_socket_to_holder_mem(q_cur, q_mem, z_transit=Z_SOCKET_TRANSIT)
+                    active_plan = transit.plan_socket_to_holder_mem(q_cur, q_mem, z_transit=z_p6_transit)
                     last_transit_status = TransitStatus(active=True, arrived=False)
                 elif cur_phase == 7:
-                    p7_skill.reset_phase(7, obs, task, target_est=holder_est)
+                    kin.set_table_z_ref(holder_est.xy_m, z_holder_tbl)
+                    p7_skill.reset_phase(7, obs, task, target_est=holder_est, z_table_ref=z_holder_tbl)
                 elif cur_phase == 8:
                     q_p8_hold = raw_st[6:13].copy()
                 elif cur_phase == 9:
+                    kin.set_table_z_ref(holder_est.xy_m, z_holder_tbl)
                     if float(q_cur[3]) > 1.25 or kin.min_singular_value(q_cur) < 0.02:
+                        z_clear9 = z_holder_tbl + Z_CLEAR_ABOVE_PLUG_REL_M
                         z_tgt9_init = max(
-                            Z_CLEAR_ABOVE_PLUG,
-                            sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else Z_CLEAR_ABOVE_PLUG,
+                            z_clear9,
+                            sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else z_clear9,
                         )
                         dz9_init = max(0.030, z_tgt9_init - float(raw_st[2]))
                         p9_ik_wps = transit.plan_vertical_lift_waypoints(
                             q_cur, dz9_init, axis_w=tool_axial_axis(), n_waypoints=8, min_table_m=-0.008
                         )
                 elif cur_phase == 10:
+                    dz_h = z_holder_tbl - float(table_z_at(*holder_est.xy_m))
+                    dz_s = z_socket_tbl - float(table_z_at(*socket_est.xy_m))
+                    kin.set_table_z_offset(max(dz_h, dz_s) + 0.008)
+                    z_clear_p10 = min(0.910, max(z_holder_tbl + Z_CLEAR_ABOVE_PLUG_REL_M, p0_z_inspect))
+                    z_floor_p10 = max(z_holder_tbl + Z_OVER_TABLE_FLOOR_REL_M, z_socket_tbl + 0.055)
                     active_plan = transit.plan_clear_to_home(
-                        q_cur, p0_q_trace, q_home0.astype(np.float64), z_clear=Z_CLEAR_ABOVE_PLUG
+                        q_cur,
+                        p0_q_trace,
+                        q_home0.astype(np.float64),
+                        z_clear=z_clear_p10,
+                        z_over_table_floor=z_floor_p10,
                     )
                     last_transit_status = TransitStatus(active=True, arrived=False)
 
@@ -385,16 +465,47 @@ def run_episode(
                 cmd, last_transit_status = transit.step_plan(active_plan, q_cur, fq_margin, fq_slam_guard)
                 if (not p0_refined) and last_transit_status.arrived:
                     t_lb = time.time()
-                    holder_est = wloc.refine_overhead_wrist(task, obs, "holder", holder_est_a)
-                    loc_diag["holder_b_ms"] = round((time.time() - t_lb) * 1000.0, 1)
-                    loc_diag["holder_b_conf"] = round(float(holder_est.confidence), 3)
-                    loc_diag["holder_b_slot"] = getattr(holder_est, "occupied_slot_idx", None)
-                    p0_refined = True
-                    z_holder_hover = float(table_z_at(*holder_est.xy_m)) + 0.0307
-                    active_plan = transit.plan_vertical_align_and_descend(
-                        q_cur, holder_est, z_holder_hover, hold_usb=False, description="p0_refine_descend"
+                    cand_h = wloc.refine_overhead_wrist(task, obs, "holder", holder_est_a)
+                    jump_m = float(np.linalg.norm(np.array(cand_h.xy_m) - np.array(holder_est_a.xy_m)))
+                    low_conf_or_jump = float(cand_h.confidence) < 0.55 or (
+                        float(holder_est_a.confidence) >= 0.80 and jump_m > 0.015
                     )
-                    last_transit_status = TransitStatus(active=True, arrived=False)
+                    if low_conf_or_jump and not p0_reinspect_done:
+                        p0_reinspect_done = True
+                        p0_prev_cand = cand_h
+                        loc_diag["holder_b_retry_trigger_conf"] = round(float(cand_h.confidence), 3)
+                        z_retry_tbl = resolve_table_z(
+                            holder_est_a.xy_m,
+                            cand_h if getattr(cand_h, "z_table_m", None) is not None else holder_est_a,
+                        )
+                        z_reinspect = float(np.clip(z_retry_tbl + 0.078, 0.865, 0.896))
+                        kin.set_table_z_ref(holder_est_a.xy_m, z_retry_tbl, safety_pad_m=0.010)
+                        active_plan = transit.plan_vertical_align_and_descend(
+                            q_cur,
+                            holder_est_a,
+                            z_reinspect,
+                            hold_usb=False,
+                            description="p0_lowconf_reinspect",
+                            arrive_pos_tol_m=0.0010,
+                        )
+                        last_transit_status = TransitStatus(active=True, arrived=False)
+                    else:
+                        if p0_prev_cand is not None and float(p0_prev_cand.confidence) > float(cand_h.confidence) + 0.10:
+                            holder_est = p0_prev_cand
+                        else:
+                            holder_est = cand_h
+                        z_holder_tbl = resolve_table_z(holder_est.xy_m, holder_est)
+                        loc_diag["holder_b_ms"] = round((time.time() - t_lb) * 1000.0, 1)
+                        loc_diag["holder_b_conf"] = round(float(holder_est.confidence), 3)
+                        loc_diag["holder_b_slot"] = getattr(holder_est, "occupied_slot_idx", None)
+                        loc_diag["holder_b_z_m"] = round(z_holder_tbl, 5)
+                        p0_refined = True
+                        kin.set_table_z_ref(holder_est.xy_m, z_holder_tbl)
+                        z_holder_hover = z_holder_tbl + Z_HOLDER_HOVER_REL_M
+                        active_plan = transit.plan_vertical_align_and_descend(
+                            q_cur, holder_est, z_holder_hover, hold_usb=False, description="p0_refine_descend"
+                        )
+                        last_transit_status = TransitStatus(active=True, arrived=False)
             elif cur_phase in (1, 2):
                 cmd = p12_skill.compute_action(
                     cur_phase, phase_step, obs, task, fq_margin, fq_slam_guard, target_est=holder_est
@@ -405,10 +516,13 @@ def run_episode(
                 if (not p3_refined) and last_transit_status.arrived:
                     t_lb = time.time()
                     socket_est = wloc.refine_overhead_wrist(task, obs, "socket", socket_est_a)
+                    z_socket_tbl = resolve_table_z(socket_est.xy_m, socket_est)
                     loc_diag["socket_b_ms"] = round((time.time() - t_lb) * 1000.0, 1)
                     loc_diag["socket_b_conf"] = round(float(socket_est.confidence), 3)
+                    loc_diag["socket_b_z_m"] = round(z_socket_tbl, 5)
                     p3_refined = True
-                    z_socket_hover = float(table_z_at(*socket_est.xy_m)) + 0.0267
+                    kin.set_table_z_ref(socket_est.xy_m, z_socket_tbl)
+                    z_socket_hover = z_socket_tbl + Z_SOCKET_HOVER_REL_M
                     active_plan = transit.plan_vertical_align_and_descend(
                         q_cur, socket_est, z_socket_hover, hold_usb=True, description="p3_refine_descend"
                     )
@@ -423,7 +537,8 @@ def run_episode(
                     p4_retry_count += 1
                     p4_retry_settle = 0
                     p_cur4, _ = kin.fk(q_cur)
-                    dz_retry = max(0.025, float(Z_SOCKET_INSPECT) - float(p_cur4[2]))
+                    z_retry_insp = float(np.clip(z_socket_tbl + Z_SOCKET_INSPECT_REL_M, Z_SOCKET_INSPECT, 0.905))
+                    dz_retry = max(0.025, z_retry_insp - float(p_cur4[2]))
                     p4_retry_plan = transit.plan_vertical_retract(
                         q_cur, dz_retry, hold_usb=True, description="p4_retract_retry_lift"
                     )
@@ -436,8 +551,11 @@ def run_episode(
                         shift_m = float(np.linalg.norm(np.array(new_sock.xy_m) - np.array(socket_est.xy_m)))
                         if np.isfinite(shift_m) and shift_m <= 0.0025 and float(new_sock.confidence) > 0.0:
                             socket_est = new_sock
+                            z_socket_tbl = resolve_table_z(socket_est.xy_m, socket_est)
+                            kin.set_table_z_ref(socket_est.xy_m, z_socket_tbl)
                             loc_diag["socket_b_retry_conf"] = round(float(socket_est.confidence), 3)
-                        z_socket_hover = float(table_z_at(*socket_est.xy_m)) + 0.0267
+                            loc_diag["socket_b_retry_z_m"] = round(z_socket_tbl, 5)
+                        z_socket_hover = z_socket_tbl + Z_SOCKET_HOVER_REL_M
                         p4_retry_plan = transit.plan_vertical_align_and_descend(
                             q_cur, socket_est, z_socket_hover, hold_usb=True, description="p4_retry_descend"
                         )
@@ -449,7 +567,7 @@ def run_episode(
                     if st_r.arrived:
                         p4_retry_settle += 1
                         if p4_retry_settle >= 2:
-                            p4_skill.reset_phase(4, obs, task, target_est=socket_est)
+                            p4_skill.reset_phase(4, obs, task, target_est=socket_est, z_table_ref=z_socket_tbl)
                             sw.p4_entry_z = float(raw_st[2])
                             p4_retry_stage = 0
                             p4_retry_plan = None
@@ -465,6 +583,7 @@ def run_episode(
                         p4_above_rim=sw.p4_above_rim(float(raw_st[2])),
                         switcher_settle_steps=sw.settle_steps,
                         remaining_steps=args.max_steps - i,
+                        z_table_ref=z_socket_tbl,
                     )
             elif cur_phase == 5:
                 if p5_ik_wps:
@@ -508,6 +627,7 @@ def run_episode(
                     target_est=holder_est,
                     switcher_settle_steps=sw.settle_steps,
                     remaining_steps=args.max_steps - i,
+                    z_table_ref=z_holder_tbl,
                 )
             elif cur_phase == 8:
                 cmd = step_smooth_release(q_p8_hold, phase_step, ramp_steps=30, start_grip=0.98)
@@ -526,9 +646,10 @@ def run_episode(
                     cmd[:7] = q_tgt.astype(np.float32)
                     cmd[7] = 0.0
                 else:
+                    z_clear9 = z_holder_tbl + Z_CLEAR_ABOVE_PLUG_REL_M
                     z_tgt9 = max(
-                        Z_CLEAR_ABOVE_PLUG,
-                        sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else Z_CLEAR_ABOVE_PLUG,
+                        z_clear9,
+                        sw.min_clear_z + 0.060 if np.isfinite(sw.min_clear_z) else z_clear9,
                     )
                     rem9 = z_tgt9 - float(raw_st[2])
                     dz9 = float(np.clip(0.40 * rem9, 0.0, 0.0014))

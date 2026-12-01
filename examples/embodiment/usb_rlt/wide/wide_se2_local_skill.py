@@ -36,11 +36,11 @@ from scipy.spatial.transform import Rotation
 try:
     from .wide_coarse_transit import RobotOnlyKinematics, step_axial_z_jacobian
     from .wide_relative_switcher import clamp_gripper_command
-    from .wide_types import TargetEstimate2D, table_z_at, target_rotation_from_yaw, tool_axial_axis
+    from .wide_types import TargetEstimate2D, resolve_table_z, table_z_at, target_rotation_from_yaw, tool_axial_axis
 except ImportError:
     from wide_coarse_transit import RobotOnlyKinematics, step_axial_z_jacobian
     from wide_relative_switcher import clamp_gripper_command
-    from wide_types import TargetEstimate2D, table_z_at, target_rotation_from_yaw, tool_axial_axis
+    from wide_types import TargetEstimate2D, resolve_table_z, table_z_at, target_rotation_from_yaw, tool_axial_axis
 
 _ARM_ACT_SLICE = slice(24, 31)
 SE2_PROPRIO_DIM: int = 37
@@ -139,13 +139,15 @@ def extract_se2_tool_proprio(
     tau_entry: np.ndarray,
     stall_steps: int,
     prev_act6_tool: np.ndarray,
+    *,
+    z_table_ref: float | None = None,
 ) -> np.ndarray:
     """Build strictly 37D tool-frame SE(2)-invariant robot-only contact proprioception.
 
     Layout (37D, ZERO global XY, ZERO ``q_right``, ZERO world ``rotvec``, ZERO raw ``tau_act``):
       - ``[0:3]``   ``R_entry.T @ (tcp - tcp_entry) * 100`` (10 mm -> 1.0)
       - ``[3:6]``   ``rotvec(R_entry.T @ R_tool) * 10`` (0.1 rad -> 1.0)
-      - ``[6:7]``   ``(tcp_z - table_z_at(tcp_x, tcp_y)) * 20`` (50 mm -> 1.0)
+      - ``[6:7]``   ``(tcp_z - z_table_ref) * 20`` (50 mm -> 1.0; falls back to ``table_z_at``)
       - ``[7:10]``  ``R_tool.T @ [0, 0, -1]`` (unit gravity in tool frame)
       - ``[10:12]`` ``fq_margin * 500`` (Dex1-1 finger encoder margins)
       - ``[12:18]`` tool-frame gravity-subtracted contact wrench ``[f_tool/5, m_tool/0.5]``
@@ -165,9 +167,14 @@ def extract_se2_tool_proprio(
     delta_tcp_tool = np.clip((R_ent.T @ (p_tool - p_ent)) * 100.0, -5.0, 5.0)
     delta_rot_tool = np.clip(Rotation.from_matrix(R_ent.T @ R_tool).as_rotvec() * 10.0, -5.0, 5.0)
 
-    # Tilted-table-relative height & tool-frame gravity vector
+    # Local table-relative height & tool-frame gravity vector
+    z_tbl = (
+        float(z_table_ref)
+        if (z_table_ref is not None and np.isfinite(z_table_ref))
+        else float(table_z_at(float(p_tool[0]), float(p_tool[1])))
+    )
     z_rel_table = np.clip(
-        np.array([(float(p_tool[2]) - float(table_z_at(float(p_tool[0]), float(p_tool[1])))) * 20.0]),
+        np.array([(float(p_tool[2]) - z_tbl) * 20.0]),
         -5.0,
         5.0,
     )
@@ -646,6 +653,7 @@ class WristSE2LocalSkill:
         self._tau_g_entry: np.ndarray | None = None
         self._target_anchor_xy: np.ndarray | None = None
         self._target_anchor_z: float = 0.825
+        self._z_table_ref: float | None = None
         self._prev_act6: np.ndarray = np.zeros(6, dtype=np.float32)
         self._pending_dq: list[np.ndarray] = []
         self._stall_steps: int = 0
@@ -699,10 +707,16 @@ class WristSE2LocalSkill:
             return 0.0
         return float(np.median(self._fz_free_samples[-24:]))
 
+    def _resolve_z_table(self, x: float, y: float) -> float:
+        if self._z_table_ref is not None and np.isfinite(self._z_table_ref):
+            return float(self._z_table_ref)
+        return float(table_z_at(float(x), float(y)))
+
     def _update_free_drop(self, z_rel: float, wrench_tool: np.ndarray, f_damped: float) -> None:
         if self.free_drop_verified:
             return
-        if -0.0030 <= z_rel <= 0.0110 and f_damped < 2.2:
+        rim_z_thr = 0.0055 if self.subtask == "p4_insert" else 0.0040
+        if -0.0055 <= z_rel <= 0.0110 and f_damped < 2.2:
             fz_up = float(-wrench_tool[2])
             if self._drop_start_z is None or self._drop_min_z is None:
                 self._drop_start_z = z_rel
@@ -714,7 +728,7 @@ class WristSE2LocalSkill:
                     self._drop_min_z = z_rel
                     if f_damped < 1.6:
                         self._fz_free_samples.append(fz_up)
-                if (self._drop_start_z - self._drop_min_z) >= 0.0050:
+                if (self._drop_start_z - self._drop_min_z) >= 0.0050 and self._drop_min_z <= rim_z_thr:
                     self.free_drop_verified = True
             else:
                 self._drop_start_z = z_rel
@@ -742,6 +756,8 @@ class WristSE2LocalSkill:
         obs: dict,
         task,
         target_est: TargetEstimate2D | None = None,
+        *,
+        z_table_ref: float | None = None,
     ) -> None:
         raw14 = np.asarray(obs["observation.state"][:14], dtype=np.float64)
         q_cur = raw14[6:13].copy()
@@ -753,9 +769,17 @@ class WristSE2LocalSkill:
         self._R_entry = R_cur.copy()
         self._tau_entry = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
         self._tau_g_entry = self.kin.gravity_torque(q_cur)
+        z_est = (
+            float(z_table_ref)
+            if (z_table_ref is not None and np.isfinite(z_table_ref))
+            else getattr(target_est, "z_table_m", None)
+        )
+        self._z_table_ref = float(z_est) if (z_est is not None and np.isfinite(z_est)) else None
         if self.subtask == "p4_insert" and target_est is not None:
             self._target_anchor_xy = np.array([float(target_est.xy_m[0]), float(target_est.xy_m[1])], dtype=np.float64)
-            self._target_anchor_z = float(table_z_at(float(target_est.xy_m[0]), float(target_est.xy_m[1]))) + 0.0203
+            self._target_anchor_z = (
+                self._resolve_z_table(float(target_est.xy_m[0]), float(target_est.xy_m[1])) + 0.0203
+            )
         else:
             self._target_anchor_xy = p_cur[:2].copy()
             self._target_anchor_z = float(p_cur[2])
@@ -802,7 +826,7 @@ class WristSE2LocalSkill:
         is_p4 = self.subtask == "p4_insert"
         anchor_xy = self._target_anchor_xy if self._target_anchor_xy is not None else self._tcp_entry[:2]
         axis_up = tool_axial_axis()
-        z_tbl = float(table_z_at(float(anchor_xy[0]), float(anchor_xy[1])))
+        z_tbl = self._resolve_z_table(float(anchor_xy[0]), float(anchor_xy[1]))
         z_nom_clear = z_tbl + (0.0155 if is_p4 else 0.0145)
         z_clear = max(float(p_cur[2]) + 0.0045, z_nom_clear) if float(p_cur[2]) < (z_tbl + 0.0125) else max(float(p_cur[2]) + 0.0020, z_nom_clear)
 
@@ -912,8 +936,9 @@ class WristSE2LocalSkill:
                     fq_min_thr=fq_thr,
                 )
             min_clear_z_rel = 0.0145 if is_p4 else 0.0135
+            z_tbl_cur = self._resolve_z_table(float(p_cur[0]), float(p_cur[1]))
             lifted_ok = (
-                ((float(p_cur[2]) - self._unjam_lift_start_z) >= 0.0038 or float(self._unjam_lift_start_z) >= (float(table_z_at(float(p_cur[0]), float(p_cur[1]))) + min_clear_z_rel))
+                ((float(p_cur[2]) - self._unjam_lift_start_z) >= 0.0038 or float(self._unjam_lift_start_z) >= (z_tbl_cur + min_clear_z_rel))
                 and z_rel >= min_clear_z_rel
                 and f_est_n < 0.55
             )
@@ -960,7 +985,7 @@ class WristSE2LocalSkill:
                 settled2 = float(np.linalg.norm(err_xy)) < 0.00025
             if settled2 or self._unjam_stage_steps <= 0:
                 # Pre-solve exact pure-axial Cartesian-IK probe waypoints down to z_rel = +2.0 mm
-                z_tbl = float(table_z_at(float(self._unjam_target_p[0]), float(self._unjam_target_p[1])))
+                z_tbl = self._resolve_z_table(float(self._unjam_target_p[0]), float(self._unjam_target_p[1]))
                 z_bot = z_tbl + 0.0020
                 dz_tot = max(0.006, float(p_cur[2]) - z_bot)
                 self._unjam_stage = 3
@@ -1070,11 +1095,14 @@ class WristSE2LocalSkill:
         p4_above_rim: bool = True,
         switcher_settle_steps: int = 0,
         remaining_steps: int = 3600,
+        z_table_ref: float | None = None,
     ) -> np.ndarray:
         raw14 = np.asarray(obs["observation.state"][:14], dtype=np.float64)
         q_cur = raw14[6:13]
         if self._q_tgt is None:
-            self.reset_phase(phase, obs, task, target_est=target_est)
+            self.reset_phase(phase, obs, task, target_est=target_est, z_table_ref=z_table_ref)
+        elif z_table_ref is not None and np.isfinite(z_table_ref):
+            self._z_table_ref = float(z_table_ref)
         assert (
             self._q_tgt is not None
             and self._tcp_entry is not None
@@ -1093,7 +1121,7 @@ class WristSE2LocalSkill:
         is_p4 = self.subtask == "p4_insert"
         fq_thr = 0.00010 if is_p4 else 0.00014
         p_cur, R_cur = self.kin.fk(q_cur)
-        z_rel = float(p_cur[2] - table_z_at(float(p_cur[0]), float(p_cur[1])))
+        z_rel = float(p_cur[2] - self._resolve_z_table(float(p_cur[0]), float(p_cur[1])))
         dz_step = abs(float(p_cur[2]) - self._prev_tcp_z) if self._prev_tcp_z is not None else 1.0
         self._prev_tcp_z = float(p_cur[2])
 
@@ -1139,12 +1167,12 @@ class WristSE2LocalSkill:
             self._local_step += 1
             return cmd
 
-        if is_p4 and self.free_drop_verified and z_rel <= 0.0025 and desc_from_entry >= 0.015:
+        if is_p4 and self.free_drop_verified and z_rel <= 0.0045 and desc_from_entry >= 0.015:
             if delta_fz >= 1.85 and dz_step < 0.00006:
                 self._kiss_steps += 1
             else:
                 self._kiss_steps = 0
-            if self._kiss_steps >= 3 or z_rel <= -0.0025 or self._p4_creep_cmd_m >= 0.0035:
+            if self._kiss_steps >= 3 or z_rel <= -0.0045 or self._p4_creep_cmd_m >= 0.0055:
                 self.seat_frozen = True
                 self.p4_creeping = False
                 self._q_seat_hold = q_cur.copy()
@@ -1158,7 +1186,7 @@ class WristSE2LocalSkill:
                 return cmd
 
             # Tactile bottom-out seating creep: once actor decelerates with low axial force, glide
-            # purely along -TABLE_NORMAL at 0.25 mm/step until shoulder kiss or +3.5 mm / -2.5 mm cap.
+            # purely along -TABLE_NORMAL at 0.25 mm/step until shoulder kiss or +5.5 mm / -4.5 mm cap.
             if (not self.p4_creeping) and self._local_step >= 10 and abs(float(self._prev_act6[2])) < 0.08 and delta_fz < 1.4:
                 self.p4_creeping = True
                 self._q_tgt = q_cur.copy()
@@ -1182,12 +1210,12 @@ class WristSE2LocalSkill:
                 self._local_step += 1
                 return cmd
 
-        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0015 and desc_from_entry >= 0.014:
+        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0035 and desc_from_entry >= 0.014:
             if (delta_fz >= 1.4 or f_est_n >= 1.75) and dz_step < 0.00006:
                 self._kiss_steps += 1
             else:
                 self._kiss_steps = 0
-            if self._kiss_steps >= 2 or z_rel <= -0.0030:
+            if self._kiss_steps >= 2 or z_rel <= -0.0050:
                 self.seat_frozen = True
                 self._q_seat_hold = q_cur.copy()
                 self._q_tgt = q_cur.copy()
@@ -1270,6 +1298,7 @@ class WristSE2LocalSkill:
                 self._tau_entry,
                 self._stall_steps,
                 self._prev_act6,
+                z_table_ref=self._z_table_ref,
             )
             with torch.no_grad():
                 act6 = (
@@ -1383,6 +1412,8 @@ class WideP1P2GraspController:
         obs: dict,
         task,
         target_est: TargetEstimate2D | None = None,
+        *,
+        z_table_ref: float | None = None,
     ) -> None:
         raw14 = np.asarray(obs["observation.state"][:14], dtype=np.float64)
         q_cur = raw14[6:13].copy()
@@ -1399,7 +1430,7 @@ class WideP1P2GraspController:
             else:
                 self._xy_target = p_cur[:2].copy()
                 self._R_target = R_cur.copy()
-            z_t = float(table_z_at(float(self._xy_target[0]), float(self._xy_target[1])))
+            z_t = resolve_table_z(self._xy_target, target_est, z_table_ref)
             self._z_grasp_target = z_t + self.grasp_z_offset_m
             # Pre-solve exact bounded-TRF Cartesian-IK axial descent along -tool_axial_axis() so
             # TCP stays centered to < 0.3 mm even near the q[3]=1.44 elbow extension wall.

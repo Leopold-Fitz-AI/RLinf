@@ -56,13 +56,15 @@ def clamp_gripper_command(
     mid-insertion plug drops and open-close chatter cycles while still protecting the lower stop.
     """
     grip = float(np.clip(cmd_grip, 0.0, 1.0))
-    if grip < 0.85:
-        return grip
     fq_min = float(np.min(fq_margin))
     fq_sum = float(np.sum(fq_margin))
     if fq_sum < 0.00090:
-        if (fq_min < 0.00018 and fq_sum < 0.00085) or fq_min < float(fq_min_thr) or fq_slam_guard:
+        if grip >= 0.50 and (
+            (fq_min < 0.00025 and fq_sum < 0.00085) or fq_min < float(fq_min_thr) or fq_slam_guard
+        ):
             return 0.0
+        return grip
+    if grip < 0.85:
         return grip
     if fq_min < 0.00004:
         return 0.950
@@ -122,6 +124,7 @@ class WideRelativeSwitcher:
         self.p1_entry_q: np.ndarray | None = None
         self.p4_entry_z: float | None = None
         self.min_grasp_z: float = float("inf")
+        self.min_grasp_z_rel: float = float("inf")
         self.min_dock_z: float = float("inf")
         self.min_clear_z: float = float("inf")
         self.tcp_grasp_mem: np.ndarray | None = None
@@ -196,11 +199,19 @@ class WideRelativeSwitcher:
         elif self.phase == 7:
             self.p7_reached_bottom = False
 
+    @staticmethod
+    def _resolve_z_table(tcp: np.ndarray, z_table_ref: float | None) -> float:
+        if z_table_ref is not None and np.isfinite(z_table_ref):
+            return float(z_table_ref)
+        return float(table_z_at(float(tcp[0]), float(tcp[1])))
+
     def _guard_step(
         self,
         step: int,
         raw14: np.ndarray,
         fq_margin: np.ndarray,
+        *,
+        z_table_ref: float | None = None,
     ) -> tuple[int | None, np.ndarray | None, bool, bool]:
         """Dex1-1 empty-grasp retract retry + P2/P4 progression safety gates (zero privilege)."""
         grip = float(raw14[13])
@@ -273,10 +284,16 @@ class WideRelativeSwitcher:
                 self.phase = 0
                 self.settle_steps = 0
                 self.min_grasp_z = float("inf")
+                self.min_grasp_z_rel = float("inf")
                 cmd = np.zeros(8, dtype=np.float32)
                 cmd[:7] = q_cur
                 cmd[7] = 0.0
                 return self.phase, cmd, True, False
+            # Even after exhausting grasp retries, never allow empty fingers to collide.
+            cmd = np.zeros(8, dtype=np.float32)
+            cmd[:7] = q_cur
+            cmd[7] = 0.0
+            return self.phase, cmd, True, False
 
         # Open-gripper stall recovery in P2: if TCP rose >= 20 mm without closing, re-descend via P1
         if (
@@ -319,11 +336,15 @@ class WideRelativeSwitcher:
                 self.p4_entry_z = tcp_z
             if (self.p4_entry_z - tcp_z) < 0.014:
                 block_p4 = True
-            z_table_here = float(table_z_at(float(raw14[0]), float(raw14[1])))
+            z_table_here = self._resolve_z_table(raw14[:3], z_table_ref)
             z_rel_table = tcp_z - z_table_here
-            deep_desc = (self.p4_entry_z - tcp_z) >= 0.021 and z_rel_table <= 0.0025
-            if (not deep_desc) and self.min_grasp_z < 10.0 and (tcp_z - self.min_grasp_z) > 0.0058:
-                block_p4 = True
+            deep_desc = (self.p4_entry_z - tcp_z) >= 0.021 and z_rel_table <= 0.0045
+            if not deep_desc:
+                if np.isfinite(self.min_grasp_z_rel):
+                    if (z_rel_table - self.min_grasp_z_rel) > 0.0068:
+                        block_p4 = True
+                elif self.min_grasp_z < 10.0 and (tcp_z - self.min_grasp_z) > 0.0058:
+                    block_p4 = True
 
         return None, None, block_p2, block_p4
 
@@ -351,11 +372,12 @@ class WideRelativeSwitcher:
         p4_creeping: bool = False,
         p4_seat_frozen: bool = False,
         p4_retrying: bool = False,
+        z_table_ref: float | None = None,
     ) -> int:
         tcp = np.asarray(raw14[:3], dtype=np.float64)
         q_cur = np.asarray(raw14[6:13], dtype=np.float64)
         grip = float(raw14[13])
-        z_table_here = float(table_z_at(float(tcp[0]), float(tcp[1])))
+        z_table_here = self._resolve_z_table(tcp, z_table_ref)
         z_rel_table = float(tcp[2]) - z_table_here
         if self.phase_entry_tcp is None:
             self.phase_entry_tcp = tcp.copy()
@@ -379,17 +401,20 @@ class WideRelativeSwitcher:
             in_grasp_band = descended and (z_rel_table <= 0.0062) and (lat_drift <= self.max_local_lat_drift_m)
             if in_grasp_band and grip >= 0.25:
                 self.min_grasp_z = float(tcp[2])
+                self.min_grasp_z_rel = float(z_rel_table)
                 self._advance(step, 2, "arrived_grasp_closing_relative", raw14)
             elif in_grasp_band and dq5 < 0.006:
                 self.settle_steps += 1
                 if self.settle_steps >= 6:
                     self.min_grasp_z = float(tcp[2])
+                    self.min_grasp_z_rel = float(z_rel_table)
                     self._advance(step, 2, "arrived_grasp_height_relative", raw14)
             else:
                 self.settle_steps = 0
 
         elif self.phase == 2:
             self.min_grasp_z = min(self.min_grasp_z, float(tcp[2]))
+            self.min_grasp_z_rel = min(self.min_grasp_z_rel, float(z_rel_table))
             lift_dz = float(tcp[2]) - self.min_grasp_z
             firm_hold = grip >= 0.80 and fq_sum >= 0.00110 and fq_min >= 0.00028
             if firm_hold and lift_dz >= 0.027 and dq5 < 0.006:
@@ -436,10 +461,10 @@ class WideRelativeSwitcher:
                 return self.phase
             p4_drop_ok = True if free_drop_verified is None else bool(free_drop_verified)
             rim_blocked = (not p4_drop_ok) or (
-                f_est_n is not None and f_est_n > 3.5 and (not p4_seat_frozen) and z_rel_table > 0.0010
+                f_est_n is not None and f_est_n > 3.5 and (not p4_seat_frozen) and z_rel_table > 0.0025
             )
             in_local_xy = lat_drift <= self.max_local_lat_drift_m
-            in_seat_z = -0.0120 <= z_rel_table <= 0.0035
+            in_seat_z = -0.0120 <= z_rel_table <= 0.0045
             if (
                 grip >= 0.80
                 and fq_sum >= 0.00105
@@ -457,13 +482,18 @@ class WideRelativeSwitcher:
                 self.min_dock_z = float(tcp[2])
                 self._advance(step, 5, "seated_in_dock_relative", raw14)
             else:
+                grasp_rel_ok = (
+                    ((z_rel_table - self.min_grasp_z_rel) <= 0.0060)
+                    if np.isfinite(self.min_grasp_z_rel)
+                    else (self.min_grasp_z >= 10.0 or (float(tcp[2]) - self.min_grasp_z) <= 0.0045)
+                )
                 zslip_ok = (
                     grip >= 0.80
                     and fq_sum >= 0.00105
                     and in_local_xy
-                    and (-0.0125 <= z_rel_table <= 0.0041)
+                    and (-0.0125 <= z_rel_table <= 0.0050)
                     and (not rim_blocked)
-                    and (self.min_grasp_z >= 10.0 or (float(tcp[2]) - self.min_grasp_z) <= 0.0045)
+                    and grasp_rel_ok
                     and (self.p4_entry_z is not None and (self.p4_entry_z - float(tcp[2])) >= 0.018)
                     and z_drop5 <= 0.00028
                     and (dq5 < 0.0040 or dtcp5 < 0.00080)
@@ -509,7 +539,9 @@ class WideRelativeSwitcher:
                 else (z_rel_table <= 0.0015)
             )
             in_local_xy = lat_drift <= 0.008
-            in_holder_z = (-0.0110 <= z_rel_table <= 0.0025) and ((entry_z - float(tcp[2])) >= 0.014 or z_rel_table <= 0.0015)
+            in_holder_z = (-0.0110 <= z_rel_table <= 0.0035) and (
+                (entry_z - float(tcp[2])) >= 0.014 or z_rel_table <= 0.0025
+            )
             p7_drop_ok = True if free_drop_verified is None else bool(free_drop_verified)
             p7_force_ok = (f_est_n is None) or (f_est_n < 2.2)
             p7_interlock_ok = in_local_xy and in_holder_z and z_rel_ok and p7_drop_ok and p7_force_ok
@@ -602,6 +634,7 @@ class WideRelativeSwitcher:
         p4_creeping: bool = False,
         p4_seat_frozen: bool = False,
         p4_retrying: bool = False,
+        z_table_ref: float | None = None,
     ) -> tuple[int, np.ndarray | None]:
         """Advance phase state machine using strictly robot-only signals.
 
@@ -617,6 +650,7 @@ class WideRelativeSwitcher:
             p4_creeping: True while P4 tactile bottom-out seating creep is still advancing.
             p4_seat_frozen: True once P4 post-seat freeze locked ``q_tgt = q_cur`` after free drop.
             p4_retrying: True during P4 budget-gated retract-and-retry lift/refine/descend.
+            z_table_ref: Optional RGB-estimated local workbench top-surface height Z [m].
 
         Returns:
             Tuple ``(phase, override_cmd_or_None)``. When ``override_cmd_or_None`` is not None,
@@ -624,7 +658,9 @@ class WideRelativeSwitcher:
         """
         raw14 = np.asarray(raw_state, dtype=np.float32)[:14]
         dq5, dz5, dtcp5, z_drop5 = self._record_motion_hist(raw14)
-        ph_ov, cmd_ov, block_p2, block_p4 = self._guard_step(step, raw14, fq_margin)
+        ph_ov, cmd_ov, block_p2, block_p4 = self._guard_step(
+            step, raw14, fq_margin, z_table_ref=z_table_ref
+        )
         if cmd_ov is not None:
             return int(ph_ov), cmd_ov
         if block_p2 or block_p4:
@@ -652,5 +688,6 @@ class WideRelativeSwitcher:
             p4_creeping=p4_creeping,
             p4_seat_frozen=p4_seat_frozen,
             p4_retrying=p4_retrying,
+            z_table_ref=z_table_ref,
         )
         return new_phase, None

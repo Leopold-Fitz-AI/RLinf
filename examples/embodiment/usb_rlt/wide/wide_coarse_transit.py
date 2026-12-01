@@ -33,6 +33,7 @@ try:
         TargetEstimate2D,
         TransitPlan,
         TransitStatus,
+        table_z_at,
         target_rotation_from_yaw,
         tool_axial_axis,
     )
@@ -51,6 +52,7 @@ except ImportError:
         TargetEstimate2D,
         TransitPlan,
         TransitStatus,
+        table_z_at,
         target_rotation_from_yaw,
         tool_axial_axis,
     )
@@ -68,7 +70,7 @@ _ROBOT_BODY_PREFIXES = (
     "left_",
     "right_",
 )
-_FORBIDDEN_TOKENS = ("holder", "socket", "plug", "dock")
+_FORBIDDEN_TOKENS = ("holder", "socket", "plug", "dock", "table", "workbench")
 _ARM_BODY_TOKENS = ("shoulder", "elbow", "wrist", "dex1")
 
 # Curated multi-seed bank covering tabletop right-arm elbow/wrist basins for vertical downward tool.
@@ -154,6 +156,7 @@ class RobotOnlyKinematics:
         self._table_loc_max = np.array(
             [TABLE_BOX_HALF_EXTENTS[0], TABLE_BOX_HALF_EXTENTS[1], TABLE_BOX_HALF_EXTENTS[2]], dtype=np.float64
         )
+        self._table_z_offset_m: float = 0.0
 
         # Build explicit robot-only body whitelist and assert zero scene-object contamination.
         self._robot_body_ids: set[int] = {
@@ -229,6 +232,29 @@ class RobotOnlyKinematics:
     def aq(self) -> np.ndarray:
         return self._aq
 
+    @property
+    def table_z_offset_m(self) -> float:
+        return self._table_z_offset_m
+
+    def set_table_z_offset(self, dz_m: float) -> None:
+        """Shift analytical table-AABB clearance plane along world +Z by ``dz_m`` [m]."""
+        self._table_z_offset_m = float(dz_m) if np.isfinite(dz_m) else 0.0
+
+    def set_table_z_ref(
+        self,
+        xy_m: tuple[float, float] | np.ndarray,
+        z_table_m: float | None,
+        *,
+        safety_pad_m: float = 0.0,
+    ) -> float:
+        """Align analytical table AABB height to RGB-estimated ``z_table_m`` at ``xy_m``."""
+        if z_table_m is None or not np.isfinite(z_table_m):
+            dz = float(safety_pad_m)
+        else:
+            dz = float(z_table_m) - float(table_z_at(float(xy_m[0]), float(xy_m[1]))) + float(safety_pad_m)
+        self.set_table_z_offset(dz)
+        return self._table_z_offset_m
+
     def sync_base_qpos(self, task) -> None:
         """Copy robot-only joint encoders ``qpos[:rm.nq]`` into private scratch ``MjData``."""
         self._kd.qpos[:] = task.d.qpos[: self._rm.nq]
@@ -300,11 +326,12 @@ class RobotOnlyKinematics:
         return self._min_pair_dist(self._self_a, self._self_b, self._self_radii, limit)
 
     def min_table_clearance(self, q7: np.ndarray) -> float:
-        """Analytical minimum clearance [m] of right-arm links & fingers to tilted static table."""
+        """Analytical minimum clearance [m] of right-arm links & fingers to dynamic table plane."""
         self._set_q(q7)
+        table_pos = TABLE_BOX_POS + np.array([0.0, 0.0, self._table_z_offset_m], dtype=np.float64)
         min_d = float("inf")
         for bid, rad in self._table_check_bodies:
-            p_loc = TABLE_ROT.T @ (self._kd.xpos[bid] - TABLE_BOX_POS)
+            p_loc = TABLE_ROT.T @ (self._kd.xpos[bid] - table_pos)
             d = _point_to_aabb_distance(p_loc, self._table_loc_min, self._table_loc_max) - rad
             if d < min_d:
                 min_d = d
@@ -313,7 +340,7 @@ class RobotOnlyKinematics:
         R_tcp = self._kd.site_xmat[self._rtool].reshape(3, 3)
         for sx in (-0.015, 0.015):
             p_fing = p_tcp + R_tcp @ np.array([sx, 0.0, -0.0277], dtype=np.float64)
-            p_loc = TABLE_ROT.T @ (p_fing - TABLE_BOX_POS)
+            p_loc = TABLE_ROT.T @ (p_fing - table_pos)
             d_f = _point_to_aabb_distance(p_loc, self._table_loc_min, self._table_loc_max) - 0.006
             if d_f < min_d:
                 min_d = d_f
@@ -761,7 +788,13 @@ class WideCoarseTransit:
 
         # Stage 2: Solve target at z_inspect first, then warm-start z_high from q_insp so
         # high-to-inspect vertical descent stays strictly on the same natural elbow branch.
-        p_high = _est_xyz(holder_est, max(z_high, z_inspect + 0.030))
+        # Keep p_high below the far-+X high-Z IK knee (~0.915 m).
+        z_high_eff = (
+            min(0.912, max(float(z_high), float(z_inspect) + 0.012))
+            if float(z_inspect) >= 0.875
+            else max(float(z_high), float(z_inspect) + 0.030)
+        )
+        p_high = _est_xyz(holder_est, z_high_eff)
         p_insp = _est_xyz(holder_est, z_inspect)
         q_insp, info_i = self.kin.solve_ik(
             p_insp,
@@ -781,6 +814,8 @@ class WideCoarseTransit:
             min_table_m=0.012,
             prefer_continuity=True,
         )
+        if info_h["pos_err_m"] > 0.003 or info_h["safe"] < 0.5:
+            q_high, info_h = q_insp, info_i
         seg_h, dih, dsh = self._connect_joints(
             q_prev, q_high, min_table_m=0.012, min_tcp_z_over_table=z_inspect - 0.005
         )
@@ -1055,11 +1090,12 @@ class WideCoarseTransit:
         q_home0: np.ndarray,
         *,
         z_clear: float = Z_CLEAR_ABOVE_PLUG,
+        z_over_table_floor: float | None = None,
         max_dq_rad: float = 0.044,
     ) -> TransitPlan:
-        """P10: Vertical clear above upright plug (z >= 0.885 m), then reverse high P0 trace to Home.
+        """P10: Vertical clear above upright plug, then reverse high P0 trace to Home.
 
-        Filters ``p0_q_trace`` strictly to waypoints with ``z >= Z_HOLDER_INSPECT - 0.005``
+        Filters ``p0_q_trace`` strictly to waypoints at or above ``over_table_z_floor``
         (or clear of table edge ``x < TABLE_X_MIN - 0.04``) so reversing the trace can never
         plunge back onto the returned upright USB plug.
         """
@@ -1078,7 +1114,11 @@ class WideCoarseTransit:
             min_self = min(min_self, ds_u)
 
         # Downsample reversed high-clearance P0 breadcrumbs (enforce chord plug clearance over table!)
-        over_table_z_floor = Z_HOLDER_INSPECT - 0.005
+        over_table_z_floor = (
+            float(z_over_table_floor)
+            if (z_over_table_floor is not None and np.isfinite(z_over_table_floor))
+            else max(Z_HOLDER_INSPECT - 0.005, float(z_clear) - 0.015)
+        )
         last_wp = wps[-1] if wps else q0
         trace_wps: list[np.ndarray] = []
         for q_pt in reversed(p0_q_trace):
@@ -1278,12 +1318,13 @@ class WideCoarseTransit:
         return cmd, status
 
 
-def should_record_p0_trace(tcp_xyz: np.ndarray) -> bool:
+def should_record_p0_trace(tcp_xyz: np.ndarray, *, z_floor: float | None = None) -> bool:
     """Return True only when TCP is safely above upright plug height or clear of table edge.
 
     Prevents ``P10`` reversed breadcrumbs from plunging back down onto the returned upright USB.
     """
-    return float(tcp_xyz[0]) < (TABLE_X_MIN - 0.04) or float(tcp_xyz[2]) >= (Z_HOLDER_INSPECT - 0.002)
+    eff_floor = float(z_floor) if (z_floor is not None and np.isfinite(z_floor)) else (Z_HOLDER_INSPECT - 0.002)
+    return float(tcp_xyz[0]) < (TABLE_X_MIN - 0.04) or float(tcp_xyz[2]) >= eff_floor
 
 
 def step_axial_z_jacobian(

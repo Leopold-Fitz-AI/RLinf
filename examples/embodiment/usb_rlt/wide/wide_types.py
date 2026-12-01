@@ -10,8 +10,8 @@ from typing import Literal, Protocol
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-# Fixed physical workstation table geometry (robot base frame, meters).
-# Constant across all random tabletop placements; zero object/socket/holder pose.
+# Nominal physical workstation table calibration prior (robot base frame, meters).
+# True table height/tilt may deviate from this stale prior; zero object/socket/holder pose.
 TABLE_BOX_POS: np.ndarray = np.array(
     [0.61578359973315044, -0.010508039244378133, 0.78921131364973629], dtype=np.float64
 )
@@ -53,6 +53,17 @@ Z_SOCKET_INSPECT: float = 0.865
 Z_SOCKET_MOUTH_HOVER: float = 0.828
 Z_CLEAR_ABOVE_PLUG: float = 0.885
 Z_STAGING_HIGH: float = 0.920
+
+# Table-relative height offsets and blind-transit safety margins for uncalibrated Z/tilt.
+BLIND_TABLE_Z_SAFETY_PAD_M: float = 0.025
+Z_HOLDER_INSPECT_BLIND_MIN: float = 0.898
+Z_HOLDER_INSPECT_REL_M: float = 0.088
+Z_HOLDER_HOVER_REL_M: float = 0.0307
+Z_SOCKET_INSPECT_REL_M: float = 0.075
+Z_SOCKET_TRANSIT_REL_M: float = 0.078
+Z_SOCKET_HOVER_REL_M: float = 0.0267
+Z_CLEAR_ABOVE_PLUG_REL_M: float = 0.082
+Z_OVER_TABLE_FLOOR_REL_M: float = 0.071
 
 # Canonical downward wide-grasp tool orientation (matches demo rotvec ~ [0.04, pi, 0]):
 #   tool +X = -X_world (Dex1-1 finger pinch axis)
@@ -119,10 +130,34 @@ class TargetEstimate2D:
     holder_center_xy_m: tuple[float, float] | None = None
     occupied_slot_idx: int | None = None
     reproj_err_px: float = 0.0
+    z_table_m: float | None = None
 
     def as_xyz(self, z_m: float) -> np.ndarray:
         """Return 3D world-frame target point at height ``z_m``."""
         return np.array([float(self.xy_m[0]), float(self.xy_m[1]), float(z_m)], dtype=np.float64)
+
+
+def resolve_table_z(
+    xy_m: tuple[float, float] | np.ndarray,
+    target_est: TargetEstimate2D | None = None,
+    z_table_override: float | None = None,
+) -> float:
+    """Resolve local workbench top-surface height Z [m] at ``xy_m``.
+
+    Uses explicit finite ``z_table_override`` if provided, else duck-typed finite
+    ``target_est.z_table_m`` from RGB localization, else the nominal ``table_z_at`` prior.
+    """
+    if z_table_override is not None:
+        z_ov = float(z_table_override)
+        if np.isfinite(z_ov):
+            return z_ov
+    if target_est is not None:
+        z_est = getattr(target_est, "z_table_m", None)
+        if z_est is not None:
+            z_f = float(z_est)
+            if np.isfinite(z_f):
+                return z_f
+    return float(table_z_at(float(xy_m[0]), float(xy_m[1])))
 
 
 @dataclass(frozen=True)
