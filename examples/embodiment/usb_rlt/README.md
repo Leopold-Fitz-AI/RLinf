@@ -85,3 +85,15 @@ After fixing the three root causes identified in the initial sealed audit — (1
 | `sealed_all` (`sealed_tier0..3`: `15/15, 20/20, 27/30, 14/15`) | 80 | **80/80** | **77/80** | **77/77** | **76/77** | **76/76** | **76/80 (95.0%)** | **0 / 0** |
 | `blind37` (`scenes_v3_real` test split) | 37 | **37/37** | **37/37** | 36/37 | 35/36 | 35/35 | **35/37 (94.6%)** | **1 / 0** |
 | **Combined (`dev48 + sealed80 + blind37`)** | **165** | **165/165 (100%)** | **160/165 (97.0%)** | **159/160 (99.4%)** | **156/159 (98.1%)** | **156/156 (100%)** | **156/165 (94.5%)** | **1 / 0** |
+
+### Tier 1 Hardening + Stage B 3D Pinhole Slot-Recess Calibration (`245/245 = 100.0%`, Zero Retraining)
+
+Eliminating the four structural bottlenecks from first principles — (1) Stage B 3D pinhole visibility-filtered holder slot-recess calibration & specular glare trimming (`wide_rgb_localizer.py`, cutting swapped holder max error `4.2×` from `0.824 -> 0.195 mm`), (2) unified gravity-compensated damped wrench (`damping=0.04`) with `2.8 N` above-rim admittance and `2.0 N` early rim-jam cutoff across both P4 and P7, (3) slip-invariant free-drop channel + gentle tactile bottom-out seating creep + post-seat freeze + hardened P7→P8 interlock (`+1.5 mm`, `8 mm` XY), and (4) `-TABLE_NORMAL` tool alignment with slow `0.35 mm/step` P2 breakaway, damped singular nullspace, P5/P9 bounded-TRF Cartesian IK, 14-probe Y-first Nyquist rim search in both P4 & P7, and high free-air transit speedup — achieved **`245/245 (100.0%)`** with **zero retraining** (`0.475M` frozen fp32 params, zero `π0.5`, `saf = 0/245`, `fg = 0/245`, `teacher_planner_used = 0/245`, `attachment_active = 0/245`):
+
+| Split (Integrated `8d4ddb88` + `6525cba3`) | Scenes | Full 6-Event | `saf` / `fg` | Steps (med / max) | `max_dep_p4` (min / med) | `min_lat_p4` (med / max) | `hdz` (med / max) | Stage B Holder (med / max) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `dev48` (`dev_tier0..3`) | 48 | **48/48 (100.0%)** | **0 / 0** | `1337 / 1760` | `12.587 / 12.601 mm` | `0.030 / 0.162 mm` | `0.001 / 0.113 mm` | `0.121 / 0.346 mm` |
+| `sealed80` v1 (`sealed_tier0..3`) | 80 | **80/80 (100.0%)** | **0 / 0** | `1353 / 1886` | `12.583 / 12.602 mm` | `0.036 / 0.206 mm` | `0.001 / 0.260 mm` | `0.141 / 0.356 mm` |
+| `blind37` (`scenes_v3_real` test) | 37 | **37/37 (100.0%)** | **0 / 0** | `1332 / 1437` | `12.563 / 12.601 mm` | `0.050 / 0.245 mm` | `0.003 / 0.052 mm` | `0.113 / 0.279 mm` |
+| **ONE-SHOT `sealed_v2_80` (strictly untouched `830000..833999`, `--save-video`)** | **80** | **80/80 (100.0%)** | **0 / 0** | **`1347 / 1967`** | **`12.593 / 12.602 mm`** | **`0.040 / 0.199 mm`** | **`0.001 / 0.165 mm`** | **`0.125 / 0.353 mm`** |
+| **GRAND TOTAL (All 4 Splits)** | **245** | **245/245 (100.0%)** | **0 / 0** | **`1343 / 1967`** | **`12.563 / 12.602 mm`** | **`0.038 / 0.245 mm`** | **`0.001 / 0.260 mm`** | **`0.125 / 0.356 mm`** |
