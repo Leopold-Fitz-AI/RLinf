@@ -33,6 +33,7 @@ try:
         TargetEstimate2D,
         TransitPlan,
         TransitStatus,
+        resolve_table_normal,
         table_z_at,
         target_rotation_from_yaw,
         tool_axial_axis,
@@ -52,6 +53,7 @@ except ImportError:
         TargetEstimate2D,
         TransitPlan,
         TransitStatus,
+        resolve_table_normal,
         table_z_at,
         target_rotation_from_yaw,
         tool_axial_axis,
@@ -73,7 +75,8 @@ _ROBOT_BODY_PREFIXES = (
 _FORBIDDEN_TOKENS = ("holder", "socket", "plug", "dock", "table", "workbench")
 _ARM_BODY_TOKENS = ("shoulder", "elbow", "wrist", "dex1")
 
-# Curated multi-seed bank covering tabletop right-arm elbow/wrist basins for vertical downward tool.
+# Curated multi-seed bank covering tabletop right-arm elbow/wrist basins for vertical downward tool,
+# including low-table (-60 mm), near-left-arm (Y -> -0.02 m), and extreme yaw (+-75 deg) branches.
 _DEFAULT_IK_SEEDS: tuple[np.ndarray, ...] = (
     np.array([-1.304, -0.848, 1.296, 0.777, 0.059, 0.212, 1.459], dtype=np.float64),
     np.array([-1.440, -0.400, 1.420, 0.960, 0.150, 0.490, 1.400], dtype=np.float64),
@@ -81,6 +84,11 @@ _DEFAULT_IK_SEEDS: tuple[np.ndarray, ...] = (
     np.array([-1.380, -0.220, 0.450, 1.250, -0.700, 0.550, 1.150], dtype=np.float64),
     np.array([-1.320, -0.300, 0.850, 1.200, -0.400, -0.450, 1.250], dtype=np.float64),
     np.array([-1.150, -0.750, 1.000, 0.850, 0.100, 0.150, 0.950], dtype=np.float64),
+    np.array([-0.950, -0.650, 1.100, 0.850, 0.150, 0.250, 1.250], dtype=np.float64),
+    np.array([-1.050, -0.300, 0.200, 0.850, -0.450, 0.350, 0.900], dtype=np.float64),
+    np.array([-1.350, -0.850, 1.550, 0.650, 0.450, -0.250, 1.450], dtype=np.float64),
+    np.array([-1.200, -0.200, -1.250, 0.750, -0.600, 0.300, -1.350], dtype=np.float64),
+    np.array([-1.420, -0.150, 0.550, 1.050, -0.850, 0.500, 1.200], dtype=np.float64),
 )
 
 # Verified G1 high-side staging joint postures that abduct cleanly around the table front edge
@@ -446,6 +454,7 @@ class RobotOnlyKinematics:
         prefer_continuity: bool = True,
         max_pos_err_m: float = 0.0015,
         max_rot_err_rad: float = np.deg2rad(1.2),
+        allow_pos_priority: bool = False,
     ) -> tuple[np.ndarray, dict[str, float]]:
         """Solve continuous multi-seed robot-only 7-DoF IK respecting all safety clearances."""
         q0 = np.asarray(q_init, dtype=np.float64)
@@ -517,6 +526,37 @@ class RobotOnlyKinematics:
                     best_info = dict(pos_err_m=ep_t, rot_err_rad=er_t, safe=1.0, **clr_t)
                     if ep_t <= 0.0003 and er_t <= np.deg2rad(0.2):
                         break
+
+        # Reach-boundary position-priority TRF polish (opt-in for P1 grasp descent): when standard
+        # rot-weighted IK still exceeds max_pos_err_m near full elbow extension (q[3] ~ 1.44 rad),
+        # trade up to 2.2 deg of wrist orientation for sub-millimeter finger centering.
+        if allow_pos_priority and best_info["pos_err_m"] > max_pos_err_m:
+            lo_b = self._ik_lo.copy()
+            hi_b = self._ik_hi.copy()
+            p_goal = np.asarray(p_tgt, dtype=np.float64)
+            R_goal = np.asarray(R_tgt, dtype=np.float64)
+
+            def _trf_pos_res(q_vec: np.ndarray) -> np.ndarray:
+                pc, Rc = self.fk(q_vec)
+                dp = (pc - p_goal) * 1000.0
+                dr = Rotation.from_matrix(R_goal @ Rc.T).as_rotvec() * 35.0
+                return np.concatenate([dp, dr])
+
+            x0 = np.clip(best_q, lo_b + 1e-4, hi_b - 1e-4)
+            fit_p = least_squares(_trf_pos_res, x0, bounds=(lo_b, hi_b), max_nfev=80, ftol=1e-8, xtol=1e-8)
+            q_p = fit_p.x
+            pc, Rc = self.fk(q_p)
+            ep_p = float(np.linalg.norm(pc - p_goal))
+            er_p = float(np.linalg.norm(Rotation.from_matrix(R_goal @ Rc.T).as_rotvec()))
+            ok_p, clr_p = self.check_config_safety(
+                q_p,
+                min_interarm_m=min_interarm_m,
+                min_self_m=min_self_m,
+                min_table_m=min_table_m,
+            )
+            if ok_p and ep_p < best_info["pos_err_m"] and er_p <= np.deg2rad(2.2):
+                best_q = q_p
+                best_info = dict(pos_err_m=ep_p, rot_err_rad=er_p, safe=1.0, **clr_p)
 
         return best_q, best_info
 
@@ -771,7 +811,8 @@ class WideCoarseTransit:
         rises high above the table, sweeps horizontally above the upright plug (0.8801 m), and
         stops at ``z_inspect`` (finger bottoms >= 0.9027 m) for Stage B wrist refinement.
         """
-        R_tgt = target_rotation_from_yaw(holder_est.yaw_rad)
+        n_tbl = resolve_table_normal(holder_est)
+        R_tgt = target_rotation_from_yaw(holder_est.yaw_rad, table_normal=n_tbl)
         q0 = np.asarray(q_cur, dtype=np.float64).copy()
 
         # Stage 1: Verified side-abduction lift from Home to high staging above the table
@@ -788,11 +829,11 @@ class WideCoarseTransit:
 
         # Stage 2: Solve target at z_inspect first, then warm-start z_high from q_insp so
         # high-to-inspect vertical descent stays strictly on the same natural elbow branch.
-        # Keep p_high below the far-+X high-Z IK knee (~0.915 m).
+        # Keep p_high below the far-+X high-Z IK knee (~0.915 m) and adapt smoothly on low tables.
         z_high_eff = (
-            min(0.912, max(float(z_high), float(z_inspect) + 0.012))
+            min(0.914, max(float(z_high), float(z_inspect) + 0.010))
             if float(z_inspect) >= 0.875
-            else max(float(z_high), float(z_inspect) + 0.030)
+            else min(0.910, max(float(z_inspect) + 0.030, min(float(z_high), float(z_inspect) + 0.050)))
         )
         p_high = _est_xyz(holder_est, z_high_eff)
         p_insp = _est_xyz(holder_est, z_inspect)
@@ -859,10 +900,11 @@ class WideCoarseTransit:
         """Horizontally align ``(xy, yaw)`` at current safe height, then descend along tool axis."""
         q0 = np.asarray(q_cur, dtype=np.float64).copy()
         p_cur, R_cur = self.kin.fk(q0)
-        R_tgt = target_rotation_from_yaw(target_est.yaw_rad)
+        n_tbl = resolve_table_normal(target_est)
+        R_tgt = target_rotation_from_yaw(target_est.yaw_rad, table_normal=n_tbl)
         z_safe = max(float(p_cur[2]), float(z_target))
         p_final = _est_xyz(target_est, z_target)
-        axis_up = tool_axial_axis()
+        axis_up = tool_axial_axis(table_normal=n_tbl)
         dz_up = max(0.0, z_safe - float(z_target))
         p_align = p_final + (dz_up / max(float(axis_up[2]), 1e-6)) * axis_up
         rot_err = float(np.linalg.norm(Rotation.from_matrix(R_tgt @ R_cur.T).as_rotvec()))
@@ -995,7 +1037,7 @@ class WideCoarseTransit:
         """P3 Part 1: Vertical lift to ``z_transit``, then high-clearance arc to ``socket_inspect``."""
         q0 = np.asarray(q_cur, dtype=np.float64).copy()
         p_cur, R_cur = self.kin.fk(q0)
-        R_tgt = target_rotation_from_yaw(socket_est.yaw_rad)
+        R_tgt = target_rotation_from_yaw(socket_est.yaw_rad, table_normal=resolve_table_normal(socket_est))
         z_arc = max(float(p_cur[2]), float(z_transit), float(z_inspect))
 
         wps: list[np.ndarray] = []

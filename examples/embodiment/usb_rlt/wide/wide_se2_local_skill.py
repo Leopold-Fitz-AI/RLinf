@@ -36,11 +36,27 @@ from scipy.spatial.transform import Rotation
 try:
     from .wide_coarse_transit import RobotOnlyKinematics, step_axial_z_jacobian
     from .wide_relative_switcher import clamp_gripper_command
-    from .wide_types import TargetEstimate2D, resolve_table_z, table_z_at, target_rotation_from_yaw, tool_axial_axis
+    from .wide_types import (
+        TABLE_NORMAL,
+        TargetEstimate2D,
+        resolve_table_normal,
+        resolve_table_z,
+        table_z_at,
+        target_rotation_from_yaw,
+        tool_axial_axis,
+    )
 except ImportError:
     from wide_coarse_transit import RobotOnlyKinematics, step_axial_z_jacobian
     from wide_relative_switcher import clamp_gripper_command
-    from wide_types import TargetEstimate2D, resolve_table_z, table_z_at, target_rotation_from_yaw, tool_axial_axis
+    from wide_types import (
+        TABLE_NORMAL,
+        TargetEstimate2D,
+        resolve_table_normal,
+        resolve_table_z,
+        table_z_at,
+        target_rotation_from_yaw,
+        tool_axial_axis,
+    )
 
 _ARM_ACT_SLICE = slice(24, 31)
 SE2_PROPRIO_DIM: int = 37
@@ -610,16 +626,95 @@ class WristSE2LocalSkill:
         (0.00045, -0.00165),
         (-0.00045, -0.00165),
     )
-    # Bounded wider P7 retry probes after +18 mm lift (strictly within ±3.5 mm Y, inside 12/22 mm slot pitch).
-    _P7_EXTENDED_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
+    # P7 primary probes: identical to _RIM_SEARCH_OFFSETS_XY_M[0:9] for r<=9, then finishes the
+    # X=0 in-hand Y-slip sweep (±2.75, ±3.30 mm) before probing ±0.45 mm X (same 23-probe budget).
+    _P7_PRIMARY_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
+        (0.00000, 0.00000),
+        (0.00000, 0.00055),
+        (0.00000, -0.00055),
+        (0.00000, 0.00110),
+        (0.00000, -0.00110),
+        (0.00000, 0.00165),
+        (0.00000, -0.00165),
+        (0.00000, 0.00220),
+        (0.00000, -0.00220),
         (0.00000, 0.00275),
         (0.00000, -0.00275),
         (0.00000, 0.00330),
         (0.00000, -0.00330),
+        (0.00045, 0.00000),
+        (-0.00045, 0.00000),
+        (0.00045, 0.00055),
+        (-0.00045, 0.00055),
+        (0.00045, -0.00055),
+        (-0.00045, -0.00055),
+        (0.00045, 0.00110),
+        (-0.00045, 0.00110),
+        (0.00045, -0.00110),
+        (-0.00045, -0.00110),
+    )
+    # Bounded wider P7 retry probes after +18 mm lift (strictly within ±1.35 mm X, ±3.85 mm Y,
+    # well inside the 22 mm holder slot pitch; tiles combined X/Y slip and tilted P2->P7 drift
+    # with no unprobed corner at ±0.45/±0.90 mm X and ±2.75..±3.85 mm Y).
+    _P7_EXTENDED_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
+        (0.00045, 0.00165),
+        (-0.00045, 0.00165),
+        (0.00045, -0.00165),
+        (-0.00045, -0.00165),
         (0.00045, 0.00220),
         (-0.00045, 0.00220),
         (0.00045, -0.00220),
         (-0.00045, -0.00220),
+        (0.00090, 0.00000),
+        (-0.00090, 0.00000),
+        (0.00090, 0.00055),
+        (-0.00090, 0.00055),
+        (0.00090, -0.00055),
+        (-0.00090, -0.00055),
+        (0.00090, 0.00110),
+        (-0.00090, 0.00110),
+        (0.00090, -0.00110),
+        (-0.00090, -0.00110),
+        (0.00045, 0.00275),
+        (-0.00045, 0.00275),
+        (0.00045, -0.00275),
+        (-0.00045, -0.00275),
+        (0.00045, 0.00330),
+        (-0.00045, 0.00330),
+        (0.00045, -0.00330),
+        (-0.00045, -0.00330),
+        (0.00090, 0.00165),
+        (-0.00090, 0.00165),
+        (0.00090, -0.00165),
+        (-0.00090, -0.00165),
+        (0.00090, 0.00220),
+        (-0.00090, 0.00220),
+        (0.00090, -0.00220),
+        (-0.00090, -0.00220),
+        (0.00090, 0.00275),
+        (-0.00090, 0.00275),
+        (0.00090, -0.00275),
+        (-0.00090, -0.00275),
+        (0.00090, 0.00330),
+        (-0.00090, 0.00330),
+        (0.00090, -0.00330),
+        (-0.00090, -0.00330),
+        (0.00000, 0.00385),
+        (0.00000, -0.00385),
+        (0.00045, 0.00385),
+        (-0.00045, 0.00385),
+        (0.00045, -0.00385),
+        (-0.00045, -0.00385),
+        (0.00090, 0.00385),
+        (-0.00090, 0.00385),
+        (0.00090, -0.00385),
+        (-0.00090, -0.00385),
+        (0.00135, 0.00000),
+        (-0.00135, 0.00000),
+        (0.00135, 0.00110),
+        (-0.00135, 0.00110),
+        (0.00135, -0.00110),
+        (-0.00135, -0.00110),
     )
 
     def __init__(
@@ -654,6 +749,7 @@ class WristSE2LocalSkill:
         self._target_anchor_xy: np.ndarray | None = None
         self._target_anchor_z: float = 0.825
         self._z_table_ref: float | None = None
+        self._table_normal: np.ndarray = resolve_table_normal()
         self._prev_act6: np.ndarray = np.zeros(6, dtype=np.float32)
         self._pending_dq: list[np.ndarray] = []
         self._stall_steps: int = 0
@@ -671,7 +767,9 @@ class WristSE2LocalSkill:
         self._unjam_lift_start_z: float = 0.0
         self._unjam_probe_ref_z: float = 0.0
         self._unjam_probe_hit_steps: int = 0
-        self._active_offsets: tuple[tuple[float, float], ...] = self._RIM_SEARCH_OFFSETS_XY_M
+        self._active_offsets: tuple[tuple[float, float], ...] = (
+            self._RIM_SEARCH_OFFSETS_XY_M if self.subtask == "p4_insert" else self._P7_PRIMARY_OFFSETS_XY_M
+        )
         self._p7_extended_done: bool = False
 
         # Slip-invariant free-drop, tactile seating creep, and post-seat freeze state
@@ -683,6 +781,8 @@ class WristSE2LocalSkill:
         self._kiss_steps: int = 0
         self.p4_creeping: bool = False
         self._p4_creep_cmd_m: float = 0.0
+        self.p7_creeping: bool = False
+        self._p7_creep_cmd_m: float = 0.0
         self.seat_frozen: bool = False
         self._q_seat_hold: np.ndarray | None = None
         self._p7_unload_m: float = 0.0
@@ -698,6 +798,8 @@ class WristSE2LocalSkill:
         self._kiss_steps = 0
         self.p4_creeping = False
         self._p4_creep_cmd_m = 0.0
+        self.p7_creeping = False
+        self._p7_creep_cmd_m = 0.0
         self.seat_frozen = False
         self._q_seat_hold = None
         self._p7_unload_m = 0.0
@@ -775,6 +877,7 @@ class WristSE2LocalSkill:
             else getattr(target_est, "z_table_m", None)
         )
         self._z_table_ref = float(z_est) if (z_est is not None and np.isfinite(z_est)) else None
+        self._table_normal = resolve_table_normal(target_est)
         if self.subtask == "p4_insert" and target_est is not None:
             self._target_anchor_xy = np.array([float(target_est.xy_m[0]), float(target_est.xy_m[1])], dtype=np.float64)
             self._target_anchor_z = (
@@ -800,7 +903,9 @@ class WristSE2LocalSkill:
         self._unjam_lift_start_z = float(p_cur[2])
         self._unjam_probe_ref_z = float(p_cur[2])
         self._unjam_probe_hit_steps = 0
-        self._active_offsets = self._RIM_SEARCH_OFFSETS_XY_M
+        self._active_offsets = (
+            self._RIM_SEARCH_OFFSETS_XY_M if self.subtask == "p4_insert" else self._P7_PRIMARY_OFFSETS_XY_M
+        )
         self._p7_extended_done = False
         self._prev_tcp_z = float(p_cur[2])
         self._reset_free_drop()
@@ -821,11 +926,18 @@ class WristSE2LocalSkill:
             return q_s
         return q_gn if (ep <= 0.0015 and er <= np.deg2rad(2.0)) else None
 
-    def _start_next_rim_search(self, p_cur: np.ndarray, q_cur: np.ndarray | None = None) -> None:
+    def _start_next_rim_search(
+        self,
+        p_cur: np.ndarray,
+        q_cur: np.ndarray | None = None,
+        R_cur: np.ndarray | None = None,
+    ) -> None:
+        del R_cur
         assert self._tcp_entry is not None and self._R_entry is not None
         is_p4 = self.subtask == "p4_insert"
+        axis_up = tool_axial_axis(table_normal=self._table_normal)
         anchor_xy = self._target_anchor_xy if self._target_anchor_xy is not None else self._tcp_entry[:2]
-        axis_up = tool_axial_axis()
+        anchor_z = float(self._target_anchor_z)
         z_tbl = self._resolve_z_table(float(anchor_xy[0]), float(anchor_xy[1]))
         z_nom_clear = z_tbl + (0.0155 if is_p4 else 0.0145)
         z_clear = max(float(p_cur[2]) + 0.0045, z_nom_clear) if float(p_cur[2]) < (z_tbl + 0.0125) else max(float(p_cur[2]) + 0.0020, z_nom_clear)
@@ -835,7 +947,7 @@ class WristSE2LocalSkill:
         self._unjam_retries += 1
 
         # Project anchor along tool_axial_axis (+TABLE_NORMAL) to z_clear so tilted table introduces zero XY bias.
-        anchor_3d = np.array([float(anchor_xy[0]), float(anchor_xy[1]), float(self._target_anchor_z)], dtype=np.float64)
+        anchor_3d = np.array([float(anchor_xy[0]), float(anchor_xy[1]), anchor_z], dtype=np.float64)
         anchor_at_z = anchor_3d + ((z_clear - anchor_3d[2]) / max(float(axis_up[2]), 1e-6)) * axis_up
         delta_w = self._R_entry @ np.array([off_x, off_y, 0.0], dtype=np.float64)
         p_stage2 = anchor_at_z + delta_w
@@ -881,10 +993,11 @@ class WristSE2LocalSkill:
             and self._tau_g_entry is not None
         )
         fq_thr = 0.00010 if is_p4 else 0.00014
-        axis_up = tool_axial_axis()
+        axis_up = tool_axial_axis(table_normal=self._table_normal)
+        R_ref = self._R_entry
         self._unjam_stage_steps -= 1
         if self._unjam_stage == 4:
-            # P7 extended retract-and-retry: +18 mm free-air lift, refresh (tau, tau_g), wider ±3.5 mm Y probes
+            # P7 extended retract-and-retry: +18 mm free-air lift, refresh (tau, tau_g), wider X/Y probes.
             cmd, self._q_tgt = step_axial_z_jacobian(
                 self.kin,
                 q_cur,
@@ -899,8 +1012,8 @@ class WristSE2LocalSkill:
                 fq_min_thr=fq_thr,
             )
             if self._unjam_stage_steps <= 0:
-                self._tau_entry = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
-                self._tau_g_entry = self.kin.gravity_torque(q_cur)
+                # Keep the stationary free-air (tau_entry, tau_g_entry) baseline from P7 entry;
+                # refreshing torque mid-lift captures velocity/PD lag and under-reports rim force.
                 self._active_offsets = self._P7_EXTENDED_OFFSETS_XY_M
                 self._unjam_retries = 0
                 self._p7_extended_done = True
@@ -946,7 +1059,7 @@ class WristSE2LocalSkill:
                 self._unjam_stage = 2
                 self._unjam_stage_steps = 14
                 self._q_tgt = q_cur.copy()
-                self._unjam_stage_q_goal = self._solve_rim_ik(self._unjam_target_p, self._R_entry, q_cur)
+                self._unjam_stage_q_goal = self._solve_rim_ik(self._unjam_target_p, R_ref, q_cur)
         elif self._unjam_stage == 2:
             # Stage 2: zero-overshoot Cartesian-IK lateral alignment in free air to Nyquist-bracketed XY.
             err_xy = self._unjam_target_p[:2] - p_cur[:2]
@@ -963,7 +1076,7 @@ class WristSE2LocalSkill:
                 err_w = np.array([err_xy[0], err_xy[1], 0.0], dtype=np.float64)
                 err_t = R_cur.T @ err_w
                 act_xy = np.clip(err_t / 0.0007, -1.0, 1.0)
-                rot_err_t = R_cur.T @ Rotation.from_matrix(self._R_entry @ R_cur.T).as_rotvec()
+                rot_err_t = R_cur.T @ Rotation.from_matrix(R_ref @ R_cur.T).as_rotvec()
                 act6 = np.array(
                     [
                         act_xy[0],
@@ -999,7 +1112,7 @@ class WristSE2LocalSkill:
                 wps_p: list[np.ndarray] = []
                 for k in range(1, 6):
                     pk = self._unjam_target_p - ((float(k) / 5.0) * dz_tot / max(float(axis_up[2]), 1e-6)) * axis_up
-                    qk = self._solve_rim_ik(pk, self._R_entry, q_seed)
+                    qk = self._solve_rim_ik(pk, R_ref, q_seed)
                     if qk is None:
                         wps_p = []
                         break
@@ -1010,7 +1123,9 @@ class WristSE2LocalSkill:
             # Stage 3: pure axial Cartesian-IK drop probe; feed free-drop tracker and abort early on
             # either force (f_damped >= 1.8 N) OR rim kinematic arrest (dz < 0.12 mm/step & f >= 0.45 N).
             self._update_free_drop(z_rel, wrench_tool, f_est_n)
-            z_clear_thr = 0.0055 if is_p4 else 0.0040
+            # Socket rim is at z_rel ~ +12.5 mm (drop below +5.5 mm = in bore); holder rim is at
+            # z_rel ~ +9.5 mm (drop below +6.0 mm = 3.5 mm inside slot -> hand to compliant actor).
+            z_clear_thr = 0.0055 if is_p4 else 0.0060
             max_retries = len(self._active_offsets) if self._p7_extended_done else min(self.max_unjam_retries, len(self._active_offsets))
             dropped_m = self._unjam_probe_ref_z - float(p_cur[2])
             force_hit = f_est_n >= 1.8 and dropped_m > 0.0008
@@ -1019,7 +1134,10 @@ class WristSE2LocalSkill:
                 self._unjam_probe_hit_steps += 1
             else:
                 self._unjam_probe_hit_steps = 0
-            hit_abort = (force_hit and self._unjam_probe_hit_steps >= 2) or self._unjam_probe_hit_steps >= 3
+            hit_abort = (
+                (force_hit and self._unjam_probe_hit_steps >= 2)
+                or self._unjam_probe_hit_steps >= (3 if is_p4 else 2)
+            )
             if hit_abort:
                 if self._unjam_retries < max_retries:
                     self._start_next_rim_search(p_cur, q_cur)
@@ -1061,13 +1179,18 @@ class WristSE2LocalSkill:
                         fq_min_thr=fq_thr,
                     )
                 if z_rel <= z_clear_thr:
-                    # Dropped inside chamfer -> hand back to WristSE2Actor to seat!
+                    # Dropped inside chamfer -> P4 continues into axial seating creep so OOD wrist
+                    # views cannot pull the plug back out; P7 hands back to compliant WristSE2Actor
+                    # to align down the 18 mm slot walls before deep anti-pullback creep engages.
                     self._unjam_stage = 0
                     self._unjam_lift_steps = 0
                     self._local_step = 0
                     self._rim_jam_steps = 0
                     self._q_tgt = q_cur.copy()
                     self._pending_dq.clear()
+                    if is_p4 and self.free_drop_verified:
+                        self.p4_creeping = True
+                        self._p4_creep_cmd_m = 0.0
                 elif self._unjam_stage_steps <= 0:
                     # Probe expired above rim without dropping -> advance directly to next probe (never let actor crush rim).
                     if self._unjam_retries < max_retries:
@@ -1151,7 +1274,7 @@ class WristSE2LocalSkill:
                     fq_slam_guard=fq_slam_guard,
                     q_clamp_rad=0.008,
                     max_dq_rad=0.008,
-                    axis_w=tool_axial_axis(),
+                    axis_w=tool_axial_axis(table_normal=self._table_normal),
                     fq_min_thr=fq_thr,
                 )
                 self._p7_unload_m += 0.00015
@@ -1167,12 +1290,15 @@ class WristSE2LocalSkill:
             self._local_step += 1
             return cmd
 
-        if is_p4 and self.free_drop_verified and z_rel <= 0.0045 and desc_from_entry >= 0.015:
+        # Match free-drop threshold (+5.5 mm) plus 0.7 mm headroom so OOD actor pull-back inside a
+        # verified bore is caught immediately with zero dead zone.
+        p4_seat_z_thr = 0.0062
+        if is_p4 and self.free_drop_verified and z_rel <= p4_seat_z_thr and desc_from_entry >= 0.015:
             if delta_fz >= 1.85 and dz_step < 0.00006:
                 self._kiss_steps += 1
             else:
                 self._kiss_steps = 0
-            if self._kiss_steps >= 3 or z_rel <= -0.0045 or self._p4_creep_cmd_m >= 0.0055:
+            if self._kiss_steps >= 3 or z_rel <= -0.0045 or self._p4_creep_cmd_m >= 0.0095 or (self.p4_creeping and f_est_n >= 4.5):
                 self.seat_frozen = True
                 self.p4_creeping = False
                 self._q_seat_hold = q_cur.copy()
@@ -1185,9 +1311,13 @@ class WristSE2LocalSkill:
                 self._local_step += 1
                 return cmd
 
-            # Tactile bottom-out seating creep: once actor decelerates with low axial force, glide
-            # purely along -TABLE_NORMAL at 0.25 mm/step until shoulder kiss or +5.5 mm / -4.5 mm cap.
-            if (not self.p4_creeping) and self._local_step >= 10 and abs(float(self._prev_act6[2])) < 0.08 and delta_fz < 1.4:
+            # Engage pure-axial seating creep once either (a) deep inside the rigid bore
+            # (z_rel <= +3.8 mm, preventing late WristSE2Actor wrist-twist bending against bore walls)
+            # or (b) actor stalls/pulls back anywhere inside the verified bore (z_rel <= +6.2 mm).
+            if (not self.p4_creeping) and (
+                z_rel <= 0.0038
+                or (self._local_step >= 10 and float(self._prev_act6[2]) < 0.08 and delta_fz < 1.4)
+            ):
                 self.p4_creeping = True
                 self._q_tgt = q_cur.copy()
                 self._pending_dq.clear()
@@ -1202,7 +1332,7 @@ class WristSE2LocalSkill:
                     fq_slam_guard=fq_slam_guard,
                     q_clamp_rad=0.012,
                     max_dq_rad=0.012,
-                    axis_w=tool_axial_axis(),
+                    axis_w=tool_axial_axis(table_normal=self._table_normal),
                     fq_min_thr=fq_thr,
                 )
                 self._p4_creep_cmd_m += 0.00025
@@ -1210,13 +1340,30 @@ class WristSE2LocalSkill:
                 self._local_step += 1
                 return cmd
 
-        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0035 and desc_from_entry >= 0.014:
-            if (delta_fz >= 1.4 or f_est_n >= 1.75) and dz_step < 0.00006:
+        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0005 and desc_from_entry >= 0.014:
+            # Only allow P7 post-seat freeze near the true holder floor (z_rel <= -1.8 mm) so a
+            # brief wall rub higher in the 18 mm slot cannot freeze the plug above bottom. During
+            # axial p7_creeping, require either nominal floor depth (z_rel <= -2.6 mm) or stronger
+            # floor contact so steady ~1.9 N tilted wall friction above -2.6 mm does not freeze early.
+            if self.p7_creeping:
+                floor_kiss = (
+                    (z_rel <= -0.0026 and (delta_fz >= 1.4 or f_est_n >= 2.2))
+                    or (z_rel <= -0.0018 and (delta_fz >= 1.8 or f_est_n >= 2.8))
+                ) and dz_step < 0.00006
+            else:
+                floor_kiss = z_rel <= -0.0018 and (delta_fz >= 1.4 or f_est_n >= 1.75) and dz_step < 0.00006
+            if floor_kiss:
                 self._kiss_steps += 1
             else:
                 self._kiss_steps = 0
-            if self._kiss_steps >= 2 or z_rel <= -0.0050:
+            if (
+                self._kiss_steps >= 3
+                or z_rel <= -0.0050
+                or self._p7_creep_cmd_m >= 0.0060
+                or (self.p7_creeping and z_rel <= -0.0018 and f_est_n >= 4.0)
+            ):
                 self.seat_frozen = True
+                self.p7_creeping = False
                 self._q_seat_hold = q_cur.copy()
                 self._q_tgt = q_cur.copy()
                 self._pending_dq.clear()
@@ -1227,9 +1374,47 @@ class WristSE2LocalSkill:
                 self._local_step += 1
                 return cmd
 
-        # Early slip-preventing rim-jam detection: 11 steps @ 2.0 N above rim (before ~3.5 N slip)
+            # If creeping hits rising wall friction above the floor band, hand back to compliant actor.
+            if self.p7_creeping and z_rel > -0.0018 and f_est_n >= 2.6:
+                self.p7_creeping = False
+                self._q_tgt = q_cur.copy()
+                self._pending_dq.clear()
+
+            # Tactile P7 seating creep: only engage blind axial creep when unwedged (f < 1.25 N)
+            # deep inside the holder slot (z_rel <= +0.5 mm); if still straightening against the
+            # wall (f >= 1.25 N), stay in compliant WristSE2Actor so the plug does not wedge.
+            if (
+                (not self.p7_creeping)
+                and self._local_step >= 10
+                and float(self._prev_act6[2]) < 0.08
+                and f_est_n < 1.25
+                and delta_fz < 1.4
+            ):
+                self.p7_creeping = True
+                self._q_tgt = q_cur.copy()
+                self._pending_dq.clear()
+            if self.p7_creeping:
+                cmd, self._q_tgt = step_axial_z_jacobian(
+                    self.kin,
+                    q_cur,
+                    self._q_tgt,
+                    -0.00025,
+                    grip_cmd=0.98,
+                    fq_margin=fq_margin,
+                    fq_slam_guard=fq_slam_guard,
+                    q_clamp_rad=0.012,
+                    max_dq_rad=0.012,
+                    axis_w=tool_axial_axis(table_normal=self._table_normal),
+                    fq_min_thr=fq_thr,
+                )
+                self._p7_creep_cmd_m += 0.00025
+                self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+                self._local_step += 1
+                return cmd
+
+        # Early slip-preventing rim-jam detection: abort before rim force tilts the held plug.
         rim_z_thr = 0.0055 if is_p4 else 0.0040
-        rim_f_thr = 2.0
+        rim_f_thr = (1.80 if z_rel > 0.0085 else 2.0) if is_p4 else (1.55 if z_rel > 0.0065 else 2.0)
         if z_rel > rim_z_thr and f_est_n >= rim_f_thr:
             self._rim_jam_steps += 1
         elif z_rel <= rim_z_thr - 0.0015:
@@ -1237,7 +1422,8 @@ class WristSE2LocalSkill:
         elif f_est_n < rim_f_thr - 0.35:
             self._rim_jam_steps = max(0, self._rim_jam_steps - 1)
 
-        jam_detected = self._rim_jam_steps >= 10
+        jam_steps_req = (5 if z_rel > 0.0085 else 10) if is_p4 else (4 if z_rel > 0.0065 else 10)
+        jam_detected = self._rim_jam_steps >= jam_steps_req
         timeout_above_rim = (
             self._local_step >= self.unjam_trigger_steps
             and switcher_settle_steps < 5
@@ -1245,17 +1431,49 @@ class WristSE2LocalSkill:
             and (p4_above_rim if is_p4 else True)
         )
         max_retries = len(self._active_offsets) if self._p7_extended_done else min(self.max_unjam_retries, len(self._active_offsets))
+        # Safe hover hold if all rim retries + outer retries are exhausted with no verified drop:
+        # prevents blind actor downward crushing that pops the plug onto the table.
+        exhausted_unverified = (
+            self.enable_p4_unjam
+            and (not self.free_drop_verified)
+            and self._unjam_retries >= max_retries
+            and (self.needs_retract_retry if is_p4 else self._p7_extended_done)
+        )
+        if exhausted_unverified:
+            if z_rel < 0.015:
+                cmd, self._q_tgt = step_axial_z_jacobian(
+                    self.kin,
+                    q_cur,
+                    self._q_tgt,
+                    +0.0007,
+                    grip_cmd=0.98,
+                    fq_margin=fq_margin,
+                    fq_slam_guard=fq_slam_guard,
+                    q_clamp_rad=0.014,
+                    max_dq_rad=0.014,
+                    axis_w=tool_axial_axis(table_normal=self._table_normal),
+                    fq_min_thr=fq_thr,
+                )
+            else:
+                cmd = np.zeros(8, dtype=np.float32)
+                cmd[:7] = q_cur.astype(np.float32)
+                cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
+                self._q_tgt = q_cur.copy()
+            self._last_cmd_q7 = cmd[:7].astype(np.float64).copy()
+            self._local_step += 1
+            return cmd
+
         if self.enable_p4_unjam and (jam_detected or timeout_above_rim):
             if self._unjam_retries < max_retries:
-                self._start_next_rim_search(p_cur, q_cur)
+                self._start_next_rim_search(p_cur, q_cur, R_cur)
                 return self._step_rim_search(
                     q_cur, p_cur, R_cur, z_rel, dz_step, wrench_tool, f_est_n, fq_margin, fq_slam_guard, is_p4, task
                 )
             if not self.free_drop_verified:
                 if is_p4:
                     self.needs_retract_retry = True
-                elif (not self._p7_extended_done) and remaining_steps > 900:
-                    # Trigger +18 mm P7 retract-and-retry with wider ±3.5 mm Y probes
+                elif (not self._p7_extended_done) and remaining_steps > 480:
+                    # Trigger +18 mm P7 retract-and-retry with wider X/Y probes
                     self._unjam_stage = 4
                     self._unjam_stage_steps = 20
                     self._pending_dq.clear()
@@ -1269,12 +1487,12 @@ class WristSE2LocalSkill:
             self.enable_p4_unjam
             and self._unjam_retries >= max_retries
             and (not self.free_drop_verified)
-            and self._local_step >= 45
+            and self._local_step >= (45 if is_p4 else 12)
             and z_rel > rim_z_thr
         ):
             if is_p4:
                 self.needs_retract_retry = True
-            elif (not self._p7_extended_done) and remaining_steps > 900:
+            elif (not self._p7_extended_done) and remaining_steps > 480:
                 self._unjam_stage = 4
                 self._unjam_stage_steps = 20
                 self._pending_dq.clear()
@@ -1310,6 +1528,25 @@ class WristSE2LocalSkill:
                     .numpy()
                     .astype(np.float32)
                 )
+            # Without a verified bore drop, never drive downward under contact near/below the rim.
+            if not self.free_drop_verified:
+                if z_rel <= (0.0020 if is_p4 else 0.0010):
+                    act6[2] = min(float(act6[2]), -0.15)
+                elif z_rel <= (0.0065 if is_p4 else 0.0055) and f_est_n >= 1.5:
+                    act6[2] = min(float(act6[2]), 0.0)
+            elif is_p4:
+                # Inside verified P4 bore: keep compliant XY centering and axial descent, but zero
+                # wrist rotations so the actor cannot torque the plug against rigid bore walls.
+                act6[3:6] = 0.0
+            elif (
+                (0.0003 < z_rel <= 0.0025 and f_est_n < 2.5)
+                or (-0.0018 < z_rel <= 0.0003 and 1.25 <= f_est_n < 2.8)
+            ):
+                # Inside verified P7 holder slot: forbid OOD upward pull-back in mid-slot
+                # (+0.3..+2.5 mm) and while compliantly straightening against wall contact
+                # (-1.8..+0.3 mm, f >= 1.25 N); stay off when unwedged (allows axial p7_creeping)
+                # and strictly off on the holder floor (z_rel <= -1.8 mm).
+                act6[2] = max(float(act6[2]), 0.12)
             dq = tool_action_to_dq(
                 self.kin,
                 q_cur,
@@ -1389,6 +1626,7 @@ class WideP1P2GraspController:
         self._tau_g_free: np.ndarray | None = None
         self._xy_target: np.ndarray | None = None
         self._R_target: np.ndarray | None = None
+        self._table_normal: np.ndarray = resolve_table_normal()
         self._z_grasp_target: float = 0.7985
         self._z_grasp_actual: float = 0.7985
         self._p1_waypoints: list[np.ndarray] = []
@@ -1422,11 +1660,12 @@ class WideP1P2GraspController:
         self._q_hold = q_cur.copy()
         self._tau_free = np.asarray(task.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
         self._tau_g_free = self.kin.gravity_torque(q_cur)
+        self._table_normal = resolve_table_normal(target_est)
 
         if phase == 1:
             if target_est is not None:
                 self._xy_target = np.array([float(target_est.xy_m[0]), float(target_est.xy_m[1])], dtype=np.float64)
-                self._R_target = target_rotation_from_yaw(target_est.yaw_rad)
+                self._R_target = target_rotation_from_yaw(target_est.yaw_rad, table_normal=self._table_normal)
             else:
                 self._xy_target = p_cur[:2].copy()
                 self._R_target = R_cur.copy()
@@ -1440,9 +1679,17 @@ class WideP1P2GraspController:
             q_seed = q_cur.copy()
             wps: list[np.ndarray] = []
             ok_ik = True
-            axis_up = tool_axial_axis()
+            axis_up = tool_axial_axis(table_normal=self._table_normal)
+            # Project holder_est.xy_m (seated plug tip at z_t + 5.4 mm) along tilt delta down to
+            # grasp TCP height so fingers stay centered on tilted plugs (bit-exact on nominal table).
+            d_tip_to_grasp = self.grasp_z_offset_m - 0.00540
+            delta_n = axis_up - TABLE_NORMAL
             p_grasp_end = np.array(
-                [float(self._xy_target[0]), float(self._xy_target[1]), self._z_grasp_target],
+                [
+                    float(self._xy_target[0]) + d_tip_to_grasp * float(delta_n[0]),
+                    float(self._xy_target[1]) + d_tip_to_grasp * float(delta_n[1]),
+                    self._z_grasp_target,
+                ],
                 dtype=np.float64,
             )
             dz_p1 = max(0.0, float(p_cur[2]) - self._z_grasp_target)
@@ -1451,9 +1698,9 @@ class WideP1P2GraspController:
                 s = float(k) / float(n_wp)
                 pk = (1.0 - s) * p_start_ax + s * p_grasp_end
                 qk, info_k = self.kin.solve_ik(
-                    pk, self._R_target, q_seed, min_table_m=-0.005
+                    pk, self._R_target, q_seed, min_table_m=-0.005, allow_pos_priority=True
                 )
-                if float(info_k["pos_err_m"]) > 0.0015 or float(info_k["rot_err_rad"]) > np.deg2rad(2.0):
+                if float(info_k["pos_err_m"]) > 0.0015 or float(info_k["rot_err_rad"]) > np.deg2rad(2.5):
                     ok_ik = False
                     break
                 wps.append(qk)
@@ -1652,7 +1899,7 @@ class WideP1P2GraspController:
                 q_seed = q_cur.copy()
                 wps_l: list[np.ndarray] = []
                 ok_l = True
-                axis_up = tool_axial_axis()
+                axis_up = tool_axial_axis(table_normal=self._table_normal)
                 breakaway_m = min(0.012, self.lift_target_dz_m)
                 dists = [
                     *(breakaway_m * (float(k) / 6.0) for k in range(1, 7)),
@@ -1675,7 +1922,7 @@ class WideP1P2GraspController:
             return cmd
 
         p_cur, _ = self.kin.fk(q_cur)
-        axis_up = tool_axial_axis()
+        axis_up = tool_axial_axis(table_normal=self._table_normal)
         lifted_m = (
             float(np.dot(p_cur - self._p_lift_start, axis_up))
             if self._p_lift_start is not None

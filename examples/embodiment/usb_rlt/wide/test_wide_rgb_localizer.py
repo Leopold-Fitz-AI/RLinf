@@ -9,7 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
-from examples.embodiment.usb_rlt.wide import wide_rgb_localizer as loc
+try:
+    from examples.embodiment.usb_rlt.wide import wide_rgb_localizer as loc
+except ImportError:
+    import wide_rgb_localizer as loc
 
 FORBIDDEN_ATTRS = {
     "object_pose",
@@ -677,11 +680,442 @@ def test_4dof_pinhole_table_height_recovery_holder_and_socket() -> None:
     )
 
 
+def test_zero_privileged_pose_all_wide_modules_ast() -> None:
+    """Extend zero-privilege and Red Line #7 AST audit across all wide runtime modules."""
+    wide_dir = Path(loc.__file__).resolve().parent
+    for fname in (
+        "wide_types.py",
+        "wide_rgb_localizer.py",
+        "wide_coarse_transit.py",
+        "wide_relative_switcher.py",
+        "wide_se2_local_skill.py",
+    ):
+        tree = ast.parse((wide_dir / fname).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
+                # Allow robot-only CameraParams `cam.xmat` and robot-only URDF `self._kd.*`
+                if (
+                    node.attr == "xmat"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "cam"
+                ):
+                    continue
+                if (
+                    fname == "wide_coarse_transit.py"
+                    and isinstance(node.value, ast.Attribute)
+                    and node.value.attr == "_kd"
+                ):
+                    continue
+                raise AssertionError(
+                    f"Forbidden privileged attribute `.{node.attr}` in {fname}:{node.lineno}"
+                )
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if (
+                    node.func.attr in ("body", "site", "geom", "joint", "mj_name2id")
+                    and node.args
+                ):
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            val_l = arg.value.lower()
+                            if any(
+                                tok in val_l
+                                for tok in (
+                                    "holder",
+                                    "socket",
+                                    "plug",
+                                    "port",
+                                    "tip",
+                                    "table",
+                                    "workbench",
+                                )
+                            ):
+                                raise AssertionError(
+                                    f"Forbidden object/table query `{node.func.attr}({arg.value!r})` "
+                                    f"in {fname}:{node.lineno}"
+                                )
+            if isinstance(node, ast.Attribute) and node.attr in (
+                "enable_depth_rendering",
+                "enable_segmentation_rendering",
+            ):
+                raise AssertionError(
+                    f"Forbidden renderer mode `.{node.attr}` in {fname}:{node.lineno}"
+                )
+
+
+def test_ultra_z_and_yaw_4dof_recovery() -> None:
+    """Verify Stage B 4-DoF recovery across blind ultra-Z (-55..+25 mm) and +-65 deg yaw."""
+    xy_obj = (0.375, -0.200)
+    z_nom = float(loc.table_z_at(*xy_obj))
+    cam = loc.CameraParams(
+        pos=np.array([xy_obj[0], xy_obj[1] + 0.0625, 1.040], dtype=np.float64),
+        xmat=np.eye(3, dtype=np.float64),
+        fovy_deg=87.0,
+    )
+
+    for dz_mm, yaw_deg in ((-55.0, +65.0), (+25.0, -65.0)):
+        dz_m = dz_mm * 1e-3
+        yaw_rad = np.deg2rad(yaw_deg)
+        z_true = z_nom + dz_m
+        R_true = loc._holder_frame_from_yaw(yaw_rad)
+
+        # 1) Blind Stage B holder recovery with zero z_table_hint
+        occ_slot = 0
+        rgb_h = _render_synthetic_holder_rgb(
+            xy_obj, yaw_rad, cam, occupied_slot=occ_slot, specular_table=False, dz_table_m=dz_m
+        )
+        sx_sl, sy_sl = loc.HOLDER_SLOT_XY_M[occ_slot]
+        p_base_true = np.array([xy_obj[0], xy_obj[1], z_true], dtype=np.float64)
+        tip_true = p_base_true + R_true @ np.array([sx_sl, sy_sl, loc.HOLDER_PLUG_TIP_Z_M])
+        coarse_h = loc.TargetEstimate2D(
+            xy_m=(float(tip_true[0] + 0.004), float(tip_true[1] - 0.004)),
+            yaw_rad=loc.wrap_half_pi(yaw_rad + np.deg2rad(6.0)),
+            confidence=0.85,
+            stage="coarse_front",
+            holder_center_xy_m=(float(xy_obj[0] + 0.004), float(xy_obj[1] - 0.004)),
+            occupied_slot_idx=occ_slot,
+        )
+        est_h = loc.refine_overhead_wrist_from_rgb(
+            rgb_h, cam, "holder", coarse_h, z_table_hint=None, estimate_tilt=False
+        )
+        assert est_h.z_table_m is not None
+        h_ctr_err = float(
+            np.hypot(est_h.holder_center_xy_m[0] - xy_obj[0], est_h.holder_center_xy_m[1] - xy_obj[1])
+            * 1000.0
+        )
+        h_z_err = abs(float((est_h.z_table_m - z_true) * 1000.0))
+        h_yaw_err = abs(float(np.rad2deg(loc.wrap_half_pi(est_h.yaw_rad - yaw_rad))))
+        assert h_ctr_err < 0.65, f"Holder ultra-Z/yaw XY err {h_ctr_err:.3f} mm at dz={dz_mm} yaw={yaw_deg}"
+        assert h_z_err < 1.20, f"Holder ultra-Z/yaw Z err {h_z_err:.3f} mm at dz={dz_mm} yaw={yaw_deg}"
+        assert h_yaw_err < 0.80, f"Holder ultra-Z/yaw yaw err {h_yaw_err:.3f} deg at dz={dz_mm} yaw={yaw_deg}"
+
+        # 2) Blind Stage B socket recovery with held-plug occlusion and zero z_table_hint
+        rgb_s = _render_synthetic_socket_rgb(
+            xy_obj, yaw_rad, cam, dz_table_m=dz_m, with_held_plug_occlusion=True
+        )
+        coarse_s = loc.TargetEstimate2D(
+            xy_m=(float(xy_obj[0] - 0.004), float(xy_obj[1] + 0.004)),
+            yaw_rad=loc.wrap_half_pi(yaw_rad - np.deg2rad(6.0)),
+            confidence=0.85,
+            stage="coarse_front",
+        )
+        est_s = loc.refine_overhead_wrist_from_rgb(
+            rgb_s, cam, "socket", coarse_s, z_table_hint=None, estimate_tilt=False
+        )
+        assert est_s.z_table_m is not None
+        s_xy_err = float(np.hypot(est_s.xy_m[0] - xy_obj[0], est_s.xy_m[1] - xy_obj[1]) * 1000.0)
+        s_z_err = abs(float((est_s.z_table_m - z_true) * 1000.0))
+        s_yaw_err = abs(float(np.rad2deg(loc.wrap_half_pi(est_s.yaw_rad - yaw_rad))))
+        assert s_xy_err < 0.65, f"Socket ultra-Z/yaw XY err {s_xy_err:.3f} mm at dz={dz_mm} yaw={yaw_deg}"
+        assert s_z_err < 1.20, f"Socket ultra-Z/yaw Z err {s_z_err:.3f} mm at dz={dz_mm} yaw={yaw_deg}"
+        assert s_yaw_err < 1.20, f"Socket ultra-Z/yaw yaw err {s_yaw_err:.3f} deg at dz={dz_mm} yaw={yaw_deg}"
+
+
+def test_tilted_table_normal_geometry_and_kalman_slope_fusion() -> None:
+    """Verify tilted frame orthonormality and variance-weighted 2-point Kalman normal fusion."""
+    try:
+        from examples.embodiment.usb_rlt.wide import wide_types as wt
+    except ImportError:
+        import wide_types as wt
+
+    # Tilted normal ~3.8 deg off nominal
+    n_true = loc._tilt_normal_deg(loc.TABLE_NORMAL, -2.5, +2.8)
+    assert abs(float(np.linalg.norm(n_true)) - 1.0) < 1e-12
+    for yaw_deg in (-65.0, 0.0, +65.0):
+        yaw = np.deg2rad(yaw_deg)
+        R_h = loc._holder_frame_from_yaw(yaw, normal=n_true)
+        assert np.allclose(R_h.T @ R_h, np.eye(3), atol=1e-12)
+        assert np.allclose(R_h[:, 2], n_true, atol=1e-12)
+        R_tool = wt.target_rotation_from_yaw(yaw, table_normal=n_true)
+        assert np.allclose(R_tool.T @ R_tool, np.eye(3), atol=1e-12)
+        assert np.allclose(-R_tool[:, 2], n_true, atol=1e-12)
+
+    # Long baseline (220 mm along Y): Kalman fusion pulls a noisy prior sharply toward true slope.
+    xy_a = (0.370, -0.310)
+    xy_b = (0.370, -0.090)
+    z_a = 0.800
+    z_b = z_a - (
+        n_true[0] * (xy_b[0] - xy_a[0]) + n_true[1] * (xy_b[1] - xy_a[1])
+    ) / n_true[2]
+    n_prior_noisy = loc._tilt_normal_deg(n_true, +1.4, 0.0)
+    n_fused = np.array(
+        loc.fuse_table_normal_with_pair_slope(n_prior_noisy, xy_a, z_a, xy_b, z_b)
+    )
+    err_before = float(
+        np.rad2deg(np.arccos(np.clip(np.dot(n_prior_noisy, n_true), -1.0, 1.0)))
+    )
+    err_after = float(
+        np.rad2deg(np.arccos(np.clip(np.dot(n_fused, n_true), -1.0, 1.0)))
+    )
+    assert err_after < 0.55 * err_before, (
+        f"Expected Kalman fusion to cut error on 220 mm baseline: {err_before:.2f}d -> {err_after:.2f}d"
+    )
+
+    # Short baseline (100 mm) with 2 mm Z noise must not blow up tilt prior.
+    xy_short = (0.370, -0.210)
+    z_short_noisy = (
+        z_a
+        - (
+            n_true[0] * (xy_short[0] - xy_a[0])
+            + n_true[1] * (xy_short[1] - xy_a[1])
+        )
+        / n_true[2]
+        + 0.0020
+    )
+    n_fused_short = np.array(
+        loc.fuse_table_normal_with_pair_slope(n_true, xy_a, z_a, xy_short, z_short_noisy)
+    )
+    err_short = float(
+        np.rad2deg(np.arccos(np.clip(np.dot(n_fused_short, n_true), -1.0, 1.0)))
+    )
+    assert err_short < 0.65, (
+        f"Short-baseline Z noise should be damped by Kalman variance weighting, got {err_short:.2f}d"
+    )
+
+
+def test_optical_plumb_bob_plug_stem_tilt_recovery() -> None:
+    """Verify 79 mm upright plug stem recovers +-3.8 deg tilt and stays flat on 0 deg scenes."""
+    h_xy = (0.375, -0.220)
+    yaw_rad = np.deg2rad(18.0)
+    sl_idx = 0
+    sx, sy = loc.HOLDER_SLOT_XY_M[sl_idx]
+    z_base = float(loc.table_z_at(*h_xy))
+    p_base = np.array([h_xy[0], h_xy[1], z_base], dtype=np.float64)
+
+    # Realistic off-axis wrist camera (~175 mm above plug top, +55 mm Y offset)
+    cam = loc.CameraParams(
+        pos=np.array([h_xy[0] - 0.015, h_xy[1] + 0.055, z_base + 0.245], dtype=np.float64),
+        xmat=np.eye(3, dtype=np.float64),
+        fovy_deg=87.0,
+    )
+
+    def _render_stem(n_true: np.ndarray) -> np.ndarray:
+        img = np.full((640, 640, 3), (176, 158, 136), dtype=np.uint8)
+        R_true = loc._holder_frame_from_yaw(yaw_rad, normal=n_true)
+        p_top0 = p_base + loc._holder_frame_from_yaw(yaw_rad, normal=loc.TABLE_NORMAL) @ np.array(
+            [0.0, 0.0, loc.HOLDER_HEIGHT_M], dtype=np.float64
+        )
+        pb_true = p_top0 - R_true @ np.array([0.0, 0.0, loc.HOLDER_HEIGHT_M], dtype=np.float64)
+        # Ray-cast 2.2 mm radius bright achromatic cable cylinder for z in [40.2, 79.0] mm
+        p0 = pb_true + R_true @ np.array([sx, sy, 0.0402], dtype=np.float64)
+        p1 = pb_true + R_true @ np.array([sx, sy, 0.0790], dtype=np.float64)
+        u0, v0, _ = loc.project_world_points(np.vstack([p0, p1]), cam, 640, 640)
+        umin = max(0, int(np.floor(u0.min())) - 20)
+        umax = min(640, int(np.ceil(u0.max())) + 21)
+        vmin = max(0, int(np.floor(v0.min())) - 20)
+        vmax = min(640, int(np.ceil(v0.max())) + 21)
+        f = 320.0 / np.tan(np.deg2rad(cam.fovy_deg) * 0.5)
+        uu, vv = np.meshgrid(np.arange(umin, umax, dtype=np.float64), np.arange(vmin, vmax, dtype=np.float64))
+        dir_w = np.stack([(uu - 320.0) / f, (320.0 - vv) / f, -np.ones_like(uu)], axis=-1) @ cam.xmat.T
+        dir_w /= np.linalg.norm(dir_w, axis=-1, keepdims=True)
+        # Closest distance from ray (cam.pos + t * dir_w) to cylinder axis (p0 + s * axis)
+        ax = R_true[:, 2]
+        w0 = cam.pos[None, None, :] - p0[None, None, :]
+        b = np.einsum("...i,i->...", dir_w, ax)
+        d_dot_w = np.einsum("...i,...i->...", dir_w, w0)
+        a_dot_w = np.einsum("...i,i->...", w0, ax)
+        denom = np.maximum(1.0 - b * b, 1e-9)
+        t_ray = (b * a_dot_w - d_dot_w) / denom
+        s_ax = (a_dot_w - b * d_dot_w) / denom
+        p_ray = cam.pos[None, None, :] + t_ray[..., None] * dir_w
+        p_cyl = p0[None, None, :] + np.clip(s_ax, 0.0, 0.0388)[..., None] * ax[None, None, :]
+        dist = np.linalg.norm(p_ray - p_cyl, axis=-1)
+        hit = (t_ray > 0.0) & (dist <= 0.0022) & (s_ax >= -0.0004) & (s_ax <= 0.0392)
+        patch = img[vmin:vmax, umin:umax].copy()
+        patch[hit] = (238, 238, 236)
+        img[vmin:vmax, umin:umax] = patch
+        return img
+
+    # 1) Flat nominal table -> must stay gated (zero false tilt hallucination)
+    rgb_flat = _render_stem(loc.TABLE_NORMAL)
+    n_flat, gain_flat, ok_flat = loc._estimate_tilt_from_plug_stem(
+        rgb_flat, cam, p_base, yaw_rad, sl_idx, y_face=235.0, y_wood=162.0, base_normal=loc.TABLE_NORMAL
+    )
+    ang_flat = float(np.rad2deg(np.arccos(np.clip(np.dot(n_flat, loc.TABLE_NORMAL), -1.0, 1.0))))
+    assert (not ok_flat) or ang_flat < 0.5, (
+        f"Expected flat table to stay flat, got ok={ok_flat} ang={ang_flat:.2f}d gain={gain_flat:.3f}"
+    )
+
+    # 2) Tilted 3.8 deg table -> must trigger and recover normal to < 0.8 deg
+    n_tilt = loc._tilt_normal_deg(loc.TABLE_NORMAL, -2.4, +3.0)
+    rgb_tilt = _render_stem(n_tilt)
+    n_est, gain_tilt, ok_tilt = loc._estimate_tilt_from_plug_stem(
+        rgb_tilt, cam, p_base, yaw_rad, sl_idx, y_face=235.0, y_wood=162.0, base_normal=loc.TABLE_NORMAL
+    )
+    ang_err = float(np.rad2deg(np.arccos(np.clip(np.dot(n_est, n_tilt), -1.0, 1.0))))
+    assert ok_tilt and ang_err < 0.80, (
+        f"Expected plumb-bob tilt err < 0.80 deg, got ok={ok_tilt} err={ang_err:.2f}d gain={gain_tilt:.3f}"
+    )
+
+
+def test_p7_switcher_grasp_mem_xy_guard_and_probe_schedule() -> None:
+    """Verify P7 XY guard allows compliant wrist-tilt straightening yet rejects adjacent slots."""
+    try:
+        from .wide_relative_switcher import WideRelativeSwitcher
+        from .wide_se2_local_skill import WristSE2LocalSkill
+    except ImportError:
+        from wide_relative_switcher import WideRelativeSwitcher
+        from wide_se2_local_skill import WristSE2LocalSkill
+
+    def _make_raw(tcp_xyz: tuple[float, float, float], grip: float = 0.98) -> np.ndarray:
+        raw = np.zeros(14, dtype=np.float64)
+        raw[:3] = tcp_xyz
+        raw[13] = grip
+        return raw
+
+    z_tbl = 0.800
+    grasp_xy = (0.373, -0.141)
+    q_home = np.zeros(7, dtype=np.float64)
+    fq_hold = np.array([0.0008, 0.0008], dtype=np.float64)
+
+    # 1) Compliant 9.8 mm TCP shift relative to grasp floor (e.g. 5.5 deg wrist tilt straightening
+    #    over ~100 mm tip-to-TCP lever arm) must settle and advance P7 -> P8.
+    sw_ok = WideRelativeSwitcher(start_phase=7)
+    sw_ok.tcp_grasp_mem = np.array([grasp_xy[0], grasp_xy[1], z_tbl - 0.0025], dtype=np.float64)
+    sw_ok.min_grasp_z = z_tbl - 0.0025
+    sw_ok.phase_entry_tcp = np.array([grasp_xy[0] - 0.001, grasp_xy[1], z_tbl + 0.033], dtype=np.float64)
+    seated_raw = _make_raw((grasp_xy[0] + 0.0098, grasp_xy[1], z_tbl - 0.0030))
+    # While p7_creeping is active, switcher must not prematurely open gripper mid-creep.
+    for st in range(15):
+        sw_ok.step_update(
+            st,
+            seated_raw,
+            fq_hold,
+            q_home,
+            f_est_n=0.4,
+            free_drop_verified=True,
+            p7_creeping=True,
+            z_table_ref=z_tbl,
+        )
+    assert sw_ok.phase == 7, f"Expected p7_creeping=True to block premature P7->P8, got P{sw_ok.phase}"
+    for st in range(15, 30):
+        ph, _ = sw_ok.step_update(
+            st, seated_raw, fq_hold, q_home, f_est_n=0.4, free_drop_verified=True, z_table_ref=z_tbl
+        )
+        if ph == 8:
+            break
+    assert sw_ok.phase == 8, f"Expected P7->P8 for 9.8 mm compliant wrist-tilt shift, stayed at P{sw_ok.phase}"
+
+    # 2) Adjacent-slot excursion (18 mm from grasp floor, near 22 mm slot pitch) must be rejected.
+    sw_adj = WideRelativeSwitcher(start_phase=7)
+    sw_adj.tcp_grasp_mem = np.array([grasp_xy[0], grasp_xy[1], z_tbl - 0.0025], dtype=np.float64)
+    sw_adj.min_grasp_z = z_tbl - 0.0025
+    sw_adj.phase_entry_tcp = np.array([grasp_xy[0], grasp_xy[1], z_tbl + 0.033], dtype=np.float64)
+    adj_raw = _make_raw((grasp_xy[0], grasp_xy[1] + 0.0180, z_tbl - 0.0030))
+    for st in range(15):
+        sw_adj.step_update(st, adj_raw, fq_hold, q_home, f_est_n=0.4, free_drop_verified=True, z_table_ref=z_tbl)
+    assert sw_adj.phase == 7, f"Expected adjacent-slot 18 mm excursion to stay blocked in P7, got P{sw_adj.phase}"
+
+    # 3) Empty-grasp abort in P2 must clear stale tcp_grasp_mem.
+    sw_empty = WideRelativeSwitcher(start_phase=2)
+    sw_empty.tcp_grasp_mem = np.array([grasp_xy[0], grasp_xy[1], z_tbl - 0.0025], dtype=np.float64)
+    sw_empty.min_grasp_z = z_tbl - 0.0025
+    fq_empty = np.array([0.00002, 0.00002], dtype=np.float64)
+    sw_empty.step_update(0, _make_raw((grasp_xy[0], grasp_xy[1], z_tbl - 0.0025), grip=0.95), fq_empty, q_home)
+    assert sw_empty.tcp_grasp_mem is None, "Expected empty-grasp abort to clear stale tcp_grasp_mem"
+
+    # 4) P7 primary schedule must match P4 for r<=9, sweep +-2.75/+-3.30 mm Y before X probes,
+    #    and keep all primary + extended probes strictly well inside the 22 mm holder slot pitch.
+    p4_offs = WristSE2LocalSkill._RIM_SEARCH_OFFSETS_XY_M
+    p7_prim = WristSE2LocalSkill._P7_PRIMARY_OFFSETS_XY_M
+    p7_ext = WristSE2LocalSkill._P7_EXTENDED_OFFSETS_XY_M
+    assert p7_prim[:9] == p4_offs[:9], "P7 primary r<=9 must stay bit-exact with P4"
+    assert (0.0, 0.00275) in p7_prim[9:13] and (0.0, -0.00275) in p7_prim[9:13]
+    assert (0.0, 0.00330) in p7_prim[9:13] and (0.0, -0.00330) in p7_prim[9:13]
+    for ox, oy in p7_prim + p7_ext:
+        assert abs(ox) <= 0.0014 and abs(oy) <= 0.0040, f"Probe offset ({ox}, {oy}) exceeds safe slot radius"
+
+
+def test_p4_bore_creep_and_exhausted_retry_safe_hold() -> None:
+    """Verify P4 immediate bore-entry creep and exhausted-retry unverified safe-hover invariant."""
+    import torch
+
+    try:
+        from .wide_se2_local_skill import WristSE2Actor, WristSE2LocalSkill
+    except ImportError:
+        from wide_se2_local_skill import WristSE2Actor, WristSE2LocalSkill
+
+    class _DummyKin:
+        lo = np.full(7, -3.0, dtype=np.float64)
+        hi = np.full(7, 3.0, dtype=np.float64)
+
+        def __init__(self, z_m: float) -> None:
+            self.z_m = float(z_m)
+
+        def fk(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            del q
+            return np.array([0.37, -0.20, self.z_m], dtype=np.float64), np.diag([-1.0, 1.0, -1.0])
+
+        def gravity_torque(self, q: np.ndarray) -> np.ndarray:
+            del q
+            return np.zeros(7, dtype=np.float64)
+
+        def jacobian(self, q: np.ndarray) -> np.ndarray:
+            del q
+            J = np.zeros((6, 7), dtype=np.float64)
+            J[:6, :6] = np.eye(6)
+            return J
+
+    class _DummyTask:
+        class _D:
+            actuator_force = np.zeros(40, dtype=np.float64)
+
+        d = _D()
+
+    actor = WristSE2Actor().eval()
+    cfg = dict(scale_xyz_m=0.0018, scale_rot_rad=0.022, q_clamp_rad=0.028, max_dq_rad=0.025, exact_nullspace=True)
+    z_tbl = 0.800
+    fq_hold = np.array([0.0008, 0.0008], dtype=np.float64)
+    obs = {"observation.state": np.zeros(14, dtype=np.float32)}
+    obs["observation.state"][13] = 0.98
+
+    # 1) Inside old 4.5..5.5 mm dead zone (z_rel = +5.0 mm) with actor pullback, p4_creeping must
+    #    engage immediately; and deep inside bore (z_rel = +3.5 mm), p4_creeping engages even when
+    #    actz > 0 to prevent wrist-twist plug bending against rigid socket walls.
+    kin_bore = _DummyKin(z_tbl + 0.0050)
+    sk_p4 = WristSE2LocalSkill(kin_bore, actor, cfg, torch.device("cpu"), subtask="p4_insert")
+    sk_p4.reset_phase(4, obs, _DummyTask(), z_table_ref=z_tbl)
+    sk_p4._tcp_entry = np.array([0.37, -0.20, z_tbl + 0.026], dtype=np.float64)
+    sk_p4.free_drop_verified = True
+    sk_p4._local_step = 15
+    sk_p4._prev_act6[2] = -0.20
+    cmd_creep = sk_p4.compute_action(4, 15, obs, _DummyTask(), fq_hold, False, z_table_ref=z_tbl)
+    assert sk_p4.p4_creeping, "Expected p4_creeping at z_rel=+5.0 mm on actor pullback"
+    assert float(cmd_creep[7]) >= 0.95, f"Expected firm grip during P4 creep, got {cmd_creep[7]}"
+
+    kin_deep = _DummyKin(z_tbl + 0.0035)
+    sk_p4_deep = WristSE2LocalSkill(kin_deep, actor, cfg, torch.device("cpu"), subtask="p4_insert")
+    sk_p4_deep.reset_phase(4, obs, _DummyTask(), z_table_ref=z_tbl)
+    sk_p4_deep._tcp_entry = np.array([0.37, -0.20, z_tbl + 0.026], dtype=np.float64)
+    sk_p4_deep.free_drop_verified = True
+    sk_p4_deep._prev_act6[2] = +0.50
+    sk_p4_deep.compute_action(4, 20, obs, _DummyTask(), fq_hold, False, z_table_ref=z_tbl)
+    assert sk_p4_deep.p4_creeping, "Expected immediate p4_creeping deep in bore (z_rel=+3.5 mm)"
+
+    # 2) When all P7 extended retries are exhausted with free_drop_verified=False below hover,
+    #    controller must command gentle axial lift (+Z) instead of letting actor ram downward.
+    kin_low = _DummyKin(z_tbl + 0.0080)
+    sk_p7 = WristSE2LocalSkill(kin_low, actor, cfg, torch.device("cpu"), subtask="p7_holder")
+    sk_p7.reset_phase(7, obs, _DummyTask(), z_table_ref=z_tbl)
+    sk_p7._p7_extended_done = True
+    sk_p7._active_offsets = sk_p7._P7_EXTENDED_OFFSETS_XY_M
+    sk_p7._unjam_retries = len(sk_p7._active_offsets)
+    sk_p7.free_drop_verified = False
+    cmd_safe = sk_p7.compute_action(7, 2000, obs, _DummyTask(), fq_hold, False, z_table_ref=z_tbl)
+    assert float(cmd_safe[2]) > 0.0, f"Expected safe upward lift when unverified P7 retries exhausted, got dq_z={cmd_safe[2]}"
+    assert float(cmd_safe[7]) >= 0.95, f"Expected plug retained in safe hold, got grip={cmd_safe[7]}"
+
+
 if __name__ == "__main__":
     test_zero_privileged_pose_static_ast()
+    test_zero_privileged_pose_all_wide_modules_ast()
     test_table_plane_and_bounds()
     test_camera_projection_and_yaw_wrapping()
     test_holder_frame_and_visible_slot_wall_visibility()
     test_refine_holder_3d_pinhole_parallax_and_specular()
     test_4dof_pinhole_table_height_recovery_holder_and_socket()
+    test_ultra_z_and_yaw_4dof_recovery()
+    test_tilted_table_normal_geometry_and_kalman_slope_fusion()
+    test_optical_plumb_bob_plug_stem_tilt_recovery()
+    test_p7_switcher_grasp_mem_xy_guard_and_probe_schedule()
+    test_p4_bore_creep_and_exhausted_retry_safe_hold()
     print("ALL UNIT & AST ZERO-PRIVILEGE TESTS PASSED")

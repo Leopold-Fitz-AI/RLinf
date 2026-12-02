@@ -124,6 +124,9 @@ class TargetEstimate2D:
     z_table_m: float | None = (
         None  # estimated local workbench top-surface Z [m] at xy_m
     )
+    table_normal: tuple[float, float, float] | None = (
+        None  # estimated unit upward local tabletop normal (zero privilege)
+    )
 
 
 def _quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
@@ -628,9 +631,79 @@ def _refine_holder_sparse(
     return best_dx, best_dy, best_yd, best_sc
 
 
-def _holder_frame_from_yaw(yaw_rad: float) -> np.ndarray:
-    """Return 3x3 world rotation of a holder sitting flush on the static tilted workbench."""
-    ez = TABLE_NORMAL
+def _normalize_normal(normal: np.ndarray | tuple[float, float, float] | None) -> np.ndarray:
+    """Return unit upward normal vector (defaults to stale nominal TABLE_NORMAL)."""
+    if normal is None:
+        return TABLE_NORMAL.copy()
+    arr = np.asarray(normal, dtype=np.float64).reshape(3)
+    nrm = float(np.linalg.norm(arr))
+    if not np.all(np.isfinite(arr)) or nrm < 1e-9:
+        return TABLE_NORMAL.copy()
+    arr = arr / nrm
+    return (-arr if arr[2] < 0.0 else arr).astype(np.float64)
+
+
+def _tilt_normal_deg(
+    base_normal: np.ndarray, d_roll_deg: float, d_pitch_deg: float
+) -> np.ndarray:
+    """Rotate ``base_normal`` by world-frame ``Rx(d_roll_deg) @ Ry(d_pitch_deg)``."""
+    rr = np.deg2rad(float(d_roll_deg))
+    rp = np.deg2rad(float(d_pitch_deg))
+    cr, sr = np.cos(rr), np.sin(rr)
+    cp, sp = np.cos(rp), np.sin(rp)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    n = Rx @ (Ry @ _normalize_normal(base_normal))
+    return _normalize_normal(n)
+
+
+def fuse_table_normal_with_pair_slope(
+    est_normal: tuple[float, float, float] | np.ndarray | None,
+    xy_a: tuple[float, float],
+    z_a: float,
+    xy_b: tuple[float, float],
+    z_b: float,
+    *,
+    prior_sigma_rad: float = 0.016,
+    z_diff_sigma_m: float = 0.0022,
+    max_dev_deg: float = 5.5,
+) -> tuple[float, float, float]:
+    """Variance-weighted fusion of an estimated tabletop normal with a 2-point height slope.
+
+    Given two independent Stage B 3D points ``(xy_a, z_a)`` and ``(xy_b, z_b)`` separated by
+    ``>= 80 mm``, performs a 1D Kalman update on the slope component along ``xy_b - xy_a``
+    so long baselines strongly anchor the tilt while short baselines do not amplify Z noise.
+    """
+    n_cur = _normalize_normal(est_normal)
+    dx = float(xy_b[0]) - float(xy_a[0])
+    dy = float(xy_b[1]) - float(xy_a[1])
+    dist = float(np.hypot(dx, dy))
+    if not (np.isfinite(z_a) and np.isfinite(z_b)) or dist < 0.08:
+        return (float(n_cur[0]), float(n_cur[1]), float(n_cur[2]))
+    u = np.array([dx / dist, dy / dist], dtype=np.float64)
+    u_perp = np.array([-u[1], u[0]], dtype=np.float64)
+    slope_obs = -(float(z_b) - float(z_a)) / dist
+    slope_cur_along = float(np.dot(n_cur[:2], u)) / max(float(n_cur[2]), 1e-6)
+    slope_cur_perp = float(np.dot(n_cur[:2], u_perp)) / max(float(n_cur[2]), 1e-6)
+    var_p = float(prior_sigma_rad) ** 2
+    var_obs = (float(z_diff_sigma_m) / dist) ** 2
+    gain = var_p / max(var_p + var_obs, 1e-12)
+    slope_fused = (1.0 - gain) * slope_cur_along + gain * slope_obs
+    n_xy = slope_fused * u + slope_cur_perp * u_perp
+    n_new = _normalize_normal(np.array([n_xy[0], n_xy[1], 1.0], dtype=np.float64))
+    dot_nom = float(np.clip(np.dot(n_new, TABLE_NORMAL), -1.0, 1.0))
+    ang_deg = float(np.rad2deg(np.arccos(dot_nom)))
+    if ang_deg > float(max_dev_deg):
+        alpha = float(max_dev_deg) / max(ang_deg, 1e-6)
+        n_new = _normalize_normal((1.0 - alpha) * TABLE_NORMAL + alpha * n_new)
+    return (float(n_new[0]), float(n_new[1]), float(n_new[2]))
+
+
+def _holder_frame_from_yaw(
+    yaw_rad: float, normal: np.ndarray | tuple[float, float, float] | None = None
+) -> np.ndarray:
+    """Return 3x3 world rotation of a tabletop object flush on a plane with unit normal ``ez``."""
+    ez = _normalize_normal(normal)
     ex0 = np.array([np.cos(yaw_rad), np.sin(yaw_rad), 0.0], dtype=np.float64)
     ex = ex0 - float(np.dot(ex0, ez)) * ez
     ex = ex / float(np.linalg.norm(ex))
@@ -831,46 +904,54 @@ def _refine_holder_3d_pinhole(
     *,
     z_table_init: float | None = None,
     dz_search_half_m: float = 0.026,
+    dz_range_m: tuple[float, float] | None = None,
+    normal_init: np.ndarray | tuple[float, float, float] | None = None,
+    estimate_tilt: bool = False,
+    return_normal: bool = False,
     mask_wrist_gripper: bool = True,
     coarse_only: bool = False,
-) -> tuple[float, float, float, float, float, bool]:
-    """Refine holder base 4-DoF (x, y, z_table_m, yaw) via exact 3D-to-2D CAD pinhole projection.
+):
+    """Refine holder base 4-DoF or 6-DoF (x, y, z_table_m, yaw[, normal]) via 3D-to-2D CAD pinhole projection.
 
     Uses wide white-plastic top-face capture followed by symmetric unclipped linear contrast across
     the 8 recessed slot opening edges, visible 3D slot walls, and outer top chamfer along
-    ray-decoupled Z candidates. Returns ``(hx_base_m, hy_base_m, z_base_m, yaw_rad, score, ok)``.
+    ray-decoupled Z candidates. Returns ``(hx_base_m, hy_base_m, z_base_m, yaw_rad, score, ok)``
+    (or appends ``normal_est`` when ``return_normal=True``).
     """
     h_in, w_in = rgb_raw.shape[:2]
-    hx_b = float(hx_top_init) - HOLDER_HEIGHT_M * float(TABLE_NORMAL[0])
-    hy_b = float(hy_top_init) - HOLDER_HEIGHT_M * float(TABLE_NORMAL[1])
+    n_cur = _normalize_normal(normal_init)
+    hx_b = float(hx_top_init) - HOLDER_HEIGHT_M * float(n_cur[0])
+    hy_b = float(hy_top_init) - HOLDER_HEIGHT_M * float(n_cur[1])
     z_b = float(table_z_at(hx_b, hy_b)) if z_table_init is None else float(z_table_init)
     yaw_b = float(yaw_init_rad)
 
-    R0 = _holder_frame_from_yaw(yaw_b)
+    R0 = _holder_frame_from_yaw(yaw_b, normal=n_cur)
     p0 = np.array([hx_b, hy_b, z_b], dtype=np.float64)
 
     box_corners = np.array(
         [
-            [-0.048, -0.044, -0.004],
-            [0.048, -0.044, -0.004],
-            [0.048, 0.044, -0.004],
-            [-0.048, 0.044, -0.004],
-            [-0.048, -0.044, 0.024],
-            [0.048, -0.044, 0.024],
-            [0.048, 0.044, 0.024],
-            [-0.048, 0.044, 0.024],
+            [-0.052, -0.048, -0.006],
+            [0.052, -0.048, -0.006],
+            [0.052, 0.048, -0.006],
+            [-0.052, 0.048, -0.006],
+            [-0.052, -0.048, 0.026],
+            [0.052, -0.048, 0.026],
+            [0.052, 0.048, 0.026],
+            [-0.052, 0.048, 0.026],
         ],
         dtype=np.float64,
     )
     ub, vb, db = project_world_points(p0 + box_corners @ R0.T, cam, w_in, h_in)
     if np.any(db <= 0.01):
-        return hx_b, hy_b, z_b, wrap_half_pi(yaw_b), 0.0, False
-    u0 = max(0, int(np.floor(ub.min())) - 12)
-    u1 = min(w_in, int(np.ceil(ub.max())) + 13)
-    v0 = max(0, int(np.floor(vb.min())) - 12)
-    v1 = min(h_in, int(np.ceil(vb.max())) + 13)
+        out = (hx_b, hy_b, z_b, wrap_half_pi(yaw_b), 0.0, False)
+        return (*out, n_cur) if return_normal else out
+    u0 = max(0, int(np.floor(ub.min())) - 18)
+    u1 = min(w_in, int(np.ceil(ub.max())) + 19)
+    v0 = max(0, int(np.floor(vb.min())) - 18)
+    v1 = min(h_in, int(np.ceil(vb.max())) + 19)
     if (u1 - u0) < 16 or (v1 - v0) < 16:
-        return hx_b, hy_b, z_b, wrap_half_pi(yaw_b), 0.0, False
+        out = (hx_b, hy_b, z_b, wrap_half_pi(yaw_b), 0.0, False)
+        return (*out, n_cur) if return_normal else out
 
     crop = rgb_raw[v0:v1, u0:u1]
     rf = crop[:, :, 0].astype(np.float32)
@@ -946,8 +1027,14 @@ def _refine_holder_3d_pinhole(
     ).astype(np.float32)
     white_gate[~roi_valid] = 0.0
 
-    def _pack_slots(px_cur: float, py_cur: float, pz_cur: float, yaw_cur: float):
-        R_c = _holder_frame_from_yaw(yaw_cur)
+    def _pack_slots(
+        px_cur: float,
+        py_cur: float,
+        pz_cur: float,
+        yaw_cur: float,
+        normal_cur: np.ndarray,
+    ):
+        R_c = _holder_frame_from_yaw(yaw_cur, normal=normal_cur)
         cam_h = R_c.T @ (cam.pos - np.array([px_cur, py_cur, pz_cur], dtype=np.float64))
         slot_walls, slot_rims = _build_visible_holder_slot_samples(cam_h)
         w_counts = [len(a) for a in slot_walls]
@@ -983,151 +1070,243 @@ def _refine_holder_3d_pinhole(
     half_h_r = np.float32(0.5 * float(h_in) - float(v0))
 
     best_x, best_y, best_z, best_yaw, best_sc = hx_b, hy_b, z_b, yaw_b, -1e9
+    best_normal = n_cur.copy()
     has_slots, n_wall, dark_pts_all, w_slices, r_slices = _pack_slots(
-        best_x, best_y, best_z, best_yaw
+        best_x, best_y, best_z, best_yaw, best_normal
     )
 
-    # Ray-decoupled 4-DoF coarse-to-fine schedule:
-    #   (dz_span, dz_step, dxy_span, dxy_step, y_span_deg, y_step_deg, use_tight_linear, rebuild_slots_after)
-    dz_h = float(max(0.0, dz_search_half_m))
-    stages: list[tuple[float, float, float, float, float, float, bool, bool]] = []
-    if dz_h > 0.004:
-        stages.append((0.0, 1.0, 0.0030, 0.0010, 3.6, 1.2, False, False))
-        stages.append((dz_h, 0.0020, 0.0012, 0.0012, 0.0, 1.0, True, True))
-        stages.append((0.0030, 0.0010, 0.0010, 0.0005, 1.6, 0.8, True, False))
-        if not coarse_only:
-            stages.append((0.0012, 0.0004, 0.00040, 0.00020, 0.60, 0.30, True, False))
-            stages.append((0.00036, 0.00012, 0.00014, 0.00007, 0.24, 0.12, True, False))
-    else:
-        stages.append((0.0, 1.0, 0.0030, 0.00075, 3.6, 0.9, False, False))
-        stages.append((0.0, 1.0, 0.00090, 0.00030, 1.05, 0.35, True, False))
-        if not coarse_only:
-            stages.append((0.0, 1.0, 0.00032, 0.00008, 0.36, 0.12, True, False))
-
-    for (
-        dz_span,
-        dz_step,
-        dxy_span,
-        dxy_step,
-        y_span_deg,
-        y_step_deg,
-        use_tight,
-        rebuild_after,
-    ) in stages:
+    def _eval_holder_pose_batch(
+        p_cands_c: np.ndarray,
+        R_h: np.ndarray,
+        use_tight: bool,
+    ) -> np.ndarray:
         outer_pts = _H_OUTER_TIGHT_ALL_3D if use_tight else _H_OUTER_ALL_3D
-        dzs = (
-            np.arange(-dz_span, dz_span + 1e-9, dz_step)
-            if dz_span > 1e-9
-            else np.array([0.0], dtype=np.float64)
-        )
-        dxs = np.arange(-dxy_span, dxy_span + 1e-9, dxy_step)
-        dys = np.arange(-dxy_span, dxy_span + 1e-9, dxy_step)
-        yds = (
-            np.arange(-y_span_deg, y_span_deg + 1e-9, y_step_deg)
-            if y_span_deg > 1e-9
-            else np.array([0.0], dtype=np.float64)
-        )
+        R_hc = (cam.xmat.T @ R_h).astype(np.float32)
+        n_p = len(p_cands_c)
 
-        R_cur = _holder_frame_from_yaw(best_yaw)
-        p_top_cur = np.array(
-            [best_x, best_y, best_z], dtype=np.float64
-        ) + R_cur @ np.array([0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64)
-        ray_d = p_top_cur - cam.pos
-        ray_slope_xy = ray_d[:2] / (ray_d[2] if abs(ray_d[2]) > 1e-6 else -1.0)
+        offs_t = outer_pts @ R_hc.T
+        pc_t = p_cands_c[:, None, :] + offs_t[None, :, :]
+        inv_dep_t = f / np.maximum(-pc_t[:, :, 2], np.float32(1e-6))
+        u_t = half_w_r + pc_t[:, :, 0] * inv_dep_t
+        v_t = half_h_r - pc_t[:, :, 1] * inv_dep_t
+        if use_tight:
+            vals_l = _bilinear_sample_f32(lum_n, u_t, v_t)
+            wg_in = _bilinear_sample_f32(white_gate, u_t[:, :n_out], v_t[:, :n_out])
+            diff_e = (vals_l[:, :n_out] - vals_l[:, n_out:]) * wg_in
+        else:
+            vals_t = _bilinear_sample_f32(top_map, u_t, v_t)
+            diff_e = vals_t[:, :n_out] - np.float32(0.95) * vals_t[:, n_out:]
+        sc_outer = np.zeros(n_p, dtype=np.float32)
+        for s0, s1 in _H_OUTER_EDGE_SLICES:
+            sub = np.sort(diff_e[:, s0:s1], axis=1)
+            sc_outer += sub[:, 2:].mean(axis=1)
+        sc_outer *= np.float32(0.25)
 
-        gdz, gdx, gdy = np.meshgrid(dzs, dxs, dys, indexing="ij")
-        dz_flat = gdz.ravel()
-        dx_flat = gdx.ravel()
-        dy_flat = gdy.ravel()
-        cx_arr = best_x + dz_flat * ray_slope_xy[0] + dx_flat
-        cy_arr = best_y + dz_flat * ray_slope_xy[1] + dy_flat
-        cz_arr = (
-            best_z + dz_flat + (table_z_at(cx_arr, cy_arr) - table_z_at(best_x, best_y))
-        )
-        p_cands_c = (
-            (np.column_stack([cx_arr, cy_arr, cz_arr]) - cam.pos[None, :]) @ cam.xmat
-        ).astype(np.float32)
-        n_p = len(cx_arr)
-
-        stage_best_sc = -1e9
-        stage_best = (best_x, best_y, best_z, best_yaw)
-        for yd in yds:
-            yaw_t = best_yaw + np.deg2rad(float(yd))
-            R_h = _holder_frame_from_yaw(yaw_t)
-            R_hc = (cam.xmat.T @ R_h).astype(np.float32)
-
-            offs_t = outer_pts @ R_hc.T
-            pc_t = p_cands_c[:, None, :] + offs_t[None, :, :]
-            inv_dep_t = f / np.maximum(-pc_t[:, :, 2], np.float32(1e-6))
-            u_t = half_w_r + pc_t[:, :, 0] * inv_dep_t
-            v_t = half_h_r - pc_t[:, :, 1] * inv_dep_t
-            if use_tight:
-                vals_l = _bilinear_sample_f32(lum_n, u_t, v_t)
-                wg_in = _bilinear_sample_f32(white_gate, u_t[:, :n_out], v_t[:, :n_out])
-                diff_e = (vals_l[:, :n_out] - vals_l[:, n_out:]) * wg_in
-            else:
-                vals_t = _bilinear_sample_f32(top_map, u_t, v_t)
-                diff_e = vals_t[:, :n_out] - np.float32(0.95) * vals_t[:, n_out:]
-            sc_outer = np.zeros(n_p, dtype=np.float32)
-            for s0, s1 in _H_OUTER_EDGE_SLICES:
-                sub = np.sort(diff_e[:, s0:s1], axis=1)
-                sc_outer += sub[:, 2:].mean(axis=1)
-            sc_outer *= np.float32(0.25)
-
-            if has_slots:
-                offs_d = dark_pts_all @ R_hc.T
-                pc_d = p_cands_c[:, None, :] + offs_d[None, :, :]
-                inv_dep_d = f / np.maximum(-pc_d[:, :, 2], np.float32(1e-6))
-                vals_d = _bilinear_sample_f32(
-                    dark_map,
-                    half_w_r + pc_d[:, :, 0] * inv_dep_d,
-                    half_h_r - pc_d[:, :, 1] * inv_dep_d,
-                )
-                d_wall = vals_d[:, :n_wall]
-                d_rim = vals_d[:, n_wall:]
-                rim_w = np.float32(1.0) if use_tight else np.float32(0.95)
-                slot_sc = np.zeros((n_p, 8), dtype=np.float32)
-                valid_k = []
-                for k in range(8):
-                    ws0, ws1 = w_slices[k]
-                    rs0, rs1 = r_slices[k]
-                    if ws1 > ws0 and rs1 > rs0:
-                        slot_sc[:, k] = d_wall[:, ws0:ws1].mean(axis=1) - rim_w * d_rim[
-                            :, rs0:rs1
-                        ].mean(axis=1)
-                        valid_k.append(k)
-                if len(valid_k) >= 2:
-                    s_sorted = np.sort(slot_sc[:, valid_k], axis=1)
-                    k_drop = max(1, len(valid_k) - 7)
-                    sc_slot = s_sorted[:, k_drop:].mean(axis=1)
-                else:
-                    sc_slot = np.zeros(n_p, dtype=np.float32)
+        if has_slots:
+            offs_d = dark_pts_all @ R_hc.T
+            pc_d = p_cands_c[:, None, :] + offs_d[None, :, :]
+            inv_dep_d = f / np.maximum(-pc_d[:, :, 2], np.float32(1e-6))
+            vals_d = _bilinear_sample_f32(
+                dark_map,
+                half_w_r + pc_d[:, :, 0] * inv_dep_d,
+                half_h_r - pc_d[:, :, 1] * inv_dep_d,
+            )
+            d_wall = vals_d[:, :n_wall]
+            d_rim = vals_d[:, n_wall:]
+            rim_w = np.float32(1.0) if use_tight else np.float32(0.95)
+            slot_sc = np.zeros((n_p, 8), dtype=np.float32)
+            valid_k = []
+            for k in range(8):
+                ws0, ws1 = w_slices[k]
+                rs0, rs1 = r_slices[k]
+                if ws1 > ws0 and rs1 > rs0:
+                    slot_sc[:, k] = d_wall[:, ws0:ws1].mean(axis=1) - rim_w * d_rim[
+                        :, rs0:rs1
+                    ].mean(axis=1)
+                    valid_k.append(k)
+            if len(valid_k) >= 2:
+                s_sorted = np.sort(slot_sc[:, valid_k], axis=1)
+                k_drop = max(1, len(valid_k) - 7)
+                sc_slot = s_sorted[:, k_drop:].mean(axis=1)
             else:
                 sc_slot = np.zeros(n_p, dtype=np.float32)
+        else:
+            sc_slot = np.zeros(n_p, dtype=np.float32)
 
-            if use_tight:
-                tot = np.float32(1.6) * sc_slot + np.float32(2.4) * sc_outer
-            else:
-                tot = np.float32(0.7) * sc_outer + np.float32(1.6) * sc_slot
+        if use_tight:
+            return np.float32(1.6) * sc_slot + np.float32(2.4) * sc_outer
+        return np.float32(0.7) * sc_outer + np.float32(1.6) * sc_slot
 
-            bi = int(np.argmax(tot))
-            if float(tot[bi]) > stage_best_sc:
-                stage_best_sc = float(tot[bi])
-                stage_best = (
-                    float(cx_arr[bi]),
-                    float(cy_arr[bi]),
-                    float(cz_arr[bi]),
-                    float(yaw_t),
-                )
-
-        best_x, best_y, best_z, best_yaw = stage_best
-        best_sc = stage_best_sc
-        if rebuild_after:
-            has_slots, n_wall, dark_pts_all, w_slices, r_slices = _pack_slots(
-                best_x, best_y, best_z, best_yaw
+    def _run_holder_stages(
+        stage_list: list[
+            tuple[float, float, float, float, float, float, float, bool, bool]
+        ],
+    ) -> None:
+        nonlocal best_x, best_y, best_z, best_yaw, best_sc
+        nonlocal has_slots, n_wall, dark_pts_all, w_slices, r_slices
+        for (
+            dz_lo_s,
+            dz_hi_s,
+            dz_step,
+            dxy_span,
+            dxy_step,
+            y_span_deg,
+            y_step_deg,
+            use_tight,
+            rebuild_after,
+        ) in stage_list:
+            dzs = (
+                np.arange(dz_lo_s, dz_hi_s + 1e-9, dz_step)
+                if (dz_hi_s - dz_lo_s) > 1e-9
+                else np.array([0.0], dtype=np.float64)
+            )
+            dxs = np.arange(-dxy_span, dxy_span + 1e-9, dxy_step)
+            dys = np.arange(-dxy_span, dxy_span + 1e-9, dxy_step)
+            yds = (
+                np.arange(-y_span_deg, y_span_deg + 1e-9, y_step_deg)
+                if y_span_deg > 1e-9
+                else np.array([0.0], dtype=np.float64)
             )
 
-    return best_x, best_y, best_z, wrap_half_pi(best_yaw), best_sc, True
+            R_cur = _holder_frame_from_yaw(best_yaw, normal=best_normal)
+            p_top_cur = np.array(
+                [best_x, best_y, best_z], dtype=np.float64
+            ) + R_cur @ np.array([0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64)
+            ray_d = p_top_cur - cam.pos
+            ray_slope_xy = ray_d[:2] / (ray_d[2] if abs(ray_d[2]) > 1e-6 else -1.0)
+
+            gdz, gdx, gdy = np.meshgrid(dzs, dxs, dys, indexing="ij")
+            dz_flat = gdz.ravel()
+            dx_flat = gdx.ravel()
+            dy_flat = gdy.ravel()
+            cx_arr = best_x + dz_flat * ray_slope_xy[0] + dx_flat
+            cy_arr = best_y + dz_flat * ray_slope_xy[1] + dy_flat
+            cz_arr = (
+                best_z
+                + dz_flat
+                - (
+                    best_normal[0] * (cx_arr - best_x)
+                    + best_normal[1] * (cy_arr - best_y)
+                )
+                / max(float(best_normal[2]), 1e-6)
+            )
+            p_cands_c = (
+                (np.column_stack([cx_arr, cy_arr, cz_arr]) - cam.pos[None, :])
+                @ cam.xmat
+            ).astype(np.float32)
+
+            stage_best_sc = -1e9
+            stage_best = (best_x, best_y, best_z, best_yaw)
+            for yd in yds:
+                yaw_t = best_yaw + np.deg2rad(float(yd))
+                R_h = _holder_frame_from_yaw(yaw_t, normal=best_normal)
+                tot = _eval_holder_pose_batch(p_cands_c, R_h, use_tight)
+                bi = int(np.argmax(tot))
+                if float(tot[bi]) > stage_best_sc:
+                    stage_best_sc = float(tot[bi])
+                    stage_best = (
+                        float(cx_arr[bi]),
+                        float(cy_arr[bi]),
+                        float(cz_arr[bi]),
+                        float(yaw_t),
+                    )
+
+            best_x, best_y, best_z, best_yaw = stage_best
+            best_sc = stage_best_sc
+            if rebuild_after:
+                has_slots, n_wall, dark_pts_all, w_slices, r_slices = _pack_slots(
+                    best_x, best_y, best_z, best_yaw, best_normal
+                )
+
+    # Ray-decoupled 4-DoF coarse-to-fine schedule (supports symmetric or wide asymmetric dz_range_m):
+    #   (dz_lo, dz_hi, dz_step, dxy_span, dxy_step, y_span_deg, y_step_deg, use_tight, rebuild_after)
+    if dz_range_m is not None:
+        dz_lo = float(min(dz_range_m[0], dz_range_m[1]))
+        dz_hi = float(max(dz_range_m[0], dz_range_m[1]))
+    else:
+        dz_h = float(max(0.0, dz_search_half_m))
+        dz_lo, dz_hi = -dz_h, dz_h
+
+    dz_span_tot = dz_hi - dz_lo
+    stages: list[
+        tuple[float, float, float, float, float, float, float, bool, bool]
+    ] = []
+    if dz_span_tot > 0.056:
+        stages.append((0.0, 0.0, 1.0, 0.0030, 0.0010, 3.6, 1.2, False, False))
+        stages.append((dz_lo, dz_hi, 0.0035, 0.0012, 0.0012, 0.0, 1.0, True, True))
+        stages.append((-0.0060, 0.0060, 0.0015, 0.0012, 0.0006, 1.6, 0.8, True, True))
+        if not coarse_only:
+            stages.append(
+                (-0.0016, 0.0016, 0.0004, 0.00040, 0.00020, 0.60, 0.30, True, False)
+            )
+            stages.append(
+                (-0.00036, 0.00036, 0.00012, 0.00014, 0.00007, 0.24, 0.12, True, False)
+            )
+    elif dz_span_tot > 0.008:
+        stages.append((0.0, 0.0, 1.0, 0.0030, 0.0010, 3.6, 1.2, False, False))
+        stages.append((dz_lo, dz_hi, 0.0020, 0.0012, 0.0012, 0.0, 1.0, True, True))
+        stages.append((-0.0030, 0.0030, 0.0010, 0.0010, 0.0005, 1.6, 0.8, True, False))
+        if not coarse_only:
+            stages.append(
+                (-0.0012, 0.0012, 0.0004, 0.00040, 0.00020, 0.60, 0.30, True, False)
+            )
+            stages.append(
+                (-0.00036, 0.00036, 0.00012, 0.00014, 0.00007, 0.24, 0.12, True, False)
+            )
+    else:
+        stages.append((0.0, 0.0, 1.0, 0.0030, 0.00075, 3.6, 0.9, False, False))
+        stages.append((0.0, 0.0, 1.0, 0.00090, 0.00030, 1.05, 0.35, True, False))
+        if not coarse_only:
+            stages.append((0.0, 0.0, 1.0, 0.00032, 0.00008, 0.36, 0.12, True, False))
+
+    _run_holder_stages(stages)
+
+    # Optional Stage-B 6-DoF monocular tabletop tilt refinement (roll, pitch) pivoted about p_top
+    # so tilting never shifts the top-face centroid off the sharp visual edges.
+    if estimate_tilt and (not coarse_only):
+        R_base0 = _holder_frame_from_yaw(best_yaw, normal=best_normal)
+        p_top0 = np.array([best_x, best_y, best_z], dtype=np.float64) + R_base0 @ np.array(
+            [0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64
+        )
+        p_c0 = ((np.array([[best_x, best_y, best_z]]) - cam.pos[None, :]) @ cam.xmat).astype(
+            np.float32
+        )
+        base_sc_tilt = float(_eval_holder_pose_batch(p_c0, R_base0, True)[0])
+        best_dr, best_dp = 0.0, 0.0
+        best_tilt_obj = base_sc_tilt
+        reg_w = 0.00025
+        for span_deg, step_deg in ((4.8, 1.2), (1.6, 0.4)):
+            dr_c, dp_c = best_dr, best_dp
+            for dr in np.arange(dr_c - span_deg, dr_c + span_deg + 1e-9, step_deg):
+                for dp in np.arange(dp_c - span_deg, dp_c + span_deg + 1e-9, step_deg):
+                    if np.hypot(dr, dp) > 5.2:
+                        continue
+                    n_t = _tilt_normal_deg(n_cur, float(dr), float(dp))
+                    R_t = _holder_frame_from_yaw(best_yaw, normal=n_t)
+                    p_b_t = p_top0 - R_t @ np.array([0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64)
+                    p_ct = ((p_b_t[None, :] - cam.pos[None, :]) @ cam.xmat).astype(np.float32)
+                    sc_t = float(_eval_holder_pose_batch(p_ct, R_t, True)[0])
+                    obj_t = sc_t - reg_w * (float(dr) ** 2 + float(dp) ** 2)
+                    if obj_t > best_tilt_obj:
+                        best_tilt_obj = obj_t
+                        best_dr, best_dp = float(dr), float(dp)
+        if best_tilt_obj > base_sc_tilt + 0.003 and np.hypot(best_dr, best_dp) >= 0.4:
+            best_normal = _tilt_normal_deg(n_cur, best_dr, best_dp)
+            R_new = _holder_frame_from_yaw(best_yaw, normal=best_normal)
+            p_b_new = p_top0 - R_new @ np.array([0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64)
+            best_x, best_y, best_z = float(p_b_new[0]), float(p_b_new[1]), float(p_b_new[2])
+            has_slots, n_wall, dark_pts_all, w_slices, r_slices = _pack_slots(
+                best_x, best_y, best_z, best_yaw, best_normal
+            )
+            _run_holder_stages(
+                [
+                    (-0.0012, 0.0012, 0.0004, 0.00040, 0.00020, 0.40, 0.20, True, False),
+                    (-0.00036, 0.00036, 0.00012, 0.00014, 0.00007, 0.20, 0.10, True, False),
+                ]
+            )
+
+    out = (best_x, best_y, best_z, wrap_half_pi(best_yaw), best_sc, True)
+    return (*out, best_normal) if return_normal else out
 
 
 def _identify_occupied_slot(
@@ -1146,6 +1325,7 @@ def _identify_occupied_slot(
     prefer_xy: tuple[float, float] | None = None,
     *,
     z_table_est: float | None = None,
+    table_normal: np.ndarray | tuple[float, float, float] | None = None,
 ) -> tuple[int, tuple[float, float], float]:
     """Identify which of the 8 CAD holder slots contains the upright white USB plug.
 
@@ -1197,8 +1377,10 @@ def _identify_occupied_slot(
         0.0 if z_table_est is None else (float(z_table_est) - float(table_z_at(hx, hy)))
     )
     zt_h = float(table_z_at(hx, hy)) + dz_tbl + HOLDER_HEIGHT_M
-    R_h = _holder_frame_from_yaw(holder_yaw_rad)
+    n_h = _normalize_normal(table_normal)
+    R_h = _holder_frame_from_yaw(holder_yaw_rad, normal=n_h)
     p_top_ctr = np.array([hx, hy, zt_h], dtype=np.float64)
+    p_base_ctr = p_top_ctr - R_h @ np.array([0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64)
     hw_pad = 0.5 * HOLDER_WIDTH_M + 0.0020
     hd_pad = 0.5 * HOLDER_DEPTH_M + 0.0020
 
@@ -1227,7 +1409,6 @@ def _identify_occupied_slot(
         wx = hx + ch * sx - sh * sy
         wy = hy + sh * sx + ch * sy
         slot_world_xy.append((wx, wy))
-        zt = float(table_z_at(wx, wy)) + dz_tbl
 
         # 1) Slot opening p10 luminance (empty slots expose dark walls/floor; occupied slot is filled).
         # When z_table_est is known, project directly onto raw RGB to eliminate ortho Z-mismatch parallax.
@@ -1248,9 +1429,9 @@ def _identify_occupied_slot(
         s_p10 = float(np.percentile(slot_vals, 10))
         p10_list.append(s_p10)
 
-        # 2) Exact 3D housing top (z+30mm) & cable top cap (z+76mm) — zero parallax shift!
+        # 2) Exact 3D housing top (z+30mm) & cable top cap (z+76mm) along tilted holder normal!
         # Housing top is 246 vs holder 220 (brighter even when projecting onto the holder top!).
-        pts_h = np.array([[wx, wy, zt + 0.030], [wx, wy, zt + 0.032]], dtype=np.float64)
+        pts_h = p_base_ctr[None, :] + np.array([[sx, sy, 0.030], [sx, sy, 0.032]], dtype=np.float64) @ R_h.T
         uh, vh, dh = project_world_points(pts_h, cam, w_in, h_in)
         s_htop = 0.0
         for u, v, d in zip(uh, vh, dh):
@@ -1258,11 +1439,10 @@ def _identify_occupied_slot(
             if d > 0.02 and 3 <= ui < w_in - 3 and 3 <= vi < h_in - 3:
                 s_htop += 0.5 * float(np.max(cap_in[vi - 1 : vi + 2, ui - 1 : ui + 2]))
 
-        # 3) Exact 3D cable shaft (z+42..77mm): evaluate achromatic consistency AND perpendicular
-        # thin-cylinder ridge contrast (positive against wood; also distinguishes the 4.4mm cable
-        # shaded gray 177 against brighter 220 holder top via |lum_cable - lum_flank|!)
-        zs = np.linspace(zt + 0.042, zt + 0.077, 10)
-        pts_stem = np.column_stack([np.full_like(zs, wx), np.full_like(zs, wy), zs])
+        # 3) Exact 3D cable shaft (z+42..77mm along tilted holder normal): evaluate achromatic consistency
+        # AND perpendicular thin-cylinder ridge contrast.
+        zs_loc = np.linspace(0.042, 0.077, 10)
+        pts_stem = p_base_ctr[None, :] + np.column_stack([np.full_like(zs_loc, sx), np.full_like(zs_loc, sy), zs_loc]) @ R_h.T
         us, vs, ds = project_world_points(pts_stem, cam, w_in, h_in)
         du = float(us[-1] - us[0])
         dv = float(vs[-1] - vs[0])
@@ -1274,11 +1454,11 @@ def _identify_occupied_slot(
         ridge_scores = []
         if nrm > 2.5:
             nx, ny = -dv / nrm, du / nrm
-            for u, v, d, zv in zip(us, vs, ds, zs):
+            for u, v, d, pt_s in zip(us, vs, ds, pts_stem):
                 ui, vi = int(round(u)), int(round(v))
                 if d <= 0.02 or not (7 <= ui < w_in - 7 and 7 <= vi < h_in - 7):
                     continue
-                on_h = _ray_hits_holder_top(wx, wy, float(zv))
+                on_h = _ray_hits_holder_top(float(pt_s[0]), float(pt_s[1]), float(pt_s[2]))
                 c_ach = float(np.max(achrom_in[vi - 1 : vi + 2, ui - 1 : ui + 2]))
                 c_lum = float(lum_in[vi, ui])
                 u1 = int(np.clip(round(u + off_px * nx), 0, w_in - 1))
@@ -1311,12 +1491,12 @@ def _identify_occupied_slot(
                     float(np.max(cap_in[vi - 2 : vi + 3, ui - 2 : ui + 3]))
                 )
 
-        # Cable top cap at exact z+76mm
+        # Cable top cap at exact z+77mm
         ui_t, vi_t = int(round(us[-1])), int(round(vs[-1]))
         s_ctop = 0.0
         if ds[-1] > 0.02 and 5 <= ui_t < w_in - 5 and 5 <= vi_t < h_in - 5:
             c_t = float(np.max(achrom_in[vi_t - 2 : vi_t + 3, ui_t - 2 : ui_t + 3]))
-            if not _ray_hits_holder_top(wx, wy, zt + 0.077):
+            if not _ray_hits_holder_top(float(pts_stem[-1, 0]), float(pts_stem[-1, 1]), float(pts_stem[-1, 2])):
                 # Must be isolated achromatic dot (not giant white socket!)
                 fl = []
                 for ang in (0.0, 1.57, 3.14, 4.71):
@@ -1357,6 +1537,173 @@ def _identify_occupied_slot(
     sorted_s = np.sort(scores_arr)
     margin = float(sorted_s[-1] - sorted_s[-2])
     return k_best, slot_world_xy[k_best], margin
+
+
+def _estimate_tilt_from_plug_stem(
+    rgb_raw: np.ndarray,
+    cam: CameraParams,
+    p_base: np.ndarray,
+    yaw_rad: float,
+    sl_idx: int,
+    y_face: float,
+    y_wood: float,
+    *,
+    base_normal: np.ndarray | None = None,
+    min_gain: float = 0.50,
+) -> tuple[np.ndarray, float, bool]:
+    """Estimate 2-axis local tabletop normal from the rigid 79 mm upright USB plug cable stem.
+
+    Uses the known rigid cable cylinder (radius 2.2 mm, z in [40.2, 79.0] mm in holder frame)
+    pivoted about the holder top face. Combines true camera-perpendicular silhouette flanks
+    (zero self-occlusion bias) with bright top-cap and dark above-tip endpoint locks.
+    Only accepts non-zero tilt when score gain exceeds ``min_gain``, preserving zero noise on
+    flat nominal scenes.
+    """
+    n0 = _normalize_normal(base_normal)
+    h_in, w_in = rgb_raw.shape[:2]
+    rf = rgb_raw[:, :, 0].astype(np.float32)
+    gf = rgb_raw[:, :, 1].astype(np.float32)
+    bf = rgb_raw[:, :, 2].astype(np.float32)
+    lum = 0.299 * rf + 0.587 * gf + 0.114 * bf
+    lum_n = lum / max(float(y_wood), 15.0)
+    warm = (rf - bf) / (lum + 10.0)
+    cmax = np.maximum(np.maximum(rf, gf), bf)
+    cmin = np.minimum(np.minimum(rf, gf), bf)
+    sat = (cmax - cmin) / (cmax + 10.0)
+
+    v_cut = int(round(0.73 * h_in))
+    s_lum = np.maximum(
+        np.clip((lum_n - 0.90) / 0.20, 0.0, 1.0),
+        np.clip((lum - 220.0) / 20.0, 0.0, 1.0),
+    )
+    achrom = (
+        s_lum
+        * np.clip((0.062 - np.abs(warm)) / 0.042, 0.0, 1.0)
+        * np.clip((0.105 - sat) / 0.065, 0.0, 1.0)
+    ).astype(np.float32)
+    achrom[lum_n < 0.40] = 0.0
+    achrom[v_cut:, :] = 0.0
+
+    cap_map = (
+        np.clip((lum / max(float(y_face), 20.0) - 0.85) / 0.18, 0.0, 1.0)
+        * np.clip((0.058 - np.abs(warm)) / 0.040, 0.0, 1.0)
+    ).astype(np.float32)
+    cap_map[v_cut:, :] = 0.0
+
+    sx_sl, sy_sl = HOLDER_SLOT_XY_M[int(sl_idx)]
+    R0 = _holder_frame_from_yaw(yaw_rad, normal=n0)
+    p_top0 = np.asarray(p_base, dtype=np.float64) + R0 @ np.array(
+        [0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64
+    )
+    zs_in = np.linspace(0.043, 0.0775, 10)
+    zs_tip = np.array([0.0782, 0.0790], dtype=np.float64)
+    zs_out = np.array([0.0820, 0.0848, 0.0878], dtype=np.float64)
+
+    # View-perpendicular silhouette tangent avoids front/back self-occlusion roll bias.
+    p_mid0 = np.asarray(p_base, dtype=np.float64) + R0 @ np.array(
+        [sx_sl, sy_sl, 0.060], dtype=np.float64
+    )
+    ray0 = p_mid0 - cam.pos
+    t_perp_w = np.cross(ray0, n0)
+    tp_n = float(np.linalg.norm(t_perp_w))
+    t_perp_w = t_perp_w / tp_n if tp_n > 1e-6 else np.array([1.0, 0.0, 0.0])
+
+    def _eval_n(n_t: np.ndarray) -> float:
+        Rt = _holder_frame_from_yaw(yaw_rad, normal=n_t)
+        pb = p_top0 - Rt @ np.array([0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64)
+        tp = np.cross(ray0, n_t)
+        tn = float(np.linalg.norm(tp))
+        tp = tp / tn if tn > 1e-6 else t_perp_w
+
+        # Centerline + symmetric inner/outer silhouette flanks perpendicular to viewing plane
+        c_pts = pb[None, :] + np.column_stack(
+            [np.full_like(zs_in, sx_sl), np.full_like(zs_in, sy_sl), zs_in]
+        ) @ Rt.T
+        in_pts = np.vstack([c_pts, c_pts + 0.0011 * tp[None, :], c_pts - 0.0011 * tp[None, :]])
+        out_pts = np.vstack(
+            [c_pts + 0.0038 * tp[None, :], c_pts - 0.0038 * tp[None, :]]
+        )
+        tip_c = pb[None, :] + np.column_stack(
+            [np.full_like(zs_tip, sx_sl), np.full_like(zs_tip, sy_sl), zs_tip]
+        ) @ Rt.T
+        tip_pts = np.vstack([tip_c, tip_c + 0.0010 * tp[None, :], tip_c - 0.0010 * tp[None, :]])
+        abv_c = pb[None, :] + np.column_stack(
+            [np.full_like(zs_out, sx_sl), np.full_like(zs_out, sy_sl), zs_out]
+        ) @ Rt.T
+        abv_pts = np.vstack([abv_c, abv_c + 0.0012 * tp[None, :], abv_c - 0.0012 * tp[None, :]])
+
+        n_i, n_o, n_t_pts = len(in_pts), len(out_pts), len(tip_pts)
+        all_w = np.vstack([in_pts, out_pts, tip_pts, abv_pts])
+        u, v, d = project_world_points(all_w, cam, w_in, h_in)
+        ok = (d > 0.015) & (u >= 4) & (u < w_in - 4) & (v >= 4) & (v < v_cut - 2)
+        if int(np.count_nonzero(ok[:n_i])) < 12:
+            return -1e9
+        va = _bilinear_sample_f32(achrom, u, v)
+        vl = _bilinear_sample_f32(lum, u, v)
+        vc = _bilinear_sample_f32(cap_map, u, v)
+
+        # Pair centerline + inner flanks with left/right outer silhouette flanks
+        ok_o1 = ok[n_i : n_i + len(zs_in)]
+        ok_o2 = ok[n_i + len(zs_in) : n_i + n_o]
+        ok_c = ok[: len(zs_in)] & ok_o1 & ok_o2
+        if int(np.count_nonzero(ok_c)) < 4:
+            return -1e9
+        ai_c = (
+            va[: len(zs_in)]
+            + va[len(zs_in) : 2 * len(zs_in)]
+            + va[2 * len(zs_in) : 3 * len(zs_in)]
+        )[ok_c] / 3.0
+        li_c = (
+            vl[: len(zs_in)]
+            + vl[len(zs_in) : 2 * len(zs_in)]
+            + vl[2 * len(zs_in) : 3 * len(zs_in)]
+        )[ok_c] / 3.0
+        ao_c = 0.5 * (
+            va[n_i : n_i + len(zs_in)][ok_c] + va[n_i + len(zs_in) : n_i + n_o][ok_c]
+        )
+        lo_c = 0.5 * (
+            vl[n_i : n_i + len(zs_in)][ok_c] + vl[n_i + len(zs_in) : n_i + n_o][ok_c]
+        )
+        wood_c = ai_c - 0.95 * ao_c
+        white_c = ai_c * np.clip((lo_c - li_c - 8.0) / 35.0, -0.5, 1.0)
+        sc_shaft = float(np.mean(np.where(ao_c > 0.45, white_c, wood_c)))
+
+        s_t = n_i + n_o
+        ok_t = ok[s_t : s_t + n_t_pts]
+        ok_a = ok[s_t + n_t_pts :]
+        sc_tip = (
+            float(
+                np.mean(
+                    0.5 * va[s_t : s_t + n_t_pts][ok_t]
+                    + 0.5 * vc[s_t : s_t + n_t_pts][ok_t]
+                )
+            )
+            if np.any(ok_t)
+            else 0.0
+        )
+        sc_abv = float(np.mean(va[s_t + n_t_pts :][ok_a])) if np.any(ok_a) else 0.0
+        return sc_shaft + 0.75 * (sc_tip - 0.95 * sc_abv)
+
+    base_sc = _eval_n(n0)
+    if base_sc < -1e8:
+        return n0, 0.0, False
+    best_dr, best_dp = 0.0, 0.0
+    best_obj = base_sc
+    for span_deg, step_deg in ((4.8, 0.8), (1.2, 0.2)):
+        dr0, dp0 = best_dr, best_dp
+        for dr in np.arange(dr0 - span_deg, dr0 + span_deg + 1e-9, step_deg):
+            for dp in np.arange(dp0 - span_deg, dp0 + span_deg + 1e-9, step_deg):
+                if np.hypot(dr, dp) > 5.0:
+                    continue
+                n_t = _tilt_normal_deg(n0, float(dr), float(dp))
+                sc = _eval_n(n_t) - 0.0018 * (float(dr) ** 2 + float(dp) ** 2)
+                if sc > best_obj:
+                    best_obj = sc
+                    best_dr, best_dp = float(dr), float(dp)
+    gain = float(best_obj - base_sc)
+    if gain >= float(min_gain) and np.hypot(best_dr, best_dp) >= 0.8:
+        return _tilt_normal_deg(n0, best_dr, best_dp), gain, True
+    return n0, gain, False
 
 
 def _fit_socket_in_patch(
@@ -1702,49 +2049,57 @@ def _refine_socket_3d_pinhole(
     *,
     z_table_init: float | None = None,
     dz_search_half_m: float = 0.026,
+    dz_range_m: tuple[float, float] | None = None,
+    normal_init: np.ndarray | tuple[float, float, float] | None = None,
+    estimate_tilt: bool = False,
+    return_normal: bool = False,
     mask_wrist_gripper: bool = True,
     apply_vis_offset: bool = True,
     coarse_only: bool = False,
-) -> tuple[float, float, float, float, float, bool]:
-    """Refine socket 4-DoF (x_port, y_port, z_table_m, yaw) via exact 3D-to-2D CAD pinhole projection.
+):
+    """Refine socket 4-DoF or 6-DoF (x_port, y_port, z_table_m, yaw[, normal]) via 3D CAD pinhole projection.
 
     Jointly aligns the outer circular white rim (radius 28.72 mm at z=17.5 mm, excluding the held
     USB-plug lower strip), the 360-deg unoccluded inner raised-plateau bevel groove (radius 18.72 mm
     at z=19.0 mm), and the recessed USB-A port + collar + LED dot along ray-decoupled Z candidates
     using symmetric unclipped linear contrast.
-    Returns ``(sx_port_m, sy_port_m, z_base_m, yaw_rad, score, ok)``.
+    Returns ``(sx_port_m, sy_port_m, z_base_m, yaw_rad, score, ok)`` (or appends ``normal_est``
+    when ``return_normal=True``).
     """
     h_in, w_in = rgb_raw.shape[:2]
+    n_cur = _normalize_normal(normal_init)
     sx_b = float(sx_port_init)
     sy_b = float(sy_port_init)
     z_b = float(table_z_at(sx_b, sy_b)) if z_table_init is None else float(z_table_init)
     yaw_b = float(yaw_init_rad)
 
-    R0 = _holder_frame_from_yaw(yaw_b)
+    R0 = _holder_frame_from_yaw(yaw_b, normal=n_cur)
     p0 = np.array([sx_b, sy_b, z_b], dtype=np.float64)
 
     box_corners = np.array(
         [
-            [-0.042, -0.042, -0.004],
-            [0.042, -0.042, -0.004],
-            [0.042, 0.042, -0.004],
-            [-0.042, 0.042, -0.004],
-            [-0.042, -0.042, 0.025],
-            [0.042, -0.042, 0.025],
-            [0.042, 0.042, 0.025],
-            [-0.042, 0.042, 0.025],
+            [-0.046, -0.046, -0.006],
+            [0.046, -0.046, -0.006],
+            [0.046, 0.046, -0.006],
+            [-0.046, 0.046, -0.006],
+            [-0.046, -0.046, 0.028],
+            [0.046, -0.046, 0.028],
+            [0.046, 0.046, 0.028],
+            [-0.046, 0.046, 0.028],
         ],
         dtype=np.float64,
     )
     ub, vb, db = project_world_points(p0 + box_corners @ R0.T, cam, w_in, h_in)
     if np.any(db <= 0.01):
-        return sx_b, sy_b, z_b, wrap_half_pi(yaw_b), 0.0, False
-    u0 = max(0, int(np.floor(ub.min())) - 14)
-    u1 = min(w_in, int(np.ceil(ub.max())) + 15)
-    v0 = max(0, int(np.floor(vb.min())) - 14)
-    v1 = min(h_in, int(np.ceil(vb.max())) + 15)
+        out = (sx_b, sy_b, z_b, wrap_half_pi(yaw_b), 0.0, False)
+        return (*out, n_cur) if return_normal else out
+    u0 = max(0, int(np.floor(ub.min())) - 18)
+    u1 = min(w_in, int(np.ceil(ub.max())) + 19)
+    v0 = max(0, int(np.floor(vb.min())) - 18)
+    v1 = min(h_in, int(np.ceil(vb.max())) + 19)
     if (u1 - u0) < 16 or (v1 - v0) < 16:
-        return sx_b, sy_b, z_b, wrap_half_pi(yaw_b), 0.0, False
+        out = (sx_b, sy_b, z_b, wrap_half_pi(yaw_b), 0.0, False)
+        return (*out, n_cur) if return_normal else out
 
     crop = rgb_raw[v0:v1, u0:u1]
     rf = crop[:, :, 0].astype(np.float32)
@@ -1913,6 +2268,7 @@ def _refine_socket_3d_pinhole(
         return np.arange(len(pts_a), dtype=np.int32)
 
     best_x, best_y, best_z, best_yaw, best_sc = sx_b, sy_b, z_b, yaw_b, -1e9
+    best_normal = n_cur.copy()
     n_step = len(_S_STEP_ALL_3D) // 3
     step_mid_all = _S_STEP_ALL_3D[:n_step]
     step_in_all = _S_STEP_ALL_3D[n_step : 2 * n_step]
@@ -1929,7 +2285,9 @@ def _refine_socket_3d_pinhole(
         gdx, gdy = np.meshgrid(dxs, dys)
         cx_arr = best_x + gdx.ravel()
         cy_arr = best_y + gdy.ravel()
-        cz_arr = best_z + (table_z_at(cx_arr, cy_arr) - table_z_at(best_x, best_y))
+        cz_arr = best_z - (
+            best_normal[0] * (cx_arr - best_x) + best_normal[1] * (cy_arr - best_y)
+        ) / max(float(best_normal[2]), 1e-6)
         p_cands_c = (
             (np.column_stack([cx_arr, cy_arr, cz_arr]) - cam.pos[None, :]) @ cam.xmat
         ).astype(np.float32)
@@ -1938,7 +2296,9 @@ def _refine_socket_3d_pinhole(
         st_best = (best_x, best_y, best_yaw)
         for yd in yds:
             yaw_t = best_yaw + np.deg2rad(float(yd))
-            R_sc = (cam.xmat.T @ _holder_frame_from_yaw(yaw_t)).astype(np.float32)
+            R_sc = (
+                cam.xmat.T @ _holder_frame_from_yaw(yaw_t, normal=best_normal)
+            ).astype(np.float32)
             pc_p = p_cands_c[:, None, :] + (port_all_pts @ R_sc.T)[None, :, :]
             inv_p = f / np.maximum(-pc_p[:, :, 2], np.float32(1e-6))
             vals_p = _bilinear_sample_f32(
@@ -1959,8 +2319,75 @@ def _refine_socket_3d_pinhole(
                 st_best = (float(cx_arr[bi]), float(cy_arr[bi]), float(yaw_t))
         best_x, best_y, best_yaw = st_best
 
+    def _eval_socket_pose_batch(
+        p_cands_c: np.ndarray,
+        R_s: np.ndarray,
+        rim_pts: np.ndarray,
+        n_rim: int,
+        k_rim_trim: int,
+        step_pts: np.ndarray,
+        n_st: int,
+        k_st_trim: int,
+        use_tight: bool,
+    ) -> np.ndarray:
+        R_sc = (cam.xmat.T @ R_s).astype(np.float32)
+        pc_r = p_cands_c[:, None, :] + (rim_pts @ R_sc.T)[None, :, :]
+        inv_r = f / np.maximum(-pc_r[:, :, 2], np.float32(1e-6))
+        u_r = half_w_r + pc_r[:, :, 0] * inv_r
+        v_r = half_h_r - pc_r[:, :, 1] * inv_r
+        if use_tight:
+            vals_r = _bilinear_sample_f32(lum_n, u_r, v_r)
+            wg_r = _bilinear_sample_f32(white_gate, u_r[:, :n_rim], v_r[:, :n_rim])
+            diff_r = (vals_r[:, :n_rim] - vals_r[:, n_rim:]) * wg_r
+        else:
+            vals_r = _bilinear_sample_f32(top_map, u_r, v_r)
+            diff_r = vals_r[:, :n_rim] - np.float32(0.95) * vals_r[:, n_rim:]
+        sc_rim = np.sort(diff_r, axis=1)[:, k_rim_trim:].mean(axis=1)
+
+        pc_st = p_cands_c[:, None, :] + (step_pts @ R_sc.T)[None, :, :]
+        inv_st = f / np.maximum(-pc_st[:, :, 2], np.float32(1e-6))
+        u_st = half_w_r + pc_st[:, :, 0] * inv_st
+        v_st = half_h_r - pc_st[:, :, 1] * inv_st
+        if use_tight:
+            vals_st = _bilinear_sample_f32(lum_n, u_st, v_st)
+            wg_st = _bilinear_sample_f32(white_gate, u_st[:, :n_st], v_st[:, :n_st])
+            diff_st = (
+                np.float32(0.5) * (vals_st[:, n_st : 2 * n_st] + vals_st[:, 2 * n_st :])
+                - vals_st[:, :n_st]
+            ) * wg_st
+        else:
+            vals_st = _bilinear_sample_f32(step_dark_map, u_st, v_st)
+            diff_st = vals_st[:, :n_st] - np.float32(0.5) * (
+                vals_st[:, n_st : 2 * n_st] + vals_st[:, 2 * n_st :]
+            )
+        sc_step = np.sort(diff_st, axis=1)[:, k_st_trim:].mean(axis=1)
+
+        pc_p = p_cands_c[:, None, :] + (port_all_pts @ R_sc.T)[None, :, :]
+        inv_p = f / np.maximum(-pc_p[:, :, 2], np.float32(1e-6))
+        vals_p = _bilinear_sample_f32(
+            port_dark_map,
+            half_w_r + pc_p[:, :, 0] * inv_p,
+            half_h_r - pc_p[:, :, 1] * inv_p,
+        )
+        sc_port = vals_p[:, :n_port_in].mean(axis=1) - vals_p[
+            :, n_port_in : n_port_in + n_port_col
+        ].mean(axis=1)
+
+        if use_tight:
+            return (
+                np.float32(1.0) * sc_port
+                + np.float32(3.0) * sc_rim
+                + np.float32(2.5) * sc_step
+            )
+        return (
+            np.float32(1.0) * sc_port
+            + np.float32(0.95) * sc_rim
+            + np.float32(0.35) * sc_step
+        )
+
     def _refine_ray_xyz(
-        dz_span: float,
+        dz_lo_s: float,
+        dz_hi_s: float,
         dz_step: float,
         dxy_span: float,
         dxy_step: float,
@@ -1987,14 +2414,14 @@ def _refine_socket_3d_pinhole(
         k_st_trim = max(1, int(round(0.20 * n_st)))
 
         dzs = (
-            np.arange(-dz_span, dz_span + 1e-9, dz_step)
-            if dz_span > 1e-9
+            np.arange(dz_lo_s, dz_hi_s + 1e-9, dz_step)
+            if (dz_hi_s - dz_lo_s) > 1e-9
             else np.array([0.0], dtype=np.float64)
         )
         dxs = np.arange(-dxy_span, dxy_span + 1e-9, dxy_step)
         dys = np.arange(-dxy_span, dxy_span + 1e-9, dxy_step)
 
-        R_s = _holder_frame_from_yaw(best_yaw)
+        R_s = _holder_frame_from_yaw(best_yaw, normal=best_normal)
         p_top_cur = np.array(
             [best_x, best_y, best_z], dtype=np.float64
         ) + R_s @ np.array([0.0, 0.0, SOCKET_TOP_HEIGHT_M], dtype=np.float64)
@@ -2005,98 +2432,118 @@ def _refine_socket_3d_pinhole(
         dz_flat = gdz.ravel()
         cx_arr = best_x + dz_flat * ray_slope_xy[0] + gdx.ravel()
         cy_arr = best_y + dz_flat * ray_slope_xy[1] + gdy.ravel()
-        cz_arr = (
-            best_z + dz_flat + (table_z_at(cx_arr, cy_arr) - table_z_at(best_x, best_y))
-        )
+        cz_arr = best_z + dz_flat - (
+            best_normal[0] * (cx_arr - best_x) + best_normal[1] * (cy_arr - best_y)
+        ) / max(float(best_normal[2]), 1e-6)
         p_cands_c = (
             (np.column_stack([cx_arr, cy_arr, cz_arr]) - cam.pos[None, :]) @ cam.xmat
         ).astype(np.float32)
-        R_sc = (cam.xmat.T @ R_s).astype(np.float32)
 
-        # 1) Outer circular white rim contrast (trimmed for specular/shadow immunity).
-        pc_r = p_cands_c[:, None, :] + (rim_pts @ R_sc.T)[None, :, :]
-        inv_r = f / np.maximum(-pc_r[:, :, 2], np.float32(1e-6))
-        u_r = half_w_r + pc_r[:, :, 0] * inv_r
-        v_r = half_h_r - pc_r[:, :, 1] * inv_r
-        if use_tight:
-            vals_r = _bilinear_sample_f32(lum_n, u_r, v_r)
-            wg_r = _bilinear_sample_f32(white_gate, u_r[:, :n_rim], v_r[:, :n_rim])
-            diff_r = (vals_r[:, :n_rim] - vals_r[:, n_rim:]) * wg_r
-        else:
-            vals_r = _bilinear_sample_f32(top_map, u_r, v_r)
-            diff_r = vals_r[:, :n_rim] - np.float32(0.95) * vals_r[:, n_rim:]
-        sc_rim = np.sort(diff_r, axis=1)[:, k_rim_trim:].mean(axis=1)
-
-        # 2) Inner raised-plateau 360-deg bevel groove contrast.
-        pc_st = p_cands_c[:, None, :] + (step_pts @ R_sc.T)[None, :, :]
-        inv_st = f / np.maximum(-pc_st[:, :, 2], np.float32(1e-6))
-        u_st = half_w_r + pc_st[:, :, 0] * inv_st
-        v_st = half_h_r - pc_st[:, :, 1] * inv_st
-        if use_tight:
-            vals_st = _bilinear_sample_f32(lum_n, u_st, v_st)
-            wg_st = _bilinear_sample_f32(white_gate, u_st[:, :n_st], v_st[:, :n_st])
-            diff_st = (
-                np.float32(0.5) * (vals_st[:, n_st : 2 * n_st] + vals_st[:, 2 * n_st :])
-                - vals_st[:, :n_st]
-            ) * wg_st
-        else:
-            vals_st = _bilinear_sample_f32(step_dark_map, u_st, v_st)
-            diff_st = vals_st[:, :n_st] - np.float32(0.5) * (
-                vals_st[:, n_st : 2 * n_st] + vals_st[:, 2 * n_st :]
-            )
-        sc_step = np.sort(diff_st, axis=1)[:, k_st_trim:].mean(axis=1)
-
-        # 3) Recessed USB-A port interior + bright white collar.
-        pc_p = p_cands_c[:, None, :] + (port_all_pts @ R_sc.T)[None, :, :]
-        inv_p = f / np.maximum(-pc_p[:, :, 2], np.float32(1e-6))
-        vals_p = _bilinear_sample_f32(
-            port_dark_map,
-            half_w_r + pc_p[:, :, 0] * inv_p,
-            half_h_r - pc_p[:, :, 1] * inv_p,
+        tot = _eval_socket_pose_batch(
+            p_cands_c, R_s, rim_pts, n_rim, k_rim_trim, step_pts, n_st, k_st_trim, use_tight
         )
-        sc_port = vals_p[:, :n_port_in].mean(axis=1) - vals_p[
-            :, n_port_in : n_port_in + n_port_col
-        ].mean(axis=1)
-
-        if use_tight:
-            tot = (
-                np.float32(1.0) * sc_port
-                + np.float32(3.0) * sc_rim
-                + np.float32(2.5) * sc_step
-            )
-        else:
-            tot = (
-                np.float32(1.0) * sc_port
-                + np.float32(0.95) * sc_rim
-                + np.float32(0.35) * sc_step
-            )
         bi = int(np.argmax(tot))
         best_x = float(cx_arr[bi])
         best_y = float(cy_arr[bi])
         best_z = float(cz_arr[bi])
         best_sc = float(tot[bi])
 
-    dz_h = float(max(0.0, dz_search_half_m))
-    _refine_port_xy_yaw(0.0032, 0.0008, 6.0, 1.2)
-    if dz_h > 0.004:
-        _refine_ray_xyz(dz_h, 0.0020, 0.0012, 0.0006, use_tight=True)
-        _refine_port_xy_yaw(0.0010, 0.00033, 2.0, 0.5)
-        _refine_ray_xyz(0.0036, 0.0009, 0.0008, 0.0004, use_tight=True)
-        if not coarse_only:
-            _refine_port_xy_yaw(0.00045, 0.00015, 0.75, 0.15)
-            _refine_ray_xyz(0.0012, 0.0003, 0.00032, 0.00016, use_tight=True)
-            _refine_ray_xyz(0.00036, 0.00012, 0.00014, 0.00007, use_tight=True)
+    if dz_range_m is not None:
+        dz_lo = float(min(dz_range_m[0], dz_range_m[1]))
+        dz_hi = float(max(dz_range_m[0], dz_range_m[1]))
     else:
-        _refine_ray_xyz(0.0, 1.0, 0.0012, 0.0004, use_tight=True)
+        dz_h = float(max(0.0, dz_search_half_m))
+        dz_lo, dz_hi = -dz_h, dz_h
+
+    dz_span_tot = dz_hi - dz_lo
+    _refine_port_xy_yaw(0.0032, 0.0008, 6.0, 1.2)
+    if dz_span_tot > 0.056:
+        _refine_ray_xyz(dz_lo, dz_hi, 0.0035, 0.0012, 0.0006, use_tight=True)
+        _refine_port_xy_yaw(0.0012, 0.0004, 2.0, 0.5)
+        _refine_ray_xyz(-0.0060, 0.0060, 0.0015, 0.0008, 0.0004, use_tight=True)
         if not coarse_only:
             _refine_port_xy_yaw(0.00045, 0.00015, 0.75, 0.15)
-            _refine_ray_xyz(0.0, 1.0, 0.00028, 0.00007, use_tight=True)
+            _refine_ray_xyz(-0.0015, 0.0015, 0.0003, 0.00032, 0.00016, use_tight=True)
+            _refine_ray_xyz(-0.00036, 0.00036, 0.00012, 0.00014, 0.00007, use_tight=True)
+    elif dz_span_tot > 0.008:
+        _refine_ray_xyz(dz_lo, dz_hi, 0.0020, 0.0012, 0.0006, use_tight=True)
+        _refine_port_xy_yaw(0.0010, 0.00033, 2.0, 0.5)
+        _refine_ray_xyz(-0.0036, 0.0036, 0.0009, 0.0008, 0.0004, use_tight=True)
+        if not coarse_only:
+            _refine_port_xy_yaw(0.00045, 0.00015, 0.75, 0.15)
+            _refine_ray_xyz(-0.0012, 0.0012, 0.0003, 0.00032, 0.00016, use_tight=True)
+            _refine_ray_xyz(-0.00036, 0.00036, 0.00012, 0.00014, 0.00007, use_tight=True)
+    else:
+        _refine_ray_xyz(0.0, 0.0, 1.0, 0.0012, 0.0004, use_tight=True)
+        if not coarse_only:
+            _refine_port_xy_yaw(0.00045, 0.00015, 0.75, 0.15)
+            _refine_ray_xyz(0.0, 0.0, 1.0, 0.00028, 0.00007, use_tight=True)
+
+    # Optional Stage-B 6-DoF monocular tabletop tilt refinement pivoted about socket top-face center.
+    if estimate_tilt and (not coarse_only):
+        act_rim = _select_active_ring(
+            _S_RIM_TIGHT_IN_3D, _S_RIM_TIGHT_OUT_3D, best_x, best_y, best_z, best_yaw, min_keep=16
+        )
+        n_rim = len(act_rim)
+        rim_pts = np.vstack([_S_RIM_TIGHT_IN_3D[act_rim], _S_RIM_TIGHT_OUT_3D[act_rim]])
+        k_rim_trim = max(1, int(round(0.22 * n_rim)))
+        act_step = _select_active_ring(
+            step_in_all, step_out_all, best_x, best_y, best_z, best_yaw, min_keep=12
+        )
+        n_st = len(act_step)
+        step_pts = np.vstack(
+            [step_mid_all[act_step], step_in_all[act_step], step_out_all[act_step]]
+        )
+        k_st_trim = max(1, int(round(0.20 * n_st)))
+        R_base0 = _holder_frame_from_yaw(best_yaw, normal=best_normal)
+        p_top0 = np.array([best_x, best_y, best_z], dtype=np.float64) + R_base0 @ np.array(
+            [0.0, 0.0, SOCKET_TOP_HEIGHT_M], dtype=np.float64
+        )
+        p_c0 = ((np.array([[best_x, best_y, best_z]]) - cam.pos[None, :]) @ cam.xmat).astype(
+            np.float32
+        )
+        base_sc_tilt = float(
+            _eval_socket_pose_batch(
+                p_c0, R_base0, rim_pts, n_rim, k_rim_trim, step_pts, n_st, k_st_trim, True
+            )[0]
+        )
+        best_dr, best_dp = 0.0, 0.0
+        best_tilt_obj = base_sc_tilt
+        reg_w = 0.00030
+        for span_deg, step_deg in ((4.8, 1.2), (1.6, 0.4)):
+            dr_c, dp_c = best_dr, best_dp
+            for dr in np.arange(dr_c - span_deg, dr_c + span_deg + 1e-9, step_deg):
+                for dp in np.arange(dp_c - span_deg, dp_c + span_deg + 1e-9, step_deg):
+                    if np.hypot(dr, dp) > 5.2:
+                        continue
+                    n_t = _tilt_normal_deg(n_cur, float(dr), float(dp))
+                    R_t = _holder_frame_from_yaw(best_yaw, normal=n_t)
+                    p_b_t = p_top0 - R_t @ np.array([0.0, 0.0, SOCKET_TOP_HEIGHT_M], dtype=np.float64)
+                    p_ct = ((p_b_t[None, :] - cam.pos[None, :]) @ cam.xmat).astype(np.float32)
+                    sc_t = float(
+                        _eval_socket_pose_batch(
+                            p_ct, R_t, rim_pts, n_rim, k_rim_trim, step_pts, n_st, k_st_trim, True
+                        )[0]
+                    )
+                    obj_t = sc_t - reg_w * (float(dr) ** 2 + float(dp) ** 2)
+                    if obj_t > best_tilt_obj:
+                        best_tilt_obj = obj_t
+                        best_dr, best_dp = float(dr), float(dp)
+        if best_tilt_obj > base_sc_tilt + 0.004 and np.hypot(best_dr, best_dp) >= 0.4:
+            best_normal = _tilt_normal_deg(n_cur, best_dr, best_dp)
+            R_new = _holder_frame_from_yaw(best_yaw, normal=best_normal)
+            p_b_new = p_top0 - R_new @ np.array([0.0, 0.0, SOCKET_TOP_HEIGHT_M], dtype=np.float64)
+            best_x, best_y, best_z = float(p_b_new[0]), float(p_b_new[1]), float(p_b_new[2])
+            _refine_port_xy_yaw(0.00045, 0.00015, 0.60, 0.15)
+            _refine_ray_xyz(-0.0012, 0.0012, 0.0003, 0.00032, 0.00016, use_tight=True)
+            _refine_ray_xyz(-0.00036, 0.00036, 0.00012, 0.00014, 0.00007, use_tight=True)
 
     yaw_out = wrap_half_pi(best_yaw)
     if apply_vis_offset and SOCKET_WRIST_VIS_TO_PORT_X_M != 0.0:
         best_x += float(np.cos(yaw_out) * SOCKET_WRIST_VIS_TO_PORT_X_M)
         best_y += float(np.sin(yaw_out) * SOCKET_WRIST_VIS_TO_PORT_X_M)
-    return best_x, best_y, best_z, yaw_out, best_sc, True
+    out = (best_x, best_y, best_z, yaw_out, best_sc, True)
+    return (*out, best_normal) if return_normal else out
 
 
 def _fit_holder_in_patch(
@@ -2309,14 +2756,15 @@ def localize_coarse_front_from_rgb(
 
     sock_evals = []
     hold_evals = []
+    y_face_guess = max(y_wood_global * 1.4, 150.0)
     for cand_xy in cands[:3]:
         o_s, v_s, _, _ = _rectify_plane_patch(
             front_rgb,
             front_cam,
             center_xy=cand_xy,
             yaw_rad=0.0,
-            half_span_x_m=0.068,
-            half_span_y_m=0.068,
+            half_span_x_m=0.072,
+            half_span_y_m=0.072,
             height_above_table_m=SOCKET_TOP_HEIGHT_M,
             mm_per_px=0.5,
             table_margin_m=-0.035,
@@ -2326,22 +2774,35 @@ def localize_coarse_front_from_rgb(
             v_s,
             cand_xy,
             0.0,
-            0.068,
-            0.068,
+            0.072,
+            0.072,
             0.5,
-            yaw_search_half_deg=65.0,
-            disk_search_radius_m=0.022,
+            yaw_search_half_deg=85.0,
+            disk_search_radius_m=0.024,
             y_wood_ref=y_wood_global,
         )
-        sock_evals.append((s_xy, s_yaw, s_conf))
+        sx_3, sy_3, sz_3, syaw_3, ssc_3, sok_3 = _refine_socket_3d_pinhole(
+            front_rgb,
+            front_cam,
+            s_xy[0],
+            s_xy[1],
+            s_yaw,
+            y_face_guess,
+            dz_range_m=(-0.072, 0.034),
+            mask_wrist_gripper=False,
+            apply_vis_offset=False,
+            coarse_only=True,
+        )
+        s_3d_sc = float(np.clip(ssc_3, 0.0, 1.5)) if sok_3 else 0.0
+        sock_evals.append((s_xy, s_yaw, s_conf, (sx_3, sy_3, sz_3, syaw_3, ssc_3, sok_3), s_3d_sc))
 
         o_h, v_h, _, _ = _rectify_plane_patch(
             front_rgb,
             front_cam,
             center_xy=cand_xy,
             yaw_rad=0.0,
-            half_span_x_m=0.070,
-            half_span_y_m=0.070,
+            half_span_x_m=0.074,
+            half_span_y_m=0.074,
             height_above_table_m=HOLDER_HEIGHT_M,
             mm_per_px=0.5,
             table_margin_m=-0.035,
@@ -2353,14 +2814,26 @@ def localize_coarse_front_from_rgb(
             v_h,
             cand_xy,
             0.0,
-            0.070,
-            0.070,
+            0.074,
+            0.074,
             0.5,
-            yaw_search_half_deg=65.0,
-            search_radius_m=0.024,
+            yaw_search_half_deg=85.0,
+            search_radius_m=0.026,
             y_wood_ref=y_wood_global,
         )
-        hold_evals.append((p_xy, h_xy, h_yaw, sl_idx, h_conf))
+        hx_3, hy_3, hz_3, hyaw_3, hsc_3, hok_3 = _refine_holder_3d_pinhole(
+            front_rgb,
+            front_cam,
+            h_xy[0],
+            h_xy[1],
+            h_yaw,
+            y_face_guess,
+            dz_range_m=(-0.072, 0.034),
+            mask_wrist_gripper=False,
+            coarse_only=True,
+        )
+        h_3d_sc = float(np.clip(hsc_3, 0.0, 1.5)) if hok_3 else 0.0
+        hold_evals.append((p_xy, h_xy, h_yaw, sl_idx, h_conf, (hx_3, hy_3, hz_3, hyaw_3, hsc_3, hok_3), h_3d_sc))
 
     best_pair = (0, 1, -1e9)
     n_c = len(sock_evals)
@@ -2368,30 +2841,24 @@ def localize_coarse_front_from_rgb(
         for is_ in range(n_c):
             if ih == is_:
                 continue
-            tot = hold_evals[ih][4] + sock_evals[is_][2]
+            tot = (
+                hold_evals[ih][4]
+                + 0.55 * hold_evals[ih][6]
+                + sock_evals[is_][2]
+                + 0.55 * sock_evals[is_][4]
+            )
             if tot > best_pair[2]:
                 best_pair = (ih, is_, tot)
     ih, is_, _ = best_pair
 
-    p_xy, h_xy, h_yaw, sl_idx, h_conf = hold_evals[ih]
-    s_xy, s_yaw, s_conf = sock_evals[is_]
+    p_xy, h_xy, h_yaw, sl_idx, h_conf, (hx_3, hy_3, hz_3, hyaw_3, hsc_3, hok_3), _ = hold_evals[ih]
+    s_xy, s_yaw, s_conf, (sx_3, sy_3, sz_3, syaw_3, ssc_3, sok_3), _ = sock_evals[is_]
 
-    # Coarse 4-DoF front-camera 3D pinhole check to reduce ray-projection XY drift under +-20 mm dZ.
+    # Coarse 4-DoF front-camera 3D pinhole Z check across ultra-wide [-72, +34] mm table Z deviations.
     h_z_est: float | None = None
     s_z_est: float | None = None
-    y_face_guess = max(y_wood_global * 1.4, 150.0)
-    hx_3, hy_3, hz_3, hyaw_3, hsc_3, hok_3 = _refine_holder_3d_pinhole(
-        front_rgb,
-        front_cam,
-        h_xy[0],
-        h_xy[1],
-        h_yaw,
-        y_face_guess,
-        dz_search_half_m=0.024,
-        mask_wrist_gripper=False,
-        coarse_only=True,
-    )
-    if hok_3 and hsc_3 > 0.55 and abs(hz_3 - float(table_z_at(hx_3, hy_3))) <= 0.026:
+    dz_h3 = hz_3 - float(table_z_at(hx_3, hy_3))
+    if hok_3 and hsc_3 > 0.50 and (-0.075 <= dz_h3 <= 0.036):
         R_h3 = _holder_frame_from_yaw(hyaw_3)
         p_b3 = np.array([hx_3, hy_3, hz_3], dtype=np.float64)
         sx_sl, sy_sl = HOLDER_SLOT_XY_M[sl_idx]
@@ -2404,19 +2871,8 @@ def localize_coarse_front_from_rgb(
         h_yaw = float(hyaw_3)
         h_z_est = float(p_slb3[2])
 
-    sx_3, sy_3, sz_3, syaw_3, ssc_3, sok_3 = _refine_socket_3d_pinhole(
-        front_rgb,
-        front_cam,
-        s_xy[0],
-        s_xy[1],
-        s_yaw,
-        y_face_guess,
-        dz_search_half_m=0.024,
-        mask_wrist_gripper=False,
-        apply_vis_offset=False,
-        coarse_only=True,
-    )
-    if sok_3 and ssc_3 > 0.50 and abs(sz_3 - float(table_z_at(sx_3, sy_3))) <= 0.026:
+    dz_s3 = sz_3 - float(table_z_at(sx_3, sy_3))
+    if sok_3 and ssc_3 > 0.48 and (-0.075 <= dz_s3 <= 0.036):
         s_xy = (float(sx_3), float(sy_3))
         s_yaw = float(syaw_3)
         s_z_est = float(sz_3)
@@ -2445,19 +2901,24 @@ def refine_overhead_wrist_from_rgb(
     wrist_cam: CameraParams,
     target_kind: Literal["holder", "socket"],
     coarse_est: TargetEstimate2D,
+    *,
+    z_table_hint: float | None = None,
+    normal_hint: tuple[float, float, float] | np.ndarray | None = None,
+    estimate_tilt: bool = True,
 ) -> TargetEstimate2D:
-    """Pure-array Stage B overhead wrist 4-DoF (x, y, z_table_m, yaw) refinement (zero task access)."""
+    """Pure-array Stage B overhead wrist 6-DoF (x, y, z_table_m, yaw, normal) refinement."""
     y_wood_raw = _estimate_wood_luminance_from_raw(wrist_rgb)
-    z_hint = getattr(coarse_est, "z_table_m", None)
+    z_hint = z_table_hint if (z_table_hint is not None and np.isfinite(float(z_table_hint))) else getattr(coarse_est, "z_table_m", None)
+    n_hint = normal_hint if normal_hint is not None else getattr(coarse_est, "table_normal", None)
 
     if target_kind == "socket":
-        half_span = 0.085
+        half_span = 0.098
         z_nom = float(table_z_at(*coarse_est.xy_m))
         if z_hint is not None and np.isfinite(float(z_hint)):
-            dz0 = float(np.clip(float(z_hint) - z_nom, -0.024, 0.024))
+            dz0 = float(np.clip(float(z_hint) - z_nom, -0.072, 0.034))
             dz_cands: tuple[float, ...] = (dz0,)
         else:
-            dz_cands = (0.0, -0.016, +0.016)
+            dz_cands = (0.0, -0.025, -0.050, +0.020)
 
         best_c = (
             -1e9,
@@ -2479,7 +2940,7 @@ def refine_overhead_wrist_from_rgb(
                 mm_per_px=0.5,
                 mask_wrist_gripper=True,
                 z_offset_m=dz_c,
-                table_margin_m=-0.035,
+                table_margin_m=-0.115,
             )
             s_xy_c, s_yaw_c, s_conf_c = _fit_socket_in_patch(
                 o_c,
@@ -2489,8 +2950,8 @@ def refine_overhead_wrist_from_rgb(
                 half_span,
                 half_span,
                 mm_per_px=0.5,
-                yaw_search_half_deg=22.0,
-                disk_search_radius_m=0.036,
+                yaw_search_half_deg=24.0,
+                disk_search_radius_m=0.044,
                 fine_mode=False,
                 y_wood_ref=y_wood_raw,
             )
@@ -2509,7 +2970,12 @@ def refine_overhead_wrist_from_rgb(
                 break
 
         _, s_xy0, s_yaw0, s_z0, y_face0, s_conf0 = best_c
-        sx_f, sy_f, sz_f, syaw_f, ssc_f, sok_f = _refine_socket_3d_pinhole(
+        z_nom0 = float(table_z_at(*s_xy0))
+        dz_lo_s = max(-0.032, (z_nom0 - 0.075) - s_z0)
+        dz_hi_s = min(+0.032, (z_nom0 + 0.036) - s_z0)
+        if dz_lo_s >= dz_hi_s:
+            dz_lo_s, dz_hi_s = -0.026, 0.026
+        sx_f, sy_f, sz_f, syaw_f, ssc_f, sok_f, sn_f = _refine_socket_3d_pinhole(
             wrist_rgb,
             wrist_cam,
             s_xy0[0],
@@ -2517,19 +2983,32 @@ def refine_overhead_wrist_from_rgb(
             s_yaw0,
             y_face0,
             z_table_init=s_z0,
-            dz_search_half_m=0.024,
+            dz_range_m=(dz_lo_s, dz_hi_s),
+            normal_init=n_hint,
+            estimate_tilt=estimate_tilt,
+            return_normal=True,
             mask_wrist_gripper=True,
             apply_vis_offset=False,
         )
         if sok_f:
+            # Project socket base up by SOCKET_TOP_HEIGHT_M along tilt delta so xy_m tracks
+            # the true mechanical port mouth d405_port_mouth across +-4 deg tabletop tilts
+            # while preserving bit-exact parity on nominal TABLE_NORMAL scenes.
+            sx_port_out = float(sx_f) + SOCKET_TOP_HEIGHT_M * float(
+                sn_f[0] - TABLE_NORMAL[0]
+            )
+            sy_port_out = float(sy_f) + SOCKET_TOP_HEIGHT_M * float(
+                sn_f[1] - TABLE_NORMAL[1]
+            )
             sc_norm = float(np.clip((ssc_f - 0.35) / 1.25, 0.0, 1.0))
             s_conf_out = float(np.clip(0.55 * sc_norm + 0.45 * s_conf0, 0.0, 1.0))
             return TargetEstimate2D(
-                xy_m=(float(sx_f), float(sy_f)),
+                xy_m=(sx_port_out, sy_port_out),
                 yaw_rad=float(syaw_f),
                 confidence=s_conf_out,
                 stage="fine_wrist",
                 z_table_m=float(sz_f),
+                table_normal=(float(sn_f[0]), float(sn_f[1]), float(sn_f[2])),
             )
         return TargetEstimate2D(
             xy_m=(float(s_xy0[0]), float(s_xy0[1])),
@@ -2537,6 +3016,11 @@ def refine_overhead_wrist_from_rgb(
             confidence=float(s_conf0),
             stage="fine_wrist",
             z_table_m=float(s_z0),
+            table_normal=(
+                (float(n_hint[0]), float(n_hint[1]), float(n_hint[2]))
+                if n_hint is not None
+                else None
+            ),
         )
 
     if target_kind == "holder":
@@ -2544,17 +3028,17 @@ def refine_overhead_wrist_from_rgb(
         patch_center = (
             holder_ctr_hint if holder_ctr_hint is not None else coarse_est.xy_m
         )
-        half_span = 0.090
-        search_r = 0.036
+        half_span = 0.100
+        search_r = 0.044
         z_nom = float(table_z_at(*patch_center))
         if z_hint is not None and np.isfinite(float(z_hint)):
-            dz0 = float(np.clip(float(z_hint) - z_nom, -0.024, 0.024))
+            dz0 = float(np.clip(float(z_hint) - z_nom, -0.072, 0.034))
             dz_cands_h: tuple[float, ...] = (dz0,)
         else:
-            dz_cands_h = (0.0, -0.016, +0.016)
+            dz_cands_h = (0.0, -0.025, -0.050, +0.020)
 
         best_hc = (-1e9, 0.0, 0.0, 0.0, 0.0, None, None, max(y_wood_raw * 1.4, 150.0))
-        coarse_yaws = np.arange(-22.0, 22.0 + 1e-6, 3.0)
+        coarse_yaws = np.arange(-24.0, 24.0 + 1e-6, 3.0)
         sr_c = int(round(search_r / 1e-3))
         for dz_c in dz_cands_h:
             o_c, v_c, _, _ = _rectify_plane_patch(
@@ -2568,7 +3052,7 @@ def refine_overhead_wrist_from_rgb(
                 mm_per_px=1.0,
                 mask_wrist_gripper=True,
                 z_offset_m=dz_c,
-                table_margin_m=-0.035,
+                table_margin_m=-0.115,
             )
             lum_c, _, ws_c, wm_c, yw_c = _compute_white_plastic_maps(
                 o_c, v_c, y_wood_ref=y_wood_raw
@@ -2594,9 +3078,16 @@ def refine_overhead_wrist_from_rgb(
         hx_top0 = float(patch_center[0] + cp * dx_c_m - sp * dy_c_m)
         hy_top0 = float(patch_center[1] + sp * dx_c_m + cp * dy_c_m)
         yaw0 = wrap_half_pi(coarse_est.yaw_rad + np.deg2rad(yd_c))
-        z_init0 = float(table_z_at(hx_top0, hy_top0)) + float(dz_best_c)
+        z_nom0 = float(table_z_at(hx_top0, hy_top0))
+        z_init0 = z_nom0 + float(dz_best_c)
+        dz_lo_h = max(-0.032, (z_nom0 - 0.075) - z_init0)
+        dz_hi_h = min(+0.032, (z_nom0 + 0.036) - z_init0)
+        if dz_lo_h >= dz_hi_h:
+            dz_lo_h, dz_hi_h = -0.026, 0.026
 
-        hx_b, hy_b, z_b, h_yaw, sc_best, ok_3d = _refine_holder_3d_pinhole(
+        # Solve 4-DoF (x, y, z, yaw) at n_hint first without flat-box tilt noise; 2-axis tilt
+        # is estimated strictly by the high-SNR 79 mm optical plumb-bob below.
+        hx_b, hy_b, z_b, h_yaw, sc_best, ok_3d, hn_f = _refine_holder_3d_pinhole(
             wrist_rgb,
             wrist_cam,
             hx_top0,
@@ -2604,11 +3095,14 @@ def refine_overhead_wrist_from_rgb(
             yaw0,
             y_face0,
             z_table_init=z_init0,
-            dz_search_half_m=0.024,
+            dz_range_m=(dz_lo_h, dz_hi_h),
+            normal_init=n_hint,
+            estimate_tilt=False,
+            return_normal=True,
             mask_wrist_gripper=True,
         )
         if ok_3d:
-            R_h = _holder_frame_from_yaw(h_yaw)
+            R_h = _holder_frame_from_yaw(h_yaw, normal=hn_f)
             p_base = np.array([hx_b, hy_b, z_b], dtype=np.float64)
             p_top = p_base + R_h @ np.array(
                 [0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64
@@ -2628,7 +3122,96 @@ def refine_overhead_wrist_from_rgb(
                 mm_per_px=1.0,
                 prefer_xy=coarse_est.xy_m,
                 z_table_est=float(z_b),
+                table_normal=hn_f,
             )
+            # Optical plumb-bob refinement: the rigid 79 mm upright USB plug cable gives ~10x
+            # stronger 2-axis (roll, pitch) tilt observability than the 18 mm holder box alone.
+            # When flat-normal slot lookup disagrees with Stage A's slot prior on a tilted bench,
+            # test both candidate slots and re-verify the slot under the fitted tilted normal.
+            if estimate_tilt:
+                cand_slots: list[int] = [int(sl_idx)]
+                slot_xy_w = np.array(
+                    [
+                        (p_top + R_h @ np.array([cx_s, cy_s, 0.0], dtype=np.float64))[:2]
+                        for cx_s, cy_s in HOLDER_SLOT_XY_M
+                    ],
+                    dtype=np.float64,
+                )
+                pref_idx = int(
+                    np.argmin(
+                        np.linalg.norm(
+                            slot_xy_w - np.asarray(coarse_est.xy_m, dtype=np.float64)[None, :],
+                            axis=1,
+                        )
+                    )
+                )
+                if pref_idx not in cand_slots:
+                    cand_slots.append(pref_idx)
+                n_stem, best_gain, stem_ok = hn_f, -1e9, False
+                for c_sl in cand_slots:
+                    ns_c, g_c, ok_c = _estimate_tilt_from_plug_stem(
+                        wrist_rgb,
+                        wrist_cam,
+                        p_base,
+                        h_yaw,
+                        c_sl,
+                        y_face0,
+                        y_wood_raw,
+                        base_normal=hn_f,
+                    )
+                    if ok_c and g_c > best_gain:
+                        n_stem, best_gain, stem_ok = ns_c, g_c, True
+                if stem_ok:
+                    hn_f = n_stem
+                    p_top_prev = p_base + R_h @ np.array(
+                        [0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64
+                    )
+                    hx_b2, hy_b2, z_b2, h_yaw2, sc_b2, ok_b2, _ = (
+                        _refine_holder_3d_pinhole(
+                            wrist_rgb,
+                            wrist_cam,
+                            float(p_top_prev[0]),
+                            float(p_top_prev[1]),
+                            h_yaw,
+                            y_face0,
+                            z_table_init=float(z_b),
+                            dz_range_m=(-0.008, 0.008),
+                            normal_init=hn_f,
+                            estimate_tilt=False,
+                            return_normal=True,
+                            mask_wrist_gripper=True,
+                        )
+                    )
+                    if ok_b2:
+                        hx_b, hy_b, z_b, h_yaw, sc_best = (
+                            hx_b2,
+                            hy_b2,
+                            z_b2,
+                            h_yaw2,
+                            sc_b2,
+                        )
+                    R_h = _holder_frame_from_yaw(h_yaw, normal=hn_f)
+                    p_base = np.array([hx_b, hy_b, z_b], dtype=np.float64)
+                    p_top_ref = p_base + R_h @ np.array(
+                        [0.0, 0.0, HOLDER_HEIGHT_M], dtype=np.float64
+                    )
+                    sl_idx, _, slot_margin = _identify_occupied_slot(
+                        rgb_raw=wrist_rgb,
+                        cam=wrist_cam,
+                        holder_xy=(float(p_top_ref[0]), float(p_top_ref[1])),
+                        holder_yaw_rad=h_yaw,
+                        ortho_lum=lum_best,
+                        y_face=y_face0,
+                        y_wood=y_wood_raw,
+                        center_xy=patch_center,
+                        patch_yaw_rad=coarse_est.yaw_rad,
+                        half_span_x_m=half_span,
+                        half_span_y_m=half_span,
+                        mm_per_px=1.0,
+                        prefer_xy=coarse_est.xy_m,
+                        z_table_est=float(z_b),
+                        table_normal=hn_f,
+                    )
             sx_sl, sy_sl = HOLDER_SLOT_XY_M[sl_idx]
             p_slot_tip = p_base + R_h @ np.array(
                 [sx_sl, sy_sl, HOLDER_PLUG_TIP_Z_M], dtype=np.float64
@@ -2650,6 +3233,7 @@ def refine_overhead_wrist_from_rgb(
                 holder_center_xy_m=(float(hx_b), float(hy_b)),
                 occupied_slot_idx=int(sl_idx),
                 z_table_m=float(p_slot_base[2]),
+                table_normal=(float(hn_f[0]), float(hn_f[1]), float(hn_f[2])),
             )
 
         # Fallback to orthophoto fit if 3D pinhole crop fails (e.g., behind camera)
@@ -2664,7 +3248,7 @@ def refine_overhead_wrist_from_rgb(
             mm_per_px=0.25,
             mask_wrist_gripper=True,
             z_offset_m=float(dz_best_c),
-            table_margin_m=-0.035,
+            table_margin_m=-0.115,
         )
         p_xy, h_xy, h_yaw, sl_idx, h_conf, h_z_out = _fit_holder_in_patch(
             wrist_rgb,
@@ -2676,7 +3260,7 @@ def refine_overhead_wrist_from_rgb(
             half_span,
             half_span,
             mm_per_px=0.25,
-            yaw_search_half_deg=22.0,
+            yaw_search_half_deg=24.0,
             search_radius_m=search_r,
             fine_mode=True,
             prefer_slot_xy=coarse_est.xy_m,
@@ -2719,9 +3303,21 @@ def refine_overhead_wrist(
     obs: dict | None,
     target_kind: Literal["holder", "socket"],
     coarse_est: TargetEstimate2D,
+    *,
+    z_table_hint: float | None = None,
+    normal_hint: tuple[float, float, float] | np.ndarray | None = None,
+    estimate_tilt: bool = True,
 ) -> TargetEstimate2D:
     """Stage B runtime wrapper: reads ONLY 640x640 wrist RGB (brightness-faithful) + robot-only wrist FK."""
     del obs  # Renders native 640x640 wrist RGB with task.brightness and geomgroup[3]=0
     wrist_cam = extract_robot_camera_params(task, "wrist")
     wrist_rgb = render_camera_rgb_hires(task, "wrist", size=HIRES_SIZE)
-    return refine_overhead_wrist_from_rgb(wrist_rgb, wrist_cam, target_kind, coarse_est)
+    return refine_overhead_wrist_from_rgb(
+        wrist_rgb,
+        wrist_cam,
+        target_kind,
+        coarse_est,
+        z_table_hint=z_table_hint,
+        normal_hint=normal_hint,
+        estimate_tilt=estimate_tilt,
+    )

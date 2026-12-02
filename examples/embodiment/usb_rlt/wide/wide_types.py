@@ -55,8 +55,8 @@ Z_CLEAR_ABOVE_PLUG: float = 0.885
 Z_STAGING_HIGH: float = 0.920
 
 # Table-relative height offsets and blind-transit safety margins for uncalibrated Z/tilt.
-BLIND_TABLE_Z_SAFETY_PAD_M: float = 0.025
-Z_HOLDER_INSPECT_BLIND_MIN: float = 0.898
+BLIND_TABLE_Z_SAFETY_PAD_M: float = 0.030
+Z_HOLDER_INSPECT_BLIND_MIN: float = 0.903
 Z_HOLDER_INSPECT_REL_M: float = 0.088
 Z_HOLDER_HOVER_REL_M: float = 0.0307
 Z_SOCKET_INSPECT_REL_M: float = 0.075
@@ -71,26 +71,58 @@ Z_OVER_TABLE_FLOOR_REL_M: float = 0.071
 #   tool +Z = -Z_world (insertion axis pointing straight downward)
 R_TOOL_NOM: np.ndarray = np.diag([-1.0, 1.0, -1.0]).astype(np.float64)
 
-# Shortest-arc tilt rotation mapping world +Z onto TABLE_NORMAL (zero Z-yaw shift).
-_TABLE_TILT_AXIS: np.ndarray = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), TABLE_NORMAL)
-_TABLE_TILT_SIN: float = float(np.linalg.norm(_TABLE_TILT_AXIS))
-_TABLE_TILT_ANGLE: float = float(np.arctan2(_TABLE_TILT_SIN, float(TABLE_NORMAL[2])))
-R_TABLE_TILT: np.ndarray = (
-    Rotation.from_rotvec((_TABLE_TILT_AXIS / _TABLE_TILT_SIN) * _TABLE_TILT_ANGLE)
-    .as_matrix()
-    .astype(np.float64)
-    if _TABLE_TILT_SIN > 1e-12
-    else np.eye(3, dtype=np.float64)
-)
 
-# Align +Z_tool with -TABLE_NORMAL and P1/P2/P5/P9 axial trajectories with ±TABLE_NORMAL.
+def shortest_arc_z_to_normal(normal: np.ndarray) -> np.ndarray:
+    """Return shortest-arc 3x3 rotation mapping world ``+Z`` onto unit ``normal`` (zero Z-yaw)."""
+    n = np.asarray(normal, dtype=np.float64).reshape(3)
+    n_norm = float(np.linalg.norm(n))
+    if not np.isfinite(n_norm) or n_norm < 1e-9:
+        return np.eye(3, dtype=np.float64)
+    n = n / n_norm
+    if n[2] < 0.0:
+        n = -n
+    axis = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), n)
+    sin_a = float(np.linalg.norm(axis))
+    if sin_a <= 1e-12:
+        return np.eye(3, dtype=np.float64)
+    ang = float(np.arctan2(sin_a, float(n[2])))
+    return Rotation.from_rotvec((axis / sin_a) * ang).as_matrix().astype(np.float64)
+
+
+# Shortest-arc tilt rotation mapping world +Z onto nominal TABLE_NORMAL (zero Z-yaw shift).
+R_TABLE_TILT: np.ndarray = shortest_arc_z_to_normal(TABLE_NORMAL)
+
+# Align +Z_tool with -table_normal and P1/P2/P5/P9 axial trajectories with ±table_normal.
 ALIGN_TOOL_TO_TABLE_NORMAL: bool = True
 
 
-def tool_axial_axis(align_table_normal: bool | None = None) -> np.ndarray:
-    """Return unit upward insertion/withdraw axis (+TABLE_NORMAL when aligned, else +Z_world)."""
+def resolve_table_normal(
+    target_est: TargetEstimate2D | None = None,
+    table_normal_override: tuple[float, float, float] | np.ndarray | None = None,
+) -> np.ndarray:
+    """Resolve unit upward local tabletop normal from explicit override, ``target_est``, or prior."""
+    cand = table_normal_override
+    if cand is None and target_est is not None:
+        cand = getattr(target_est, "table_normal", None)
+    if cand is not None:
+        arr = np.asarray(cand, dtype=np.float64).reshape(3)
+        nrm = float(np.linalg.norm(arr))
+        if np.all(np.isfinite(arr)) and nrm > 1e-6:
+            arr = arr / nrm
+            return (-arr if arr[2] < 0.0 else arr).astype(np.float64)
+    return TABLE_NORMAL.copy()
+
+
+def tool_axial_axis(
+    align_table_normal: bool | None = None,
+    *,
+    table_normal: tuple[float, float, float] | np.ndarray | None = None,
+) -> np.ndarray:
+    """Return unit upward insertion/withdraw axis (+table_normal when aligned, else +Z_world)."""
     use_tilt = ALIGN_TOOL_TO_TABLE_NORMAL if align_table_normal is None else bool(align_table_normal)
-    return TABLE_NORMAL.copy() if use_tilt else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if not use_tilt:
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    return resolve_table_normal(table_normal_override=table_normal)
 
 
 def target_rotation_from_yaw(
@@ -98,6 +130,7 @@ def target_rotation_from_yaw(
     base_rotation: np.ndarray | None = None,
     *,
     align_table_normal: bool | None = None,
+    table_normal: tuple[float, float, float] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Build world-frame downward tool rotation matrix for a tabletop target yaw.
 
@@ -105,17 +138,22 @@ def target_rotation_from_yaw(
         yaw_rad: Target yaw rotation about +Z_world in radians relative to canonical pose.
         base_rotation: Optional 3x3 canonical downward tool rotation (defaults to ``R_TOOL_NOM``).
         align_table_normal: If True (defaults to ``ALIGN_TOOL_TO_TABLE_NORMAL``), tilt the
-            resulting orientation by ``R_TABLE_TILT`` so ``+Z_tool`` aligns with ``-TABLE_NORMAL``
-            with zero Z-yaw offset.
+            resulting orientation so ``+Z_tool`` aligns with ``-table_normal`` with zero Z-yaw offset.
+        table_normal: Optional estimated unit upward tabletop normal (defaults to ``TABLE_NORMAL``).
 
     Returns:
-        3x3 rotation matrix aligning ``+Z_tool`` downward along ``-TABLE_NORMAL`` (or ``-Z_world``).
+        3x3 rotation matrix aligning ``+Z_tool`` downward along ``-table_normal`` (or ``-Z_world``).
     """
     base = R_TOOL_NOM if base_rotation is None else np.asarray(base_rotation, dtype=np.float64)
     rot = Rotation.from_euler("z", float(yaw_rad), degrees=False).as_matrix() @ base
     use_tilt = ALIGN_TOOL_TO_TABLE_NORMAL if align_table_normal is None else bool(align_table_normal)
     if use_tilt:
-        rot = R_TABLE_TILT @ rot
+        r_tilt = (
+            R_TABLE_TILT
+            if table_normal is None
+            else shortest_arc_z_to_normal(resolve_table_normal(table_normal_override=table_normal))
+        )
+        rot = r_tilt @ rot
     return rot.astype(np.float64)
 
 
@@ -131,6 +169,7 @@ class TargetEstimate2D:
     occupied_slot_idx: int | None = None
     reproj_err_px: float = 0.0
     z_table_m: float | None = None
+    table_normal: tuple[float, float, float] | None = None
 
     def as_xyz(self, z_m: float) -> np.ndarray:
         """Return 3D world-frame target point at height ``z_m``."""

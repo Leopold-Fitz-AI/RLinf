@@ -12,9 +12,9 @@ from __future__ import annotations
 import numpy as np
 
 try:
-    from .wide_types import TransitStatus, Z_TABLE_TOP, table_z_at
+    from .wide_types import Z_TABLE_TOP, TransitStatus, table_z_at
 except ImportError:
-    from wide_types import TransitStatus, Z_TABLE_TOP, table_z_at
+    from wide_types import Z_TABLE_TOP, TransitStatus, table_z_at
 
 
 def compute_fq_slam_guard(
@@ -285,6 +285,7 @@ class WideRelativeSwitcher:
                 self.settle_steps = 0
                 self.min_grasp_z = float("inf")
                 self.min_grasp_z_rel = float("inf")
+                self.tcp_grasp_mem = None
                 cmd = np.zeros(8, dtype=np.float32)
                 cmd[:7] = q_cur
                 cmd[7] = 0.0
@@ -372,6 +373,7 @@ class WideRelativeSwitcher:
         p4_creeping: bool = False,
         p4_seat_frozen: bool = False,
         p4_retrying: bool = False,
+        p7_creeping: bool = False,
         z_table_ref: float | None = None,
     ) -> int:
         tcp = np.asarray(raw14[:3], dtype=np.float64)
@@ -533,12 +535,21 @@ class WideRelativeSwitcher:
                 self._advance(step, 7, "returned_above_holder_relative", raw14)
 
         elif self.phase == 7:
+            if p7_creeping:
+                self.settle_steps = 0
+                self.p7_bottom_settle = 0
+                self.p7_fq_settle = 0
+                return self.phase
             z_rel_ok = (
                 (-0.0075 <= float(tcp[2]) - self.min_grasp_z <= 0.0015)
                 if self.min_grasp_z < 10.0
                 else (z_rel_table <= 0.0015)
             )
-            in_local_xy = lat_drift <= 0.008
+            # Anchor P7 XY guard on the seated P1->P2 floor grasp TCP (eliminating tilted-descent
+            # projection bias from hover); 15 mm allows compliant wrist-tilt straightening (~100 mm
+            # lever arm) while staying strictly below the 22 mm adjacent-slot pitch.
+            p7_xy_ref = self.tcp_grasp_mem[:2] if self.tcp_grasp_mem is not None else self.phase_entry_tcp[:2]
+            in_local_xy = float(np.linalg.norm(tcp[:2] - p7_xy_ref)) <= 0.015
             in_holder_z = (-0.0110 <= z_rel_table <= 0.0035) and (
                 (entry_z - float(tcp[2])) >= 0.014 or z_rel_table <= 0.0025
             )
@@ -634,6 +645,7 @@ class WideRelativeSwitcher:
         p4_creeping: bool = False,
         p4_seat_frozen: bool = False,
         p4_retrying: bool = False,
+        p7_creeping: bool = False,
         z_table_ref: float | None = None,
     ) -> tuple[int, np.ndarray | None]:
         """Advance phase state machine using strictly robot-only signals.
@@ -688,6 +700,7 @@ class WideRelativeSwitcher:
             p4_creeping=p4_creeping,
             p4_seat_frozen=p4_seat_frozen,
             p4_retrying=p4_retrying,
+            p7_creeping=p7_creeping,
             z_table_ref=z_table_ref,
         )
         return new_phase, None
