@@ -42,10 +42,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from policy_executor import PolicyExecutor
 from scipy.spatial.transform import Rotation
 from scipy.stats import spearmanr
 
-from policy_executor import PolicyExecutor
 from wide_coarse_transit import RobotOnlyKinematics
 from wide_se2_local_skill import (
     SE2_PROPRIO_DIM,
@@ -83,6 +83,17 @@ def compute_tool_frame_geom6(kin: RobotOnlyKinematics, task, q_cur: np.ndarray, 
     return g.astype(np.float32)
 
 
+def _infer_local_table_z(task, item: dict, subtask: str) -> float:
+    """Training-ONLY local table-surface Z (matches deployment Stage B z_table_ref)."""
+    key = "z_socket_true" if subtask == "p4_insert" else "z_holder_true"
+    val = item.get(key)
+    if val is not None and np.isfinite(val):
+        return float(val)
+    if subtask == "p4_insert":
+        return float(task.port[2] - 0.0163)
+    return float(task.initial_tip[2] - 0.0011)
+
+
 def compute_subtask_potential(task, subtask: str) -> tuple[float, dict]:
     tip, _ = task.object_pose()
     if subtask == "p4_insert":
@@ -90,12 +101,14 @@ def compute_subtask_potential(task, subtask: str) -> tuple[float, dict]:
         dep_mm = float(met["depth_m"] * 1000.0)
         lat_mm = float(met["lateral_error_m"] * 1000.0)
         ang_deg = float(np.degrees(met["angle_error_rad"]))
-        pot = -0.45 * min(lat_mm, 15.0) + 0.70 * float(np.clip(dep_mm, -15.0, 12.0)) - 0.18 * min(ang_deg, 15.0)
+        pot = -0.45 * min(lat_mm, 15.0) + 0.70 * float(np.clip(dep_mm, -15.0, 12.2)) - 0.18 * min(ang_deg, 15.0)
         return pot, dict(lat_mm=lat_mm, dep_mm=dep_mm, ang_deg=ang_deg)
     else:
+        H_z = -task.initial_rotation[:, 2]
         delta = tip - task.initial_tip
-        hxy_mm = float(np.linalg.norm(delta[:2]) * 1000.0)
-        hdz_mm = float(abs(delta[2]) * 1000.0)
+        dz_ax = float(np.dot(delta, H_z))
+        hxy_mm = float(np.linalg.norm(delta - dz_ax * H_z) * 1000.0)
+        hdz_mm = float(abs(dz_ax) * 1000.0)
         pot = -0.45 * min(hxy_mm, 20.0) - 0.55 * min(hdz_mm, 30.0)
         return pot, dict(hxy_mm=hxy_mm, hdz_mm=hdz_mm)
 
@@ -108,6 +121,7 @@ def compute_tool_frame_expert_act6(
     *,
     scale_xyz_m: float = 0.0018,
     scale_rot_rad: float = 0.022,
+    ultra_mode: bool = False,
 ) -> np.ndarray:
     """Training-ONLY simulator expert expressed strictly in current tool frame R_tool."""
     p_tcp, R_tool = kin.fk(q_cur)
@@ -123,16 +137,17 @@ def compute_tool_frame_expert_act6(
         lat_vec = dp - dep * S[:, 2]
         rotvec_err = Rotation.from_matrix(S @ Rp.T).as_rotvec()
         ang_rad = float(np.linalg.norm(rotvec_err))
-        if dep >= 0.0106 and lat <= 0.00065:
-            dz_push = max(0.0, 0.22 * (0.01115 - dep))
+        tgt_full = 0.01175 if ultra_mode else 0.01115
+        if dep >= (0.0112 if ultra_mode else 0.0106) and lat <= 0.00065:
+            dz_push = max(0.0, 0.25 * (tgt_full - dep))
             dp_tip = -0.25 * lat_vec + dz_push * S[:, 2]
             drot_w = np.clip(0.28 * rotvec_err, -scale_rot_rad, scale_rot_rad)
         elif dep >= 0.0012 and lat <= 0.0010:
-            dz_push = max(0.0, (0.35 if ang_rad <= 0.038 else 0.10) * (0.01115 - dep))
+            dz_push = max(0.0, (0.38 if ang_rad <= 0.042 else 0.14) * (tgt_full - dep))
             dp_tip = -0.50 * lat_vec + dz_push * S[:, 2]
             drot_w = np.clip(0.55 * rotvec_err, -scale_rot_rad, scale_rot_rad)
         elif lat <= 0.00045 and ang_rad <= 0.022:
-            dp_tip = -0.65 * lat_vec + 0.42 * (0.01115 - dep) * S[:, 2]
+            dp_tip = -0.65 * lat_vec + 0.42 * (tgt_full - dep) * S[:, 2]
             drot_w = np.clip(0.55 * rotvec_err, -scale_rot_rad, scale_rot_rad)
         else:
             align_err = max(lat / 0.00045, ang_rad / 0.022)
@@ -186,10 +201,13 @@ def apply_wide_handoff_perturbation(
     rng: np.random.Generator,
     *,
     eval_jitter: bool = False,
+    ultra_mode: bool = False,
 ) -> bool:
-    """Apply realistic SE(2) tool-frame Stage B handoff jitter (and post-P4/P5 in-hand slip for P7 ONLY!)."""
+    """Apply realistic SE(2) tool-frame Stage B handoff jitter and realistic in-hand plug slip."""
     t = env._task
-    if subtask == "p7_holder" and (not eval_jitter) and (rng.random() < 0.78):
+    do_inhand_p7 = subtask == "p7_holder" and (not eval_jitter) and (rng.random() < (0.85 if ultra_mode else 0.78))
+    do_inhand_p4 = subtask == "p4_insert" and ultra_mode and (not eval_jitter) and (rng.random() < 0.60)
+    if do_inhand_p7 or do_inhand_p4:
         free_j = [i for i in range(t.m.njnt) if t.m.jnt_type[i] == mujoco.mjtJoint.mjJNT_FREE]
         if free_j:
             jnt_id = free_j[0]
@@ -197,11 +215,25 @@ def apply_wide_handoff_perturbation(
             vadr = int(t.m.jnt_dofadr[jnt_id])
             q_cur = t.d.qpos[_ARM_DOF_SLICE].copy()
             tp, tR = kin.fk(q_cur)
-            dy_l = float(rng.uniform(-0.0035, 0.0040))
-            dz_l = float(rng.uniform(-0.0028, 0.0020))
-            drx = float(np.deg2rad(rng.uniform(-4.5, 4.5)))
-            dry = float(np.deg2rad(rng.uniform(-2.2, 2.2)))
-            dpos_w = tR @ np.array([0.0, dy_l, dz_l], dtype=np.float64)
+            if do_inhand_p4:
+                dx_l = float(rng.uniform(-0.0008, 0.0008))
+                dy_l = float(rng.uniform(-0.0028, 0.0028))
+                dz_l = float(rng.uniform(-0.0014, 0.0014))
+                drx = float(np.deg2rad(rng.uniform(-3.0, 3.0)))
+                dry = float(np.deg2rad(rng.uniform(-2.0, 2.0)))
+            elif ultra_mode:
+                dx_l = float(rng.uniform(-0.0010, 0.0010))
+                dy_l = float(rng.uniform(-0.0046, 0.0046))
+                dz_l = float(rng.uniform(-0.0032, 0.0022))
+                drx = float(np.deg2rad(rng.uniform(-6.2, 6.2)))
+                dry = float(np.deg2rad(rng.uniform(-3.4, 3.4)))
+            else:
+                dx_l = 0.0
+                dy_l = float(rng.uniform(-0.0035, 0.0040))
+                dz_l = float(rng.uniform(-0.0028, 0.0020))
+                drx = float(np.deg2rad(rng.uniform(-4.5, 4.5)))
+                dry = float(np.deg2rad(rng.uniform(-2.2, 2.2)))
+            dpos_w = tR @ np.array([dx_l, dy_l, dz_l], dtype=np.float64)
             dR_w = tR @ Rotation.from_rotvec(np.array([drx, dry, 0.0], dtype=np.float64)).as_matrix() @ tR.T
             p_cur = t.d.qpos[qadr : qadr + 3].copy()
             q_wxyz = t.d.qpos[qadr + 3 : qadr + 7].copy()
@@ -232,40 +264,44 @@ def apply_wide_handoff_perturbation(
             rng.uniform(-0.0020, 0.0020),
             rng.uniform(-0.0020, 0.0020),
             rng.uniform(dz_lo, dz_hi),
-            np.deg2rad(rng.uniform(-1.5, 1.5)),
-            np.deg2rad(rng.uniform(-1.5, 1.5)),
-            np.deg2rad(rng.uniform(-1.8, 1.8)),
+            np.deg2rad(rng.uniform(-1.8 if ultra_mode else -1.5, 1.8 if ultra_mode else 1.5)),
+            np.deg2rad(rng.uniform(-1.8 if ultra_mode else -1.5, 1.8 if ultra_mode else 1.5)),
+            np.deg2rad(rng.uniform(-2.0 if ultra_mode else -1.8, 2.0 if ultra_mode else 1.8)),
         ], dtype=np.float64) / n_steps
     elif subtask == "p4_insert":
-        if rng.random() < 0.20:
+        if rng.random() < (0.28 if ultra_mode else 0.20):
             n_steps = 14
             dx_tool = np.array([
                 rng.uniform(-0.0050, 0.0050),
                 rng.uniform(-0.0050, 0.0050),
-                rng.uniform(-0.0140, -0.0020),
-                np.deg2rad(rng.uniform(-2.6, 2.6)),
-                np.deg2rad(rng.uniform(-2.6, 2.6)),
+                rng.uniform(-0.0140, -0.0010),
+                np.deg2rad(rng.uniform(-3.0 if ultra_mode else -2.6, 3.0 if ultra_mode else 2.6)),
+                np.deg2rad(rng.uniform(-3.0 if ultra_mode else -2.6, 3.0 if ultra_mode else 2.6)),
                 np.deg2rad(rng.uniform(-4.5, 4.5)),
             ], dtype=np.float64) / n_steps
         else:
             n_steps = 10
+            xy_r = 0.0038 if ultra_mode else 0.0032
+            rp_r = 2.6 if ultra_mode else 2.2
             dx_tool = np.array([
-                rng.uniform(-0.0032, 0.0032),
-                rng.uniform(-0.0032, 0.0032),
-                rng.uniform(-0.0065, 0.0025),
-                np.deg2rad(rng.uniform(-2.2, 2.2)),
-                np.deg2rad(rng.uniform(-2.2, 2.2)),
-                np.deg2rad(rng.uniform(-3.0, 3.0)),
+                rng.uniform(-xy_r, xy_r),
+                rng.uniform(-xy_r, xy_r),
+                rng.uniform(-0.0075, 0.0025),
+                np.deg2rad(rng.uniform(-rp_r, rp_r)),
+                np.deg2rad(rng.uniform(-rp_r, rp_r)),
+                np.deg2rad(rng.uniform(-3.5 if ultra_mode else -3.0, 3.5 if ultra_mode else 3.0)),
             ], dtype=np.float64) / n_steps
     else:
         n_steps = 12
+        xy_r = 0.0048 if ultra_mode else 0.0045
+        rp_r = 3.0 if ultra_mode else 2.5
         dx_tool = np.array([
-            rng.uniform(-0.0045, 0.0045),
-            rng.uniform(-0.0045, 0.0045),
+            rng.uniform(-xy_r, xy_r),
+            rng.uniform(-xy_r, xy_r),
             rng.uniform(-0.0150, 0.0035),
-            np.deg2rad(rng.uniform(-2.5, 2.5)),
-            np.deg2rad(rng.uniform(-2.5, 2.5)),
-            np.deg2rad(rng.uniform(-4.0, 4.0)),
+            np.deg2rad(rng.uniform(-rp_r, rp_r)),
+            np.deg2rad(rng.uniform(-rp_r, rp_r)),
+            np.deg2rad(rng.uniform(-4.5 if ultra_mode else -4.0, 4.5 if ultra_mode else 4.0)),
         ], dtype=np.float64) / n_steps
 
     for _ in range(n_steps):
@@ -319,7 +355,7 @@ class SE2TwinCritic(nn.Module):
 
 
 
-def aug_proprio_batch(p: torch.Tensor) -> torch.Tensor:
+def aug_proprio_batch(p: torch.Tensor, *, ultra_mode: bool = False) -> torch.Tensor:
     """Training-ONLY proprio domain randomization (zero eval/inference change).
 
     Eliminates spurious shortcuts between snapshot grasp finger asymmetry (pf[10:12]),
@@ -334,18 +370,22 @@ def aug_proprio_batch(p: torch.Tensor) -> torch.Tensor:
         u = 0.08 + 0.84 * torch.rand((n_m,), device=p.device)
         p[mask_fq, 10] = u * s
         p[mask_fq, 11] = (1.0 - u) * s
+    g_std = 0.055 if ultra_mode else 0.025
     g = p[:, 7:10].clone()
-    g[:, 0] = g[:, 0] + torch.randn((B,), device=p.device) * 0.025
-    g[:, 1] = g[:, 1] + torch.randn((B,), device=p.device) * 0.025
+    g[:, 0] = g[:, 0] + torch.randn((B,), device=p.device) * g_std
+    g[:, 1] = g[:, 1] + torch.randn((B,), device=p.device) * g_std
     g = g / torch.clamp(g.norm(dim=-1, keepdim=True), min=1e-6)
     p[:, 7:10] = g
-    p[:, 6] = p[:, 6] + torch.randn((B,), device=p.device) * 0.06
+    p[:, 6] = p[:, 6] + torch.randn((B,), device=p.device) * (0.08 if ultra_mode else 0.06)
     p[:, 12:18] = p[:, 12:18] + torch.randn((B, 6), device=p.device) * 0.04
     return p
 
 
 def _worker_collect_demo(job: tuple) -> dict:
-    idx, item, subtask, use_perturb, dart_sigma, max_steps, scale_xyz_m, scale_rot_rad, q_clamp_rad, seed_off, tmp_root, egl_gpu = job
+    (
+        idx, item, subtask, use_perturb, dart_sigma, max_steps,
+        scale_xyz_m, scale_rot_rad, q_clamp_rad, seed_off, tmp_root, egl_gpu, ultra_mode,
+    ) = job
     os.environ["MUJOCO_GL"] = "egl"
     os.environ["PYOPENGL_PLATFORM"] = "egl"
     os.environ["MUJOCO_EGL_DEVICE_ID"] = str(egl_gpu)
@@ -361,13 +401,19 @@ def _worker_collect_demo(job: tuple) -> dict:
         t = env._task
         kin = RobotOnlyKinematics(t)
         if use_perturb:
-            ok_p = apply_wide_handoff_perturbation(env, kin, subtask, rng, eval_jitter=False)
+            ok_p = apply_wide_handoff_perturbation(env, kin, subtask, rng, eval_jitter=False, ultra_mode=ultra_mode)
             if not ok_p:
                 env.reset(snapshot=snap_path)
 
         q0 = t.d.qpos[_ARM_DOF_SLICE].copy()
         tcp_entry, R_entry = kin.fk(q0)
         tau_entry = np.asarray(t.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+        tau_g_entry = kin.gravity_torque(q0) if ultra_mode else None
+        z_table_ref = (
+            _infer_local_table_z(t, item, subtask) + float(np.clip(rng.normal(0.0, 0.0008), -0.0020, 0.0020))
+            if ultra_mode
+            else None
+        )
         q_tgt = q0.copy()
         last_cmd_q7 = q0.copy()
         q_hist = [q0.copy()] * 5
@@ -381,17 +427,20 @@ def _worker_collect_demo(job: tuple) -> dict:
         safety_stop = False
         p7_hold = 0
         is_p4 = (subtask == "p4_insert")
+        rim_z_thr = 0.0055 if is_p4 else 0.0040
+        H_z = -t.initial_rotation[:, 2]
 
         for step_i in range(0, max_steps, 2):
             raw14 = _fast_raw14(t)
             q_cur = raw14[6:13].copy()
             w_crop = render_wrist_hires_128(t)
             p_feat = extract_se2_tool_proprio(
-                kin, t, raw14, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, prev_act6
+                kin, t, raw14, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, prev_act6,
+                z_table_ref=z_table_ref,
             )
             g_feat = compute_tool_frame_geom6(kin, t, q_cur, subtask)
             exp_act6 = compute_tool_frame_expert_act6(
-                kin, t, q_cur, subtask, scale_xyz_m=scale_xyz_m, scale_rot_rad=scale_rot_rad
+                kin, t, q_cur, subtask, scale_xyz_m=scale_xyz_m, scale_rot_rad=scale_rot_rad, ultra_mode=ultra_mode,
             )
             if dart_sigma > 0.0 and step_i < max_steps - 60:
                 exec_act6 = np.clip(exp_act6 + rng.normal(0.0, dart_sigma, size=6).astype(np.float32), -1.0, 1.0)
@@ -410,11 +459,23 @@ def _worker_collect_demo(job: tuple) -> dict:
                 fq_vel = fq_min - prev_fq_min
                 fq_slam = (fq_vel < -0.0005) and ((fq_min + fq_vel) < 0.00010)
                 prev_fq_min = fq_min
-                cmd, q_tgt, _ = step_tool_frame_action(
-                    kin, t, qc, q_tgt, 0.5 * dq, tau_entry, fq_m, fq_slam,
-                    q_clamp_rad=q_clamp_rad, enable_admittance=is_p4, admittance_force_n=5.5,
-                    fq_min_thr=0.00010 if is_p4 else 0.00014,
-                )
+                if ultra_mode:
+                    p_now, _ = kin.fk(qc)
+                    z_rel_now = float(p_now[2] - z_table_ref) if z_table_ref is not None else 0.02
+                    cmd, q_tgt, _ = step_tool_frame_action(
+                        kin, t, qc, q_tgt, 0.5 * dq, tau_entry, fq_m, fq_slam,
+                        q_clamp_rad=q_clamp_rad, enable_admittance=True, admittance_force_n=5.5,
+                        fq_min_thr=0.00010 if is_p4 else 0.00014,
+                        tau_g_entry=tau_g_entry, wrench_damping=0.04,
+                        above_rim=(z_rel_now > rim_z_thr), above_rim_admittance_n=2.8,
+                        directional_admittance=True, enable_tactile_x_relief=True,
+                    )
+                else:
+                    cmd, q_tgt, _ = step_tool_frame_action(
+                        kin, t, qc, q_tgt, 0.5 * dq, tau_entry, fq_m, fq_slam,
+                        q_clamp_rad=q_clamp_rad, enable_admittance=is_p4, admittance_force_n=5.5,
+                        fq_min_thr=0.00010 if is_p4 else 0.00014,
+                    )
                 res = env.step(cmd)
                 last_cmd_q7 = cmd[:7].astype(np.float64).copy()
                 qc2 = t.d.qpos[_ARM_DOF_SLICE].copy()
@@ -431,8 +492,10 @@ def _worker_collect_demo(job: tuple) -> dict:
                         break
                 else:
                     tip_h, _ = t.object_pose()
-                    hxy_h = float(np.linalg.norm((tip_h - t.initial_tip)[:2]) * 1000.0)
-                    dz_h = float(abs(tip_h[2] - t.initial_tip[2]) * 1000.0)
+                    delta_h = tip_h - t.initial_tip
+                    dz_ax = float(np.dot(delta_h, H_z))
+                    hxy_h = float(np.linalg.norm(delta_h - dz_ax * H_z) * 1000.0)
+                    dz_h = float(abs(dz_ax) * 1000.0)
                     fq_s = float(np.sum(t.d.qpos[t.fq] - t.finger_lower))
                     if hxy_h < 2.0 and dz_h < 2.2 and fq_s >= 0.00105:
                         p7_hold += 1
@@ -466,7 +529,8 @@ def _worker_collect_demo(job: tuple) -> dict:
             raw14_n = _fast_raw14(t)
             nw = render_wrist_hires_128(t)
             np_f = extract_se2_tool_proprio(
-                kin, t, raw14_n, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, exec_act6
+                kin, t, raw14_n, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, exec_act6,
+                z_table_ref=z_table_ref,
             )
             ng_f = compute_tool_frame_geom6(kin, t, raw14_n[6:13], subtask)
             done_f = 1.0 if (success or safety_stop) else 0.0
@@ -510,6 +574,7 @@ def rollout_online_or_eval(
     eval_jitter: bool,
     rng: np.random.Generator,
     tmp_dir: Path,
+    ultra_mode: bool = False,
 ) -> tuple[list[dict], dict]:
     sc = item["scene"] if "scene" in item and isinstance(item["scene"], dict) else item
     seed = int(sc["seed"])
@@ -520,19 +585,30 @@ def rollout_online_or_eval(
     env = PolicyExecutor(Path(sc["scene"]), run_dir, seed, brightness=br, render=False)
     actor.eval()
     is_p4 = (subtask == "p4_insert")
+    rim_z_thr = 0.0055 if is_p4 else 0.0040
     trs = []
     try:
         env.reset(snapshot=snap_path)
         t = env._task
         kin = RobotOnlyKinematics(t)
         if apply_perturb:
-            ok_p = apply_wide_handoff_perturbation(env, kin, subtask, rng, eval_jitter=eval_jitter)
+            ok_p = apply_wide_handoff_perturbation(
+                env, kin, subtask, rng, eval_jitter=eval_jitter, ultra_mode=ultra_mode
+            )
             if not ok_p:
                 env.reset(snapshot=snap_path)
 
         q0 = t.d.qpos[_ARM_DOF_SLICE].copy()
         tcp_entry, R_entry = kin.fk(q0)
         tau_entry = np.asarray(t.d.actuator_force[_ARM_ACT_SLICE], dtype=np.float64).copy()
+        tau_g_entry = kin.gravity_torque(q0) if ultra_mode else None
+        z_table_ref = (
+            _infer_local_table_z(t, item, subtask)
+            + (0.0 if deterministic else float(np.clip(rng.normal(0.0, 0.0008), -0.0020, 0.0020)))
+            if ultra_mode
+            else None
+        )
+        H_z = -t.initial_rotation[:, 2]
         q_tgt = q0.copy()
         last_cmd_q7 = q0.copy()
         q_hist = [q0.copy()] * 5
@@ -557,7 +633,8 @@ def rollout_online_or_eval(
             q_cur = raw14[6:13].copy()
             w_crop = render_wrist_hires_128(t)
             p_feat = extract_se2_tool_proprio(
-                kin, t, raw14, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, prev_act6
+                kin, t, raw14, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, prev_act6,
+                z_table_ref=z_table_ref,
             )
             g_feat = compute_tool_frame_geom6(kin, t, q_cur, subtask)
 
@@ -567,7 +644,7 @@ def rollout_online_or_eval(
             is_exp = False
             if takeover:
                 act6 = compute_tool_frame_expert_act6(
-                    kin, t, q_cur, subtask, scale_xyz_m=scale_xyz_m, scale_rot_rad=scale_rot_rad
+                    kin, t, q_cur, subtask, scale_xyz_m=scale_xyz_m, scale_rot_rad=scale_rot_rad, ultra_mode=ultra_mode
                 )
                 is_exp = True
                 expert_steps += 1
@@ -595,11 +672,23 @@ def rollout_online_or_eval(
                 fq_vel = fq_min - prev_fq_min
                 fq_slam = (fq_vel < -0.0005) and ((fq_min + fq_vel) < 0.00010)
                 prev_fq_min = fq_min
-                cmd, q_tgt, _ = step_tool_frame_action(
-                    kin, t, qc, q_tgt, 0.5 * dq, tau_entry, fq_m, fq_slam,
-                    q_clamp_rad=q_clamp_rad, enable_admittance=is_p4, admittance_force_n=5.5,
-                    fq_min_thr=0.00010 if is_p4 else 0.00014,
-                )
+                if ultra_mode:
+                    p_now, _ = kin.fk(qc)
+                    z_rel_now = float(p_now[2] - z_table_ref) if z_table_ref is not None else 0.02
+                    cmd, q_tgt, _ = step_tool_frame_action(
+                        kin, t, qc, q_tgt, 0.5 * dq, tau_entry, fq_m, fq_slam,
+                        q_clamp_rad=q_clamp_rad, enable_admittance=True, admittance_force_n=5.5,
+                        fq_min_thr=0.00010 if is_p4 else 0.00014,
+                        tau_g_entry=tau_g_entry, wrench_damping=0.04,
+                        above_rim=(z_rel_now > rim_z_thr), above_rim_admittance_n=2.8,
+                        directional_admittance=True, enable_tactile_x_relief=True,
+                    )
+                else:
+                    cmd, q_tgt, _ = step_tool_frame_action(
+                        kin, t, qc, q_tgt, 0.5 * dq, tau_entry, fq_m, fq_slam,
+                        q_clamp_rad=q_clamp_rad, enable_admittance=is_p4, admittance_force_n=5.5,
+                        fq_min_thr=0.00010 if is_p4 else 0.00014,
+                    )
                 res = env.step(cmd)
                 last_cmd_q7 = cmd[:7].astype(np.float64).copy()
                 step_done += 1
@@ -619,8 +708,10 @@ def rollout_online_or_eval(
                         break
                 else:
                     tip_h, _ = t.object_pose()
-                    hxy_h = float(np.linalg.norm((tip_h - t.initial_tip)[:2]) * 1000.0)
-                    dz_h = float(abs(tip_h[2] - t.initial_tip[2]) * 1000.0)
+                    delta_h = tip_h - t.initial_tip
+                    dz_ax = float(np.dot(delta_h, H_z))
+                    hxy_h = float(np.linalg.norm(delta_h - dz_ax * H_z) * 1000.0)
+                    dz_h = float(abs(dz_ax) * 1000.0)
                     best_prog = min(best_prog, dz_h)
                     fq_s = float(np.sum(t.d.qpos[t.fq] - t.finger_lower))
                     if hxy_h < 2.0 and dz_h < 2.2 and fq_s >= 0.00105:
@@ -655,7 +746,8 @@ def rollout_online_or_eval(
                 raw14_n = _fast_raw14(t)
                 nw = render_wrist_hires_128(t)
                 np_f = extract_se2_tool_proprio(
-                    kin, t, raw14_n, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, act6
+                    kin, t, raw14_n, last_cmd_q7, q_hist[0], tcp_entry, R_entry, tau_entry, stall_steps, act6,
+                    z_table_ref=z_table_ref,
                 )
                 ng_f = compute_tool_frame_geom6(kin, t, raw14_n[6:13], subtask)
                 trs.append(dict(
@@ -736,12 +828,19 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--subtask", choices=("p4_insert", "p7_holder"), required=True)
     ap.add_argument("--train-json", default="/mlplatform/jy/wide_se2_train/train_wide_400.json")
+    ap.add_argument("--extra-train-json", default="")
     ap.add_argument("--dev-val-json", default="/mlplatform/jy/wide_se2_train/dev_val_snaps.json")
+    ap.add_argument("--extra-dev-val-json", default="")
+    ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--ultra-mode", action="store_true")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--export-pt", required=True)
     ap.add_argument("--egl-gpu", type=int, required=True)
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--pretrain-steps", type=int, default=7500)
+    ap.add_argument("--pretrain-lr", type=float, default=4e-4)
+    ap.add_argument("--online-lr-start", type=float, default=1.5e-4)
+    ap.add_argument("--online-lr-end", type=float, default=4e-5)
     ap.add_argument("--rounds", type=int, default=14)
     ap.add_argument("--eps-per-round", type=int, default=24)
     ap.add_argument("--updates-per-round", type=int, default=450)
@@ -751,6 +850,7 @@ def main() -> None:
     ap.add_argument("--scale-rot-rad", type=float, default=0.022)
     ap.add_argument("--q-clamp-rad", type=float, default=0.020)
     ap.add_argument("--max-dq-rad", type=float, default=0.025)
+    ap.add_argument("--q-w-max", type=float, default=-1.0)
     ap.add_argument("--seed", type=int, default=202)
     args = ap.parse_args()
 
@@ -765,22 +865,36 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
     torch.manual_seed(args.seed)
 
-    train_items = json.loads(Path(args.train_json).read_text())
+    base_train_items = json.loads(Path(args.train_json).read_text())
+    extra_train_items = json.loads(Path(args.extra_train_json).read_text()) if args.extra_train_json else []
+    train_items = base_train_items + extra_train_items
     dev_val_items = json.loads(Path(args.dev_val_json).read_text())
+    extra_dev_val_items = json.loads(Path(args.extra_dev_val_json).read_text()) if args.extra_dev_val_json else []
     tr_seeds = {int(x["seed"]) for x in train_items}
     dv_seeds = {int(x["scene"]["seed"]) for x in dev_val_items}
-    assert tr_seeds.isdisjoint(dv_seeds), "TRAIN/DEV SEED LEAKAGE!"
-    assert all(850000 <= s < 860000 for s in tr_seeds), "Train seeds outside [850000, 860000)!"
+    edv_seeds = {int(x["scene"]["seed"]) for x in extra_dev_val_items}
+    assert tr_seeds.isdisjoint(dv_seeds | edv_seeds), "TRAIN/DEV SEED LEAKAGE!"
+    assert all(850000 <= s < 865000 for s in tr_seeds), "Train seeds outside [850000, 865000)!"
     assert all(810000 <= s < 820000 for s in dv_seeds), "Dev val seeds outside [810000, 820000)!"
-    print(f"[INIT {args.subtask}] train={len(train_items)} dev_val={len(dev_val_items)} egl_gpu={args.egl_gpu}", flush=True)
+    assert all(869000 <= s < 870000 for s in edv_seeds), "Extra dev val seeds outside [869000, 870000)!"
+    print(
+        f"[INIT {args.subtask}] base_train={len(base_train_items)} extra_train={len(extra_train_items)} "
+        f"dev_val={len(dev_val_items)} extra_dev_val={len(extra_dev_val_items)} ultra={args.ultra_mode} "
+        f"init_ckpt={bool(args.init_ckpt)} egl_gpu={args.egl_gpu}",
+        flush=True,
+    )
 
     scale_xyz_m = args.scale_xyz_mm * 1e-3
     dart_sig = 0.16 if args.subtask == "p4_insert" else 0.14
     jobs = []
     for idx_it, it in enumerate(train_items):
-        jobs.append((len(jobs), it, args.subtask, True, 0.0, args.max_steps, scale_xyz_m, args.scale_rot_rad, args.q_clamp_rad, 100, str(tmp_dir), args.egl_gpu))
-        if idx_it % 2 == 0:
-            jobs.append((len(jobs), it, args.subtask, True, dart_sig, args.max_steps, scale_xyz_m, args.scale_rot_rad, args.q_clamp_rad, 200, str(tmp_dir), args.egl_gpu))
+        is_ultra_item = int(it["seed"]) >= 860000
+        jobs.append((len(jobs), it, args.subtask, True, 0.0, args.max_steps, scale_xyz_m, args.scale_rot_rad, args.q_clamp_rad, 100, str(tmp_dir), args.egl_gpu, args.ultra_mode))
+        if is_ultra_item or (idx_it % 2 == 0):
+            jobs.append((len(jobs), it, args.subtask, True, dart_sig, args.max_steps, scale_xyz_m, args.scale_rot_rad, args.q_clamp_rad, 200, str(tmp_dir), args.egl_gpu, args.ultra_mode))
+        if is_ultra_item and str(it.get("tier", "")).endswith(("tilt", "yaw_combo")):
+            # Extra clean/perturbed coverage on extreme tilt and yaw+combo scenes
+            jobs.append((len(jobs), it, args.subtask, True, 0.5 * dart_sig, args.max_steps, scale_xyz_m, args.scale_rot_rad, args.q_clamp_rad, 300, str(tmp_dir), args.egl_gpu, args.ultra_mode))
     print(f"[COLLECT {args.subtask}] Running {len(jobs)} DART+clean expert rollouts on {args.workers} EGL workers (GPU {args.egl_gpu})...", flush=True)
     ctx = mp.get_context("spawn")
     all_demo_trs = []
@@ -794,13 +908,17 @@ def main() -> None:
                 all_demo_trs.extend(res["trs"])
             if res["safety"]:
                 n_saf += 1
-            if k % 160 == 0 or k == len(jobs):
+            if k % 200 == 0 or k == len(jobs):
                 print(f"  [SIM {k}/{len(jobs)}] ok={n_ok}/{k} ({n_ok/k*100:.1f}%) saf={n_saf} trs={len(all_demo_trs)} elapsed={time.time()-t0:.1f}s", flush=True)
     demo_buf = DemoBuffer(all_demo_trs)
     del all_demo_trs
     print(f"[BUFFER {args.subtask}] size={demo_buf.size} succ_trs={len(demo_buf.succ_idx)} elapsed={time.time()-t0:.1f}s", flush=True)
 
     actor = WristSE2Actor(proprio_dim=SE2_PROPRIO_DIM, wrist_dim=128, proprio_embed_dim=64, hidden_dim=256, num_kp=48).to(device)
+    if args.init_ckpt:
+        ck0 = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        actor.load_state_dict(ck0["actor"], strict=True)
+        print(f"[WARMSTART {args.subtask}] Loaded init actor weights from {args.init_ckpt}", flush=True)
     target_actor = copy.deepcopy(actor).eval().to(device)
     critic = SE2TwinCritic().to(device)
     target_critic = copy.deepcopy(critic).eval().to(device)
@@ -809,19 +927,23 @@ def main() -> None:
     n_params = sum(p.numel() for p in actor.parameters())
     print(f"[MODEL {args.subtask}] WristSE2Actor params = {n_params:,}", flush=True)
 
-    actor_opt = torch.optim.AdamW(actor.parameters(), lr=4e-4, weight_decay=1e-4)
+    actor_opt = torch.optim.AdamW(actor.parameters(), lr=args.pretrain_lr, weight_decay=1e-4)
     critic_opt = torch.optim.AdamW(critic.parameters(), lr=4e-4, weight_decay=1e-4)
 
     is_p4 = (args.subtask == "p4_insert")
     aux_w = 2.0 if is_p4 else 1.4
     prop_drop = 0.10 if is_p4 else 0.15
     pa_drop = 0.25 if is_p4 else 0.45
-    q_w_max = 0.035 if is_p4 else 0.030
-    w_g_vec = torch.tensor([4.0, 4.0, 1.0, 4.0, 4.0, 2.0], device=device) if (not is_p4) else torch.ones(6, device=device)
+    q_w_max = float(args.q_w_max) if args.q_w_max >= 0.0 else (0.035 if is_p4 else 0.030)
+    w_g_vec = (
+        torch.tensor([4.0, 4.0, 1.0, 4.0, 4.0, 2.0], device=device)
+        if ((not is_p4) or args.ultra_mode)
+        else torch.ones(6, device=device)
+    )
 
     all_on: list[dict] = []
     succ_on: list[dict] = []
-    max_on = 40000
+    max_on = 50000 if args.ultra_mode else 40000
     total_upd = 0
     upd_since_gate = 0
     gate_open = False
@@ -854,8 +976,8 @@ def main() -> None:
         bc_v = aux_v = q_v = c_v = 0.0
         for _ in range(n_steps):
             b = sample_batch(args.batch_size)
-            p_actor = aug_proprio_batch(b["p"])
-            np_actor = aug_proprio_batch(b["np_"])
+            p_actor = aug_proprio_batch(b["p"], ultra_mode=args.ultra_mode)
+            np_actor = aug_proprio_batch(b["np_"], ultra_mode=args.ultra_mode)
             with torch.no_grad():
                 na = target_actor(b["nw"], np_actor)
                 na = torch.clamp(na + torch.clamp(torch.randn_like(na) * 0.05, -0.12, 0.12), -1.0, 1.0)
@@ -922,16 +1044,18 @@ def main() -> None:
                     tp.data.lerp_(sp.data, 0.005)
         return dict(c_loss=round(c_v, 4), bc_h=round(bc_v, 4), aux_g=round(aux_v, 4), q_pi=round(q_v, 3), gate=gate_open)
 
-    def eval_dev(tag: str, eval_act: WristSE2Actor, *, jitter: bool = False) -> tuple[float, int, float, dict]:
+    def eval_dev(
+        tag: str, eval_act: WristSE2Actor, items: list[dict], *, jitter: bool = False
+    ) -> tuple[float, int, float, dict]:
         erng = np.random.default_rng(20261128)
         reps = []
-        for it in dev_val_items:
+        for it in items:
             _, r = rollout_online_or_eval(
                 it, eval_act, device,
                 subtask=args.subtask, max_steps=args.max_steps,
                 scale_xyz_m=scale_xyz_m, scale_rot_rad=args.scale_rot_rad, q_clamp_rad=args.q_clamp_rad,
                 deterministic=True, explore_sigma=0.0, allow_takeover=False, trig_range=(9999, 10000),
-                apply_perturb=jitter, eval_jitter=jitter, rng=erng, tmp_dir=tmp_dir,
+                apply_perturb=jitter, eval_jitter=jitter, rng=erng, tmp_dir=tmp_dir, ultra_mode=args.ultra_mode,
             )
             assert r["expert_steps"] == 0
             reps.append(r)
@@ -941,7 +1065,7 @@ def main() -> None:
         avg_p = float(np.mean([r["prog"] for r in reps]))
         by_t = {}
         for r in reps:
-            tname = r["tier"][:5]
+            tname = r["tier"][:6]
             by_t.setdefault(tname, [0, 0])
             by_t[tname][0] += int(r["success"])
             by_t[tname][1] += 1
@@ -949,7 +1073,21 @@ def main() -> None:
         print(f"[DEV {tag}] {args.subtask}: {nok}/{len(reps)} ({rate*100:.1f}%) saf={nsaf} prog={avg_p:.2f} | {t_str}", flush=True)
         return rate, nsaf, avg_p, dict(tag=tag, ok=nok, total=len(reps), rate=round(rate, 4), saf=nsaf, prog=round(avg_p, 2), by_tier=by_t, reps=reps)
 
-    def make_ckpt_payload(act_mod: WristSE2Actor, val_clean: float, val_jit: float, rd: int, src: str) -> dict:
+    def eval_combined(tag: str, eval_act: WristSE2Actor) -> tuple[tuple[float, int, float], float, float, float]:
+        rc, sc_, pc, _ = eval_dev(f"{tag}_flat_clean", eval_act, dev_val_items, jitter=False)
+        rj, sj, pj, _ = eval_dev(f"{tag}_flat_jit", eval_act, dev_val_items, jitter=True)
+        flat_r = 0.5 * (rc + rj)
+        if extra_dev_val_items:
+            ruc, suc, puc, _ = eval_dev(f"{tag}_ultra_clean", eval_act, extra_dev_val_items, jitter=False)
+            ruj, suj, puj, _ = eval_dev(f"{tag}_ultra_jit", eval_act, extra_dev_val_items, jitter=True)
+            ultra_r = 0.5 * (ruc + ruj)
+            comb_r = 0.35 * flat_r + 0.65 * ultra_r
+            tot_saf = sc_ + sj + suc + suj
+            comb_p = 0.35 * 0.5 * (pc + pj) + 0.65 * 0.5 * (puc + puj)
+            return (comb_r, -tot_saf, comb_p), flat_r, ultra_r, ruj
+        return (flat_r, -(sc_ + sj), 0.5 * (pc + pj)), rc, rj, rj
+
+    def make_ckpt_payload(act_mod: WristSE2Actor, val_clean: float, val_jit: float, rd: int, src: str, ultra_r: float = 0.0) -> dict:
         return dict(
             arch_version="wide_se2_wrist_v1",
             subtask=args.subtask,
@@ -970,6 +1108,7 @@ def main() -> None:
             ),
             val_clean=round(val_clean, 4),
             val_jit=round(val_jit, 4),
+            val_ultra=round(ultra_r, 4),
             eff_rate=round(0.5 * (val_clean + val_jit), 4),
             round=int(rd),
             val_src=src,
@@ -981,38 +1120,50 @@ def main() -> None:
         pm = run_updates(nst, allow_q=False)
         print(f"  [PRE {blk+nst}/{args.pretrain_steps}] elapsed={time.time()-t0:.1f}s {pm}", flush=True)
 
-    r_cl, s_cl, p_cl, _ = eval_dev("rd00_clean", actor, jitter=False)
-    r_jt, s_jt, p_jt, _ = eval_dev("rd00_jit2mm", actor, jitter=True)
-    best_score = (0.5 * (r_cl + r_jt), -(s_cl + s_jt), 0.5 * (p_cl + p_jt))
+    best_score, v1, v2, _ = eval_combined("rd00", actor)
     best_path = out_dir / "best_wide_se2.pt"
-    torch.save(make_ckpt_payload(actor, r_cl, r_jt, 0, "actor"), best_path)
+    torch.save(make_ckpt_payload(actor, v1, v2, 0, "actor", ultra_r=v2 if extra_dev_val_items else 0.0), best_path)
 
+    hard_pool: list[dict] = []
     for rd in range(1, args.rounds + 1):
         frac = float(rd - 1) / max(1.0, float(args.rounds - 1))
-        lr_now = 4e-5 + 0.5 * (1.5e-4 - 4e-5) * (1.0 + float(np.cos(np.pi * frac)))
+        lr_now = args.online_lr_end + 0.5 * (args.online_lr_start - args.online_lr_end) * (1.0 + float(np.cos(np.pi * frac)))
         for pg in actor_opt.param_groups:
             pg["lr"] = lr_now
         sigma = max(0.03, 0.10 * (0.90 ** (rd - 1)))
-        tk_prob = max(0.20, 0.50 * (0.90 ** (rd - 1)))
+        tk_prob = max(0.25, 0.55 * (0.90 ** (rd - 1)))
         n_ao = n_an = n_eo = n_en = n_sf = 0
+        next_hard: list[dict] = []
         for _ in range(args.eps_per_round):
-            it = train_items[int(rng.integers(0, len(train_items)))]
+            if extra_train_items:
+                u_roll = rng.random()
+                if hard_pool and u_roll < 0.30:
+                    it = hard_pool[int(rng.integers(0, len(hard_pool)))]
+                elif u_roll < 0.80:
+                    it = extra_train_items[int(rng.integers(0, len(extra_train_items)))]
+                else:
+                    it = base_train_items[int(rng.integers(0, len(base_train_items)))]
+            else:
+                it = train_items[int(rng.integers(0, len(train_items)))]
             use_tk = bool(rng.random() < tk_prob)
             trs, rep = rollout_online_or_eval(
                 it, actor, device,
                 subtask=args.subtask, max_steps=args.max_steps,
                 scale_xyz_m=scale_xyz_m, scale_rot_rad=args.scale_rot_rad, q_clamp_rad=args.q_clamp_rad,
                 deterministic=False, explore_sigma=sigma, allow_takeover=use_tk, trig_range=(55, 115),
-                apply_perturb=True, eval_jitter=False, rng=rng, tmp_dir=tmp_dir,
+                apply_perturb=True, eval_jitter=False, rng=rng, tmp_dir=tmp_dir, ultra_mode=args.ultra_mode,
             )
             all_on.extend(trs)
             if rep["success"]:
                 succ_on.extend(trs)
+            else:
+                next_hard.append(it)
             if rep["expert_steps"] > 0:
                 n_en += 1; n_eo += int(rep["success"])
             else:
                 n_an += 1; n_ao += int(rep["success"])
             n_sf += int(rep["safety_stop"])
+        hard_pool = (hard_pool[-32:] + next_hard)[-48:]
         if len(all_on) > max_on:
             all_on = all_on[-max_on:]
         if len(succ_on) > max_on // 2:
@@ -1034,23 +1185,21 @@ def main() -> None:
             gap = float(qv[okm].mean() - qv[~okm].mean()) if okm.any() and (~okm).any() else 0.0
             if np.isfinite(sp) and sp >= 0.45 and gap >= 0.6:
                 gate_open = True
-        print(f"[RD {rd:02d} {args.subtask}] t={time.time()-t0:.0f}s auto={n_ao}/{n_an} exp={n_eo}/{n_en} saf={n_sf} {upd}", flush=True)
+        print(f"[RD {rd:02d} {args.subtask}] t={time.time()-t0:.0f}s auto={n_ao}/{n_an} exp={n_eo}/{n_en} saf={n_sf} hard={len(hard_pool)} {upd}", flush=True)
 
         if rd % 2 == 0 or rd == args.rounds:
             for src_nm, act_cand in [("actor", actor), ("ema", target_actor)]:
-                rc, sc_, pc, _ = eval_dev(f"rd{rd:02d}_{src_nm}_clean", act_cand, jitter=False)
-                rj, sj, pj, _ = eval_dev(f"rd{rd:02d}_{src_nm}_jit2mm", act_cand, jitter=True)
-                score = (0.5 * (rc + rj), -(sc_ + sj), 0.5 * (pc + pj))
+                score, cv1, cv2, _ = eval_combined(f"rd{rd:02d}_{src_nm}", act_cand)
                 if score >= best_score:
                     best_score = score
-                    torch.save(make_ckpt_payload(act_cand, rc, rj, rd, src_nm), best_path)
-                    print(f"  *** NEW BEST {args.subtask}: clean={rc*100:.1f}% jit2mm={rj*100:.1f}% saf={sc_+sj} ({src_nm} rd{rd}) ***", flush=True)
+                    torch.save(make_ckpt_payload(act_cand, cv1, cv2, rd, src_nm, ultra_r=cv2 if extra_dev_val_items else 0.0), best_path)
+                    print(f"  *** NEW BEST {args.subtask}: score={score[0]*100:.2f}% saf={-score[1]} flat={cv1*100:.1f}% ultra={cv2*100:.1f}% ({src_nm} rd{rd}) ***", flush=True)
 
     exp_p = Path(args.export_pt)
     exp_p.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(best_path, exp_p)
     best_ck = torch.load(exp_p, map_location="cpu", weights_only=False)
-    print(f"[DONE {args.subtask}] Exported {exp_p} (clean={best_ck['val_clean']*100:.1f}%, jit2mm={best_ck['val_jit']*100:.1f}%, rd={best_ck['round']}, src={best_ck['val_src']}) in {time.time()-t0:.1f}s!", flush=True)
+    print(f"[DONE {args.subtask}] Exported {exp_p} (flat={best_ck['val_clean']*100:.1f}%, ultra/jit={best_ck['val_jit']*100:.1f}%, rd={best_ck['round']}, src={best_ck['val_src']}) in {time.time()-t0:.1f}s!", flush=True)
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

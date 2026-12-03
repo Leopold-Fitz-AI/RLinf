@@ -1013,14 +1013,15 @@ def test_p7_switcher_grasp_mem_xy_guard_and_probe_schedule() -> None:
     sw_empty.step_update(0, _make_raw((grasp_xy[0], grasp_xy[1], z_tbl - 0.0025), grip=0.95), fq_empty, q_home)
     assert sw_empty.tcp_grasp_mem is None, "Expected empty-grasp abort to clear stale tcp_grasp_mem"
 
-    # 4) P7 primary schedule must match P4 for r<=9, sweep +-2.75/+-3.30 mm Y before X probes,
-    #    and keep all primary + extended probes strictly well inside the 22 mm holder slot pitch.
+    # 4) P4 and P7 primary schedules must share the same Y-slip-first sweep through +-3.30 mm Y
+    #    before +-0.45 mm X probes, keeping all primary + extended probes strictly within safe bounds.
     p4_offs = WristSE2LocalSkill._RIM_SEARCH_OFFSETS_XY_M
     p7_prim = WristSE2LocalSkill._P7_PRIMARY_OFFSETS_XY_M
     p7_ext = WristSE2LocalSkill._P7_EXTENDED_OFFSETS_XY_M
-    assert p7_prim[:9] == p4_offs[:9], "P7 primary r<=9 must stay bit-exact with P4"
-    assert (0.0, 0.00275) in p7_prim[9:13] and (0.0, -0.00275) in p7_prim[9:13]
-    assert (0.0, 0.00330) in p7_prim[9:13] and (0.0, -0.00330) in p7_prim[9:13]
+    assert p7_prim[:13] == p4_offs[:13], "P4 and P7 primary r<=13 Y-slip sweep must stay unified"
+    assert len(p4_offs) == 31, f"Expected 31 P4 probes, got {len(p4_offs)}"
+    assert (0.0, 0.00275) in p4_offs[9:13] and (0.0, -0.00275) in p4_offs[9:13]
+    assert (0.0, 0.00330) in p4_offs[9:13] and (0.0, -0.00330) in p4_offs[9:13]
     for ox, oy in p7_prim + p7_ext:
         assert abs(ox) <= 0.0014 and abs(oy) <= 0.0040, f"Probe offset ({ox}, {oy}) exceeds safe slot radius"
 
@@ -1103,6 +1104,55 @@ def test_p4_bore_creep_and_exhausted_retry_safe_hold() -> None:
     cmd_safe = sk_p7.compute_action(7, 2000, obs, _DummyTask(), fq_hold, False, z_table_ref=z_tbl)
     assert float(cmd_safe[2]) > 0.0, f"Expected safe upward lift when unverified P7 retries exhausted, got dq_z={cmd_safe[2]}"
     assert float(cmd_safe[7]) >= 0.95, f"Expected plug retained in safe hold, got grip={cmd_safe[7]}"
+
+    # 3) _update_free_drop must tolerate a small compliant 0.9 mm mid-bore oscillation without
+    #    wiping _drop_start_z (preventing unverified-guard deadlock deep in tilted bores), while
+    #    still resetting on a genuine >1.8 mm retraction or >=2.2 N contact spike.
+    sk_fd = WristSE2LocalSkill(kin_bore, actor, cfg, torch.device("cpu"), subtask="p4_insert")
+    w0 = np.zeros(6, dtype=np.float64)
+    for zr in (0.0105, 0.0080, 0.0062, 0.0071, 0.0045):
+        sk_fd._update_free_drop(zr, w0, 0.5)
+    assert sk_fd.free_drop_verified, "Expected 0.9 mm compliant oscillation not to reset free_drop_verified"
+
+    sk_fd2 = WristSE2LocalSkill(kin_bore, actor, cfg, torch.device("cpu"), subtask="p4_insert")
+    for zr in (0.0105, 0.0065, 0.0092, 0.0050):
+        sk_fd2._update_free_drop(zr, w0, 0.5)
+    assert not sk_fd2.free_drop_verified, "Expected 2.7 mm retraction to reset free_drop tracking"
+
+    # 4) P7 verified-slot anti-escape clamp must prevent upward pullback at z_rel=+3.5 mm (f<2.5 N).
+    class _PullbackActor(torch.nn.Module):
+        def forward(self, img: torch.Tensor, proprio: torch.Tensor) -> torch.Tensor:
+            del img, proprio
+            return torch.tensor([[0.0, 0.0, -0.8, 0.0, 0.0, 0.0]], dtype=torch.float32)
+
+    class _DummyTaskWithCam(_DummyTask):
+        class _D2(_DummyTask._D):
+            qpos = np.zeros(40, dtype=np.float64)
+
+        class _StubRend:
+            def update_scene(self, d, camera: str = "", scene_option=None) -> None:
+                del d, camera, scene_option
+
+            def render(self) -> np.ndarray:
+                return np.zeros((640, 640, 3), dtype=np.uint8)
+
+        d = _D2()
+        fq = [0, 1]
+        finger_lower = np.zeros(2, dtype=np.float64)
+        brightness = 1.0
+        _wide_hires_wrist_renderer = _StubRend()
+        _wide_hires_wrist_opt = None
+
+    kin_mid_slot = _DummyKin(z_tbl + 0.0035)
+    sk_p7_mid = WristSE2LocalSkill(
+        kin_mid_slot, _PullbackActor().eval(), cfg, torch.device("cpu"), subtask="p7_holder"
+    )
+    sk_p7_mid.reset_phase(7, obs, _DummyTaskWithCam(), z_table_ref=z_tbl)
+    sk_p7_mid.free_drop_verified = True
+    sk_p7_mid.compute_action(7, 50, obs, _DummyTaskWithCam(), fq_hold, False, z_table_ref=z_tbl)
+    assert float(sk_p7_mid._prev_act6[2]) >= 0.20, (
+        f"Expected P7 mid-slot anti-escape clamp >= 0.20, got {sk_p7_mid._prev_act6[2]:.3f}"
+    )
 
 
 if __name__ == "__main__":

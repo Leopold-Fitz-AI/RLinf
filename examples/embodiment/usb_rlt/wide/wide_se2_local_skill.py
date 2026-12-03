@@ -599,8 +599,9 @@ def load_wrist_se2_actor(ckpt_path: str | Path, device: torch.device) -> tuple[W
 class WristSE2LocalSkill:
     """Closed-loop deployment controller wrapping a trained ``WristSE2Actor`` for P4 or P7."""
 
-    # Y-first Nyquist-dense probes (re-center at anchor first, then 0.55 mm Y / 0.45 mm X,
-    # |off_y| <= 2.2 mm, |off_x| <= 0.9 mm).
+    # Y-first Nyquist-dense probes unified with P7: re-center at anchor first, sweep X=0 Y-slip
+    # out to +-3.30 mm before probing +-0.45 mm X so in-hand Y-slip on tilted sockets is caught
+    # early before cumulative rim bumps push the plug further sideways.
     _RIM_SEARCH_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
         (0.00000, 0.00000),
         (0.00000, 0.00055),
@@ -611,6 +612,10 @@ class WristSE2LocalSkill:
         (0.00000, -0.00165),
         (0.00000, 0.00220),
         (0.00000, -0.00220),
+        (0.00000, 0.00275),
+        (0.00000, -0.00275),
+        (0.00000, 0.00330),
+        (0.00000, -0.00330),
         (0.00045, 0.00000),
         (-0.00045, 0.00000),
         (0.00045, 0.00055),
@@ -625,9 +630,13 @@ class WristSE2LocalSkill:
         (-0.00045, 0.00165),
         (0.00045, -0.00165),
         (-0.00045, -0.00165),
+        (0.00045, 0.00220),
+        (-0.00045, 0.00220),
+        (0.00045, -0.00220),
+        (-0.00045, -0.00220),
     )
-    # P7 primary probes: identical to _RIM_SEARCH_OFFSETS_XY_M[0:9] for r<=9, then finishes the
-    # X=0 in-hand Y-slip sweep (±2.75, ±3.30 mm) before probing ±0.45 mm X (same 23-probe budget).
+    # P7 primary probes: identical to _RIM_SEARCH_OFFSETS_XY_M[0:15] (finishes X=0 Y-slip sweep
+    # through +-3.85 mm before probing +-0.45 mm X, catching tilted P4->P7 slip before wall hits).
     _P7_PRIMARY_OFFSETS_XY_M: tuple[tuple[float, float], ...] = (
         (0.00000, 0.00000),
         (0.00000, 0.00055),
@@ -642,6 +651,8 @@ class WristSE2LocalSkill:
         (0.00000, -0.00275),
         (0.00000, 0.00330),
         (0.00000, -0.00330),
+        (0.00000, 0.00385),
+        (0.00000, -0.00385),
         (0.00045, 0.00000),
         (-0.00045, 0.00000),
         (0.00045, 0.00055),
@@ -727,7 +738,7 @@ class WristSE2LocalSkill:
         subtask: str = "p4_insert",
         enable_p4_unjam: bool = True,
         unjam_trigger_steps: int = 180,
-        max_unjam_retries: int = 23,
+        max_unjam_retries: int = 33,
     ) -> None:
         self.kin = kin
         self.actor = actor.eval()
@@ -817,7 +828,7 @@ class WristSE2LocalSkill:
     def _update_free_drop(self, z_rel: float, wrench_tool: np.ndarray, f_damped: float) -> None:
         if self.free_drop_verified:
             return
-        rim_z_thr = 0.0055 if self.subtask == "p4_insert" else 0.0040
+        rim_z_thr = 0.0055
         if -0.0055 <= z_rel <= 0.0110 and f_damped < 2.2:
             fz_up = float(-wrench_tool[2])
             if self._drop_start_z is None or self._drop_min_z is None:
@@ -825,12 +836,15 @@ class WristSE2LocalSkill:
                 self._drop_min_z = z_rel
                 if f_damped < 1.6:
                     self._fz_free_samples = [fz_up]
-            elif z_rel <= self._drop_min_z + 0.0004:
+            elif z_rel <= self._drop_min_z + 0.0018:
                 if z_rel < self._drop_min_z:
                     self._drop_min_z = z_rel
                     if f_damped < 1.6:
                         self._fz_free_samples.append(fz_up)
-                if (self._drop_start_z - self._drop_min_z) >= 0.0050 and self._drop_min_z <= rim_z_thr:
+                drop_m = self._drop_start_z - self._drop_min_z
+                if (drop_m >= 0.0050 and self._drop_min_z <= rim_z_thr) or (
+                    drop_m >= 0.0038 and self._drop_min_z <= 0.0020 and f_damped < 0.8
+                ):
                     self.free_drop_verified = True
             else:
                 self._drop_start_z = z_rel
@@ -1029,7 +1043,7 @@ class WristSE2LocalSkill:
             if self._unjam_stage_q_goal is not None:
                 diff1 = self._unjam_stage_q_goal - q_cur
                 max_d1 = float(np.max(np.abs(diff1)))
-                step1 = diff1 * min(1.0, 0.018 / max(max_d1, 1e-9))
+                step1 = diff1 * min(1.0, (0.022 if is_p4 else 0.018) / max(max_d1, 1e-9))
                 self._q_tgt = np.clip(q_cur + step1, self.kin.lo + 0.002, self.kin.hi - 0.002)
                 cmd = np.zeros(8, dtype=np.float32)
                 cmd[:7] = self._q_tgt.astype(np.float32)
@@ -1057,7 +1071,8 @@ class WristSE2LocalSkill:
             )
             if lifted_ok or self._unjam_stage_steps <= 0:
                 self._unjam_stage = 2
-                self._unjam_stage_steps = 14
+                xy_dist_m = float(np.linalg.norm(self._unjam_target_p[:2] - p_cur[:2]))
+                self._unjam_stage_steps = max(14, int(np.ceil(xy_dist_m / 0.0008)) + 8)
                 self._q_tgt = q_cur.copy()
                 self._unjam_stage_q_goal = self._solve_rim_ik(self._unjam_target_p, R_ref, q_cur)
         elif self._unjam_stage == 2:
@@ -1066,7 +1081,7 @@ class WristSE2LocalSkill:
             if self._unjam_stage_q_goal is not None:
                 diff2 = self._unjam_stage_q_goal - q_cur
                 max_d2 = float(np.max(np.abs(diff2)))
-                step2 = diff2 * min(1.0, 0.014 / max(max_d2, 1e-9))
+                step2 = diff2 * min(1.0, (0.016 if is_p4 else 0.014) / max(max_d2, 1e-9))
                 self._q_tgt = np.clip(q_cur + step2, self.kin.lo + 0.002, self.kin.hi - 0.002)
                 cmd = np.zeros(8, dtype=np.float32)
                 cmd[:7] = self._q_tgt.astype(np.float32)
@@ -1102,7 +1117,7 @@ class WristSE2LocalSkill:
                 z_bot = z_tbl + 0.0020
                 dz_tot = max(0.006, float(p_cur[2]) - z_bot)
                 self._unjam_stage = 3
-                self._unjam_stage_steps = max(36, int(np.ceil(dz_tot / 0.00028)) + 8)
+                self._unjam_stage_steps = max(32, int(np.ceil(dz_tot / 0.00040)) + 4)
                 self._unjam_probe_ref_z = float(p_cur[2])
                 self._unjam_probe_hit_steps = 0
                 self._q_tgt = q_cur.copy()
@@ -1120,23 +1135,29 @@ class WristSE2LocalSkill:
                     q_seed = qk
                 self._unjam_probe_wps = wps_p
         else:
-            # Stage 3: pure axial Cartesian-IK drop probe; feed free-drop tracker and abort early on
-            # either force (f_damped >= 1.8 N) OR rim kinematic arrest (dz < 0.12 mm/step & f >= 0.45 N).
+            # Stage 3: gentle zero-slip axial Cartesian-IK drop probe (<=0.38 mm/step); abort
+            # immediately on light contact above the rim (f >= 0.65 N) to prevent in-hand slip or
+            # chamfer penetration, while allowing normal sliding friction (up to 1.60 N) once below
+            # the rim band inside the bore/chamfer so entered plugs finish clearing z_clear_thr.
             self._update_free_drop(z_rel, wrench_tool, f_est_n)
-            # Socket rim is at z_rel ~ +12.5 mm (drop below +5.5 mm = in bore); holder rim is at
-            # z_rel ~ +9.5 mm (drop below +6.0 mm = 3.5 mm inside slot -> hand to compliant actor).
-            z_clear_thr = 0.0055 if is_p4 else 0.0060
+            # Socket rim is at z_rel ~ +12.5 mm; holder rim is at z_rel ~ +9.5 mm. Drop to +5.0 mm
+            # (0.5 mm below rim_z_thr=+5.5 mm) so free_drop_verified is guaranteed True before handoff.
+            z_clear_thr = 0.0050
             max_retries = len(self._active_offsets) if self._p7_extended_done else min(self.max_unjam_retries, len(self._active_offsets))
             dropped_m = self._unjam_probe_ref_z - float(p_cur[2])
-            force_hit = f_est_n >= 1.8 and dropped_m > 0.0008
-            arrest_hit = dropped_m > 0.0015 and dz_step < 0.00012 and f_est_n >= 0.45
-            if (force_hit or arrest_hit) and z_rel > z_clear_thr:
+            above_rim_band = z_rel > (0.0095 if is_p4 else 0.0075)
+            force_hit_rim = above_rim_band and f_est_n >= 0.65 and dropped_m > 0.0005
+            force_hit_in = (not above_rim_band) and f_est_n >= 1.60 and dropped_m > 0.0005
+            arrest_hit = dropped_m > 0.0012 and dz_step < 0.00010 and f_est_n >= (0.30 if above_rim_band else 0.65)
+            dead_stop = is_p4 and above_rim_band and dropped_m > 0.0012 and dz_step < 0.00004
+            if (force_hit_rim or force_hit_in or arrest_hit or dead_stop) and z_rel > z_clear_thr:
                 self._unjam_probe_hit_steps += 1
             else:
                 self._unjam_probe_hit_steps = 0
             hit_abort = (
-                (force_hit and self._unjam_probe_hit_steps >= 2)
-                or self._unjam_probe_hit_steps >= (3 if is_p4 else 2)
+                (force_hit_rim and z_rel > z_clear_thr)
+                or ((force_hit_in or arrest_hit) and self._unjam_probe_hit_steps >= 2)
+                or (dead_stop and self._unjam_probe_hit_steps >= 4)
             )
             if hit_abort:
                 if self._unjam_retries < max_retries:
@@ -1148,6 +1169,7 @@ class WristSE2LocalSkill:
                 cmd[:7] = q_cur.astype(np.float32)
                 cmd[7] = clamp_gripper_command(0.98, fq_margin, fq_slam_guard, fq_min_thr=fq_thr)
             else:
+                drop_step_m = 0.00038
                 if self._unjam_probe_wps:
                     while self._unjam_probe_wp_idx < len(self._unjam_probe_wps) - 1:
                         if float(np.max(np.abs(self._unjam_probe_wps[self._unjam_probe_wp_idx] - q_cur))) < 0.008:
@@ -1156,10 +1178,10 @@ class WristSE2LocalSkill:
                             break
                     diff3 = self._unjam_probe_wps[self._unjam_probe_wp_idx] - q_cur
                     max_d3 = float(np.max(np.abs(diff3)))
-                    step3 = diff3 * min(1.0, 0.014 / max(max_d3, 1e-9))
+                    step3 = diff3 * min(1.0, 0.012 / max(max_d3, 1e-9))
                     dp3 = float(np.linalg.norm(self.kin.jacobian(q_cur)[:3] @ step3))
-                    if dp3 > 0.00075:
-                        step3 = step3 * (0.00075 / dp3)
+                    if dp3 > drop_step_m:
+                        step3 = step3 * (drop_step_m / dp3)
                     self._q_tgt = np.clip(q_cur + step3, self.kin.lo + 0.002, self.kin.hi - 0.002)
                     cmd = np.zeros(8, dtype=np.float32)
                     cmd[:7] = self._q_tgt.astype(np.float32)
@@ -1169,31 +1191,37 @@ class WristSE2LocalSkill:
                         self.kin,
                         q_cur,
                         self._q_tgt,
-                        -0.00075,
+                        -drop_step_m,
                         grip_cmd=0.98,
                         fq_margin=fq_margin,
                         fq_slam_guard=fq_slam_guard,
-                        q_clamp_rad=0.014,
-                        max_dq_rad=0.014,
+                        q_clamp_rad=0.012,
+                        max_dq_rad=0.012,
                         axis_w=axis_up,
                         fq_min_thr=fq_thr,
                     )
                 if z_rel <= z_clear_thr:
-                    # Dropped inside chamfer -> P4 continues into axial seating creep so OOD wrist
-                    # views cannot pull the plug back out; P7 hands back to compliant WristSE2Actor
-                    # to align down the 18 mm slot walls before deep anti-pullback creep engages.
+                    # Dropped inside chamfer -> both P4 and P7 continue straight into axial seating
+                    # creep (with P7 wall-friction bailout at f >= 2.6 N handing back to compliant
+                    # WristSE2Actor) so OOD shifted wrist views cannot stall above the slot floor.
                     self._unjam_stage = 0
                     self._unjam_lift_steps = 0
                     self._local_step = 0
                     self._rim_jam_steps = 0
                     self._q_tgt = q_cur.copy()
                     self._pending_dq.clear()
-                    if is_p4 and self.free_drop_verified:
-                        self.p4_creeping = True
-                        self._p4_creep_cmd_m = 0.0
+                    if self.free_drop_verified:
+                        if is_p4:
+                            self.p4_creeping = True
+                            self._p4_creep_cmd_m = 0.0
+                        else:
+                            self.p7_creeping = True
+                            self._p7_creep_cmd_m = 0.0
                 elif self._unjam_stage_steps <= 0:
-                    # Probe expired above rim without dropping -> advance directly to next probe (never let actor crush rim).
-                    if self._unjam_retries < max_retries:
+                    # Never yank out a plug that is still freely descending down a bore/slot.
+                    if dropped_m > 0.0020 and dz_step >= 0.00008 and f_est_n < 0.65:
+                        self._unjam_stage_steps = 12
+                    elif self._unjam_retries < max_retries:
                         self._start_next_rim_search(p_cur, q_cur)
                     else:
                         self._unjam_stage = 0
@@ -1340,7 +1368,7 @@ class WristSE2LocalSkill:
                 self._local_step += 1
                 return cmd
 
-        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0005 and desc_from_entry >= 0.014:
+        if (not is_p4) and self.free_drop_verified and z_rel <= 0.0055 and desc_from_entry >= 0.014:
             # Only allow P7 post-seat freeze near the true holder floor (z_rel <= -1.8 mm) so a
             # brief wall rub higher in the 18 mm slot cannot freeze the plug above bottom. During
             # axial p7_creeping, require either nominal floor depth (z_rel <= -2.6 mm) or stronger
@@ -1359,7 +1387,7 @@ class WristSE2LocalSkill:
             if (
                 self._kiss_steps >= 3
                 or z_rel <= -0.0050
-                or self._p7_creep_cmd_m >= 0.0060
+                or self._p7_creep_cmd_m >= 0.0110
                 or (self.p7_creeping and z_rel <= -0.0018 and f_est_n >= 4.0)
             ):
                 self.seat_frozen = True
@@ -1380,15 +1408,17 @@ class WristSE2LocalSkill:
                 self._q_tgt = q_cur.copy()
                 self._pending_dq.clear()
 
-            # Tactile P7 seating creep: only engage blind axial creep when unwedged (f < 1.25 N)
-            # deep inside the holder slot (z_rel <= +0.5 mm); if still straightening against the
-            # wall (f >= 1.25 N), stay in compliant WristSE2Actor so the plug does not wedge.
+            # Tactile P7 seating creep: engage pure-axial creep once unwedged (f < 1.25 N) deep
+            # inside the verified holder slot (z_rel <= +2.2 mm, or on actor pullback <= +3.0 mm);
+            # if still straightening against a wall (f >= 1.25 N), stay in compliant XY actor.
             if (
                 (not self.p7_creeping)
-                and self._local_step >= 10
-                and float(self._prev_act6[2]) < 0.08
                 and f_est_n < 1.25
                 and delta_fz < 1.4
+                and (
+                    z_rel <= 0.0022
+                    or (self._local_step >= 10 and float(self._prev_act6[2]) < 0.08)
+                )
             ):
                 self.p7_creeping = True
                 self._q_tgt = q_cur.copy()
@@ -1413,7 +1443,7 @@ class WristSE2LocalSkill:
                 return cmd
 
         # Early slip-preventing rim-jam detection: abort before rim force tilts the held plug.
-        rim_z_thr = 0.0055 if is_p4 else 0.0040
+        rim_z_thr = 0.0055
         rim_f_thr = (1.80 if z_rel > 0.0085 else 2.0) if is_p4 else (1.55 if z_rel > 0.0065 else 2.0)
         if z_rel > rim_z_thr and f_est_n >= rim_f_thr:
             self._rim_jam_steps += 1
@@ -1423,7 +1453,19 @@ class WristSE2LocalSkill:
             self._rim_jam_steps = max(0, self._rim_jam_steps - 1)
 
         jam_steps_req = (5 if z_rel > 0.0085 else 10) if is_p4 else (4 if z_rel > 0.0065 else 10)
-        jam_detected = self._rim_jam_steps >= jam_steps_req
+        corridor_ref_xy = (
+            self._target_anchor_xy if (is_p4 and self._target_anchor_xy is not None) else self._tcp_entry[:2]
+        )
+        rot_drift_rad = float(np.linalg.norm(Rotation.from_matrix(self._R_entry.T @ R_cur).as_rotvec()))
+        corridor_drift = (
+            (not self.free_drop_verified)
+            and z_rel > rim_z_thr
+            and (
+                float(np.linalg.norm(p_cur[:2] - corridor_ref_xy)) > 0.0085
+                or rot_drift_rad > np.deg2rad(6.0)
+            )
+        )
+        jam_detected = (self._rim_jam_steps >= jam_steps_req) or corridor_drift
         timeout_above_rim = (
             self._local_step >= self.unjam_trigger_steps
             and switcher_settle_steps < 5
@@ -1538,15 +1580,16 @@ class WristSE2LocalSkill:
                 # Inside verified P4 bore: keep compliant XY centering and axial descent, but zero
                 # wrist rotations so the actor cannot torque the plug against rigid bore walls.
                 act6[3:6] = 0.0
-            elif (
-                (0.0003 < z_rel <= 0.0025 and f_est_n < 2.5)
-                or (-0.0018 < z_rel <= 0.0003 and 1.25 <= f_est_n < 2.8)
-            ):
-                # Inside verified P7 holder slot: forbid OOD upward pull-back in mid-slot
-                # (+0.3..+2.5 mm) and while compliantly straightening against wall contact
-                # (-1.8..+0.3 mm, f >= 1.25 N); stay off when unwedged (allows axial p7_creeping)
-                # and strictly off on the holder floor (z_rel <= -1.8 mm).
-                act6[2] = max(float(act6[2]), 0.12)
+            else:
+                # Inside verified P7 holder slot: zero wrist rotations so the actor cannot torque
+                # the fingers off the plug, and forbid upward pullback above the floor band.
+                act6[3:6] = 0.0
+                if 0.0003 < z_rel <= 0.0040 and f_est_n < 2.5:
+                    act6[2] = max(float(act6[2]), 0.20)
+                elif 0.0040 < z_rel <= 0.0060 and f_est_n < 2.5:
+                    act6[2] = max(float(act6[2]), 0.05)
+                elif -0.0018 < z_rel <= 0.0003 and 1.25 <= f_est_n < 2.8:
+                    act6[2] = max(float(act6[2]), 0.12)
             dq = tool_action_to_dq(
                 self.kin,
                 q_cur,
