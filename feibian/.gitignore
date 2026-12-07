@@ -1,0 +1,14 @@
+# Raw CAD/URDF/USD archives, reference videos, and generated MuJoCo assets/outputs
+# are excluded from git (regenerated locally via tank_deflash/build_*.py).
+长飞边/
+短飞边/
+urdf/
+usd/
+*.zip
+*.mp4
+*.mov
+*.mkv
+tank_deflash/assets/
+tank_deflash/out/
+__pycache__/
+.DS_Store
