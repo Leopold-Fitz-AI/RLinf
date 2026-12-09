@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy.ndimage import gaussian_filter
 
 
 def _tileable_fbm(
@@ -76,22 +77,267 @@ def build_tank_hdpe(out_dir: Path, size: int = 512) -> None:
     _save_gray(out_dir / "tank_hdpe_roughness.png", np.clip(rough, 76, 146))
 
 
-def build_flash_hdpe(out_dir: Path, size: int = 512) -> None:
-    """Glossy jet-black blow-molded soft HDPE flash skirt with corrugated pinch-off ribs (matches real factory video)."""
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-9), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _rounded_rib(phase: np.ndarray) -> np.ndarray:
+    """Clean smooth rounded-crown blow-molded cooling rib profile in [-1, 1]."""
+    return np.tanh(1.65 * np.cos(phase)) / np.tanh(1.65)
+
+
+def _eval_neg_y_mold_height(
+    x: np.ndarray,
+    y: np.ndarray,
+    dist_seam: np.ndarray,
+    dz: np.ndarray,
+    in_cad: np.ndarray,
+    is_ear: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Analytic world-XY blow-mold surface relief (m), AO mask, and gloss mask for -Y flash & +X ear.
+
+    Matches ``油箱细节1.mp4`` (14.2s, 20.5s, 7.5s) and ``SX12-2.stp`` exactly:
+      - Smooth glossy inner pinch-off valley (dist_seam < 20 mm)
+      - Neat row of pinch-off dimple beads bordering the smooth valley (dist_seam ~ 24 mm)
+      - Axis-aligned parallel cooling channels (Y-parallel on -Y front apron, X-parallel on -X arm,
+        smooth glossy pocket around the twin -X lock posts, smooth glossy inner +X ear & horizontal outer ribs)
+      - Rounded raised outer mold bead (y ~ -0.585 m) transitioning into silky smooth parison tail (y < -0.595 m)
+    """
+    slit_y = -0.3830
+
+    # Smooth glossy valley near seam -> rises smoothly to corrugated plateau
+    inner_clear = _smoothstep(0.020, 0.030, dist_seam)
+    ny = -y
+    in_cavity_y = 1.0 - _smoothstep(0.562, 0.582, ny)
+    outer_bead = np.exp(-(((ny - 0.586) / 0.011) ** 2)) * _smoothstep(-0.26, -0.18, x) * (
+        1.0 - _smoothstep(0.24, 0.30, x)
+    )
+    in_parison_tail = _smoothstep(0.590, 0.610, ny)
+
+    # 1. Front -Y apron & +X lower corner: crisp parallel ribs strictly aligned with tank Y (pitch = 8.4 mm)
+    front_zone = _smoothstep(-0.215, -0.185, x) * (1.0 - _smoothstep(-0.400, -0.384, y))
+    # Also include the -X/-Y mitered front corner where y < -0.465
+    front_corner = _smoothstep(0.455, 0.495, ny) * (1.0 - _smoothstep(-0.185, -0.215, x))
+    front_mask = np.clip(front_zone + front_corner, 0.0, 1.0) * inner_clear * in_cavity_y
+    # Leave a smooth diagonal parting divider at the -X/-Y corner
+    diag_div = np.exp(-((((ny + x) - 0.255) / 0.014) ** 2)) * _smoothstep(-0.16, -0.23, x)
+    front_mask *= 1.0 - 0.85 * diag_div
+    # Subtle smooth outer frame along +X edge (x > 0.296)
+    front_mask *= 1.0 - _smoothstep(0.292, 0.305, x)
+    ribs_front = _rounded_rib(2.0 * np.pi * x / 0.0084) * front_mask
+
+    # 2. -X side arm: crisp transverse ribs parallel to tank X (pitch = 8.4 mm), keeping inner clip pocket smooth!
+    nx = -x
+    negx_outer_band = _smoothstep(0.242, 0.252, nx) * (1.0 - _smoothstep(0.286, 0.295, nx))
+    negx_y_band = _smoothstep(0.185, 0.215, ny) * (1.0 - _smoothstep(0.450, 0.480, ny))
+    negx_mask = negx_outer_band * negx_y_band * inner_clear
+    ribs_negx = _rounded_rib(2.0 * np.pi * y / 0.0084) * negx_mask
+
+    # 3. +X ear (y >= slit_y - 0.003): inner smooth glossy flat + outer corner horizontal molded ribs (vid1 7.5s)
+    ear_outer = _smoothstep(0.232, 0.244, x) * (1.0 - _smoothstep(0.294, 0.306, x))
+    ear_y_band = _smoothstep(slit_y + 0.005, slit_y + 0.015, y) * (1.0 - _smoothstep(-0.290, -0.265, y))
+    ear_mask = ear_outer * ear_y_band * inner_clear
+    ribs_ear = _rounded_rib(2.0 * np.pi * y / 0.0086) * ear_mask
+
+    # 4. Neat molded pinch-off dimple/bead line along inner edge of corrugated zone (dist_seam ~ 24 mm)
+    bead_band = np.exp(-(((dist_seam - 0.0245) / 0.0036) ** 2)) * in_cavity_y * (
+        1.0 - _smoothstep(0.230, 0.255, nx) * _smoothstep(0.290, 0.310, ny) * (1.0 - _smoothstep(0.380, 0.400, ny))
+    )
+    bead_phase = np.where(nx > 0.215, 2.0 * np.pi * y / 0.0084, 2.0 * np.pi * x / 0.0084)
+    beads = (0.5 + 0.5 * np.cos(bead_phase)) * bead_band
+
+    # 5. Subtle 1.8 mm pre-scored tear crease right along y = slit_y on +X wing (barely visible, matches vid1 14.2s)
+    slit_crease = (
+        np.exp(-(((y - slit_y) / 0.0018) ** 2))
+        * _smoothstep(0.185, 0.205, x)
+        * (0.60 if is_ear else 0.50)
+    )
+
+    # 6. Smooth extrusion flow ripples along the outer parison tail (y < -0.595 m)
+    tail_flow = 0.00024 * np.sin(2.0 * np.pi * x / 0.024 + 0.4 * np.sin(ny * 18.0)) * in_parison_tail
+
+    dz_smooth = gaussian_filter(np.clip(dz - 0.008, 0.0, 0.020), sigma=5.0)
+    ribs_total = ribs_front + ribs_negx + ribs_ear
+    rib_active = np.clip(front_mask + negx_mask + ear_mask, 0.0, 1.0)
+    height_m = (
+        0.00175 * ribs_total
+        + 0.00090 * beads
+        + 0.00230 * outer_bead
+        + 0.00110 * diag_div * inner_clear * in_cavity_y
+        - 0.00110 * slit_crease
+        + 0.08 * dz_smooth
+        + tail_flow
+    )
+    # Subtle cavity AO (troughs slightly darker, crests slightly brighter) and gloss factor
+    ao = 0.5 * ribs_total + 0.35 * beads + 0.40 * outer_bead - 0.85 * slit_crease
+    gloss = np.clip(1.0 - 0.30 * rib_active + 0.18 * in_parison_tail, 0.55, 1.0)
+    return height_m, ao, gloss
+
+
+def _eval_pos_y_mold_height(
+    x: np.ndarray,
+    y: np.ndarray,
+    dist_seam: np.ndarray,
+    dz: np.ndarray,
+    in_cad: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Analytic world-XY blow-mold surface relief (m) for +Y short flash (matches vid2 31.5s & 37.5s).
+
+    Features twin crisp trapezoidal corrugated panels separated by smooth glossy structural V-ribs,
+    a glossy inner pinch-off channel with bead border, and a smooth rolled outer lip.
+    """
+    inner_clear = _smoothstep(0.020, 0.030, dist_seam)
+    outer_clear = 1.0 - _smoothstep(0.598, 0.618, y)
+    outer_bead = np.exp(-(((y - 0.612) / 0.009) ** 2)) * _smoothstep(-0.22, -0.17, x) * (
+        1.0 - _smoothstep(0.14, 0.19, x)
+    )
+
+    # Diagonal inner seam line roughly follows y_seam(x) ~ 0.415 - 0.88 * x for x > -0.07
+    # Panel A (left / -X nose trapezoid, x in [-0.215, -0.048]): crisp ribs along slightly tilted Y
+    p_a_x = _smoothstep(-0.222, -0.205, x) * (1.0 - _smoothstep(-0.056, -0.042, x))
+    p_a_y = inner_clear * outer_clear
+    mask_a = p_a_x * p_a_y
+    coord_a = x * 0.985 + y * 0.174  # ~10 deg fan tilt matching vid2 31.5s
+    ribs_a = _rounded_rib(2.0 * np.pi * coord_a / 0.0086) * mask_a
+
+    # Panel B (right / +X diagonal trapezoid, x in [-0.018, +0.165]): crisp ribs parallel to Y / slight fan
+    p_b_x = _smoothstep(-0.024, -0.008, x) * (1.0 - _smoothstep(0.150, 0.172, x))
+    p_b_y = inner_clear * outer_clear * _smoothstep(0.320, 0.345, y)
+    mask_b = p_b_x * p_b_y
+    coord_b = x * 0.966 - y * 0.259  # ~-15 deg complementary fan tilt matching vid2 31.5s
+    ribs_b = _rounded_rib(2.0 * np.pi * coord_b / 0.0086) * mask_b
+
+    # Raised smooth glossy central V-divider rib between Panel A and Panel B (x ~ -0.032)
+    center_div = np.exp(-(((x + 0.032) / 0.011) ** 2)) * inner_clear * outer_clear
+    # Secondary outer diagonal structural border rib along +X edge
+    right_div = np.exp(-(((x - 0.168) / 0.010) ** 2)) * inner_clear * _smoothstep(0.32, 0.38, y)
+
+    # Neat row of pinch-off dimples bordering the smooth inner channel (clearly visible at vid2 37.5s!)
+    bead_band = np.exp(-(((dist_seam - 0.0245) / 0.0036) ** 2)) * outer_clear
+    beads = (0.5 + 0.5 * np.cos(2.0 * np.pi * (x + 0.65 * y) / 0.0086)) * bead_band
+
+    # Smooth outer rolled lip flow beyond y > 0.615
+    in_lip = _smoothstep(0.612, 0.628, y)
+    lip_flow = 0.00022 * np.sin(2.0 * np.pi * x / 0.024) * in_lip
+
+    dz_smooth = gaussian_filter(np.clip(dz - 0.008, 0.0, 0.020), sigma=5.0)
+    ribs_total = ribs_a + ribs_b
+    rib_active = np.clip(mask_a + mask_b, 0.0, 1.0)
+    height_m = (
+        0.00175 * ribs_total
+        + 0.00090 * beads
+        + 0.00210 * outer_bead
+        + 0.00150 * center_div
+        + 0.00110 * right_div
+        + 0.08 * dz_smooth
+        + lip_flow
+    )
+    ao = 0.5 * ribs_total + 0.35 * beads + 0.35 * outer_bead + 0.30 * center_div
+    gloss = np.clip(1.0 - 0.28 * rib_active + 0.16 * in_lip + 0.12 * center_div, 0.58, 1.0)
+    return height_m, ao, gloss
+
+
+def _build_cad_backed_flash_textures(
+    out_dir: Path,
+    tank_dir: Path,
+    prefix: str,
+    relief_npy: Path,
+    seed: int,
+    size: int = 512,
+) -> None:
+    """Bake zero-noise world-XY mold-zoned glossy HDPE albedo, normal, and roughness maps."""
+    rng = np.random.default_rng(seed)
+    macro = _tileable_fbm(size, seed, ((4, 0.55), (10, 0.30), (24, 0.15)))
+    micro = rng.normal(0.0, 1.0, (size, size))
+
+    bake_npz = tank_dir / f"{prefix}_bake.npz"
+    if bake_npz.exists():
+        bake = np.load(bake_npz)
+        # Flip vertically so PNG row 0 = v=1 (outer lip) and row size-1 = v=0 (tank seam)
+        def _up(arr: np.ndarray) -> np.ndarray:
+            im = Image.fromarray(arr.astype(np.float32), mode="F").resize(
+                (size, size), resample=Image.Resampling.BILINEAR
+            )
+            return np.flipud(np.asarray(im, dtype=np.float64))
+
+        x_map = _up(bake["xy"][:, :, 0])
+        y_map = _up(bake["xy"][:, :, 1])
+        dz_map = _up(bake["dz"])
+        in_cad = _up(bake["in_cad"])
+        dist_seam = _up(bake["dist_seam"])
+
+        if "pos_y" in prefix:
+            height_m, ao, gloss = _eval_pos_y_mold_height(x_map, y_map, dist_seam, dz_map, in_cad)
+        else:
+            height_m, ao, gloss = _eval_neg_y_mold_height(
+                x_map, y_map, dist_seam, dz_map, in_cad, is_ear=("ear" in prefix)
+            )
+
+        # Compute exact metric tangent-space normal map via local UV-to-XY Jacobian (ZERO speckle noise!)
+        dx_dv, dx_du = np.gradient(x_map)
+        dy_dv, dy_du = np.gradient(y_map)
+        ds_u = np.maximum(np.hypot(dx_du, dy_du), 0.00035)
+        ds_v = np.maximum(np.hypot(dx_dv, dy_dv), 0.00035)
+
+        dh_dv, dh_du = np.gradient(height_m)
+        # Physical slope scaled subtly (1.35x) so Filament PBR grazing highlights match glossy molded ribs
+        slope_u = np.clip((dh_du / ds_u) * 1.35, -1.15, 1.15)
+        slope_v = np.clip((-dh_dv / ds_v) * 1.35, -1.15, 1.15)
+        # Subtle smooth mold-sheen macro undulation (no high-frequency white noise!)
+        nx = -slope_u
+        ny = -slope_v
+        nz = np.ones_like(nx)
+        nlen = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-9
+        norm_rgb = np.stack(
+            [
+                (nx / nlen * 0.5 + 0.5) * 255.0,
+                (ny / nlen * 0.5 + 0.5) * 255.0,
+                (nz / nlen * 0.5 + 0.5) * 255.0,
+            ],
+            axis=-1,
+        )
+        _save_rgb(out_dir / f"{prefix}_normal.png", norm_rgb)
+
+        # Silky glossy charcoal-black HDPE albedo (seamless color match with tank_hdpe ~58 sRGB at seam!)
+        seam_blend = _smoothstep(0.004, 0.022, dist_seam)
+        val_skirt = 48.0 + (macro - 0.5) * 5.0 + ao * 7.5 + micro * 0.65
+        val_seam = 57.0 + (macro - 0.5) * 4.0 + micro * 0.65
+        val = (1.0 - seam_blend) * val_seam + seam_blend * val_skirt
+        rgb = np.stack([val, val + 1.2, val + 3.0], axis=-1)
+        _save_rgb(out_dir / f"{prefix}_albedo.png", np.clip(rgb, 34, 78))
+
+        # Silky glossy HDPE roughness (0.26..0.38 linear -> smooth specular bands matching vid1/vid2!)
+        rough_skirt = 78.0 - (gloss - 0.75) * 32.0 - ao * 10.0 + (macro - 0.5) * 10.0 + micro * 1.5
+        rough_seam = 100.0 + (macro - 0.5) * 8.0 + micro * 1.5
+        rough = (1.0 - seam_blend) * rough_seam + seam_blend * rough_skirt
+        _save_gray(out_dir / f"{prefix}_roughness.png", np.clip(rough, 56, 118))
+        return
+
+    # Fallback when bake .npz is absent
+    v_uv = np.linspace(1.0, 0.0, size)[:, None]
+    flat_norm = np.zeros((size, size, 3), dtype=np.float64)
+    flat_norm[:, :, 0] = 128.0
+    flat_norm[:, :, 1] = 128.0
+    flat_norm[:, :, 2] = 255.0
+    _save_rgb(out_dir / f"{prefix}_normal.png", flat_norm)
+    val = 52.0 + (macro - 0.5) * 6.0 + micro * 0.8 + (1.0 - v_uv) * 5.0
+    _save_rgb(out_dir / f"{prefix}_albedo.png", np.clip(np.stack([val, val + 1.2, val + 3.0], axis=-1), 36, 76))
+    _save_gray(out_dir / f"{prefix}_roughness.png", np.clip(82.0 + (macro - 0.5) * 12.0, 60, 112))
+
+
+def build_flash_hdpe(out_dir: Path, size: int = 512, tank_dir: Path | None = None) -> None:
+    """Glossy jet-black blow-molded HDPE flash textures (generic + CAD-baked per-side maps)."""
     rng = np.random.default_rng(202)
     macro = _tileable_fbm(size, 202, ((6, 0.45), (16, 0.35), (48, 0.20)))
     micro = rng.normal(0.0, 1.0, (size, size))
 
-    # v=0 (top of UV) is the tank parting seam; v=1 is the outer rounded parison hem.
-    # Authentic blow-molded pinch-off corrugations along u near the seam band + organic flow ripples.
     u = np.linspace(0.0, 2.0 * np.pi * 34.0, size, endpoint=False)[None, :]
     v = np.linspace(0.0, 1.0, size)[:, None]
     rib_env = np.clip(1.0 - np.abs(v - 0.28) / 0.28, 0.0, 1.0) ** 1.4
     ribs = np.sin(u) * rib_env
     flow = 0.5 * np.sin(v * 2.0 * np.pi * 4.0 + 0.4 * np.sin(u / 8.0))
 
-    # Seam-matched blow-molded HDPE transition: match tank_hdpe_albedo (~58) at seam root and reveal
-    # glossy pinch-off corrugations across the skirt in both Classic OpenGL and Filament PBR.
     blend = np.clip(v / 0.16, 0.0, 1.0)
     val_skirt = 48.0 + (macro - 0.5) * 12.0 + ribs * 13.0 + flow * 4.5 + micro * 1.6
     val_seam = 58.0 + (macro - 0.5) * 7.0 + micro * 1.4
@@ -103,6 +349,16 @@ def build_flash_hdpe(out_dir: Path, size: int = 512) -> None:
     rough_seam = 106.0 + (macro - 0.5) * 14.0 + micro * 3.0
     rough = (1.0 - blend) * rough_seam + blend * rough_skirt
     _save_gray(out_dir / "flash_hdpe_roughness.png", np.clip(rough, 52, 130))
+
+    tdir = tank_dir or (out_dir.parent / "tank")
+    for prefix, npy_name, seed, tex_sz in (
+        ("flash_neg_y", "flash_neg_y_relief.npy", 211, 1024),
+        ("flash_neg_y_ear", "flash_neg_y_ear_relief.npy", 212, 512),
+        ("flash_pos_y", "flash_pos_y_relief.npy", 213, 1024),
+    ):
+        _build_cad_backed_flash_textures(
+            out_dir, tdir, prefix, tdir / npy_name, seed=seed, size=tex_sz
+        )
 
 
 def build_stainless_steel(out_dir: Path, size: int = 1024) -> None:

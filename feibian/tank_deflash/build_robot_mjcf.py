@@ -1047,6 +1047,1119 @@ def _append_mjcf_sections(path: Path, usd_manifest: dict[str, object]) -> None:
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
+def _install_flexspin_gripper(
+    base_mjcf: Path,
+    gripper_dir: Path,
+    out_mjcf: Path,
+    variant_tag: str,
+) -> None:
+    """Swap stock narrow PGC grippers on L & R arms for the custom FlexSpin-Deflash gripper."""
+    meta = json.loads((gripper_dir / "gripper_meta.json").read_text(encoding="utf-8"))
+    v = meta["spec"]
+    j = meta["jaw"]
+    z_rail = float(meta["z_rail"])
+    lo = float(v["stroke_half_open"])
+    hi = float(v["stroke_half_closed"])
+    fmax = float(v["max_force_n"])
+
+    # Copy meshes & textures locally under assets/robot/{meshes,textures}/flexspin_<tag>/
+    robot_out = out_mjcf.parent
+    dst_mesh_dir = robot_out / "meshes" / f"flexspin_{variant_tag}"
+    dst_tex_dir = robot_out / "textures" / f"flexspin_{variant_tag}"
+    dst_mesh_dir.mkdir(parents=True, exist_ok=True)
+    dst_tex_dir.mkdir(parents=True, exist_ok=True)
+    for f in sorted((gripper_dir / "meshes").glob("*.obj")):
+        shutil.copy2(f, dst_mesh_dir / f.name)
+    for f in sorted((gripper_dir / "textures").glob("*.png")):
+        shutil.copy2(f, dst_tex_dir / f.name)
+
+    tree = ET.parse(base_mjcf)
+    root = tree.getroot()
+    root.set("model", f"cruzr_s2_{variant_tag}")
+
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.SubElement(root, "asset")
+
+    # Drop unused stock PGC mesh entries
+    drop_meshes = {
+        "pgc_base_link",
+        "pgc_base_link_hull",
+        "finger1_link",
+        "finger1_link_hull",
+        "finger2_link",
+        "finger2_link_hull",
+    }
+    for m_el in list(asset.findall("mesh")):
+        if m_el.get("name") in drop_meshes:
+            asset.remove(m_el)
+
+    # Register FlexSpin PBR textures & materials
+    mat_specs = [
+        ("flexspin_silicone", "0.18", "0.22"),
+        ("flexspin_housing", "0.45", "0.55"),
+        ("flexspin_alu7075", "0.62", "0.68"),
+        ("flexspin_fkm", "0.14", "0.18"),
+        ("flexspin_peek", "0.34", "0.44"),
+    ]
+    for mname, spec, shin in mat_specs:
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": f"{mname}_rgb",
+                "type": "2d",
+                "file": f"textures/flexspin_{variant_tag}/{mname}_albedo.png",
+                "colorspace": "sRGB",
+            },
+        )
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": f"{mname}_nrm",
+                "type": "2d",
+                "file": f"textures/flexspin_{variant_tag}/{mname}_normal.png",
+                "colorspace": "linear",
+            },
+        )
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": f"{mname}_orm",
+                "type": "2d",
+                "file": f"textures/flexspin_{variant_tag}/{mname}_orm.png",
+                "colorspace": "linear",
+            },
+        )
+        mat_el = ET.SubElement(
+            asset,
+            "material",
+            {
+                "name": f"{mname}_mat",
+                "rgba": "1 1 1 1",
+                "specular": spec,
+                "shininess": shin,
+                "roughness": "1.0",
+                "metallic": "1.0",
+            },
+        )
+        ET.SubElement(mat_el, "layer", {"texture": f"{mname}_rgb", "role": "rgb"})
+        ET.SubElement(mat_el, "layer", {"texture": f"{mname}_nrm", "role": "normal"})
+        ET.SubElement(mat_el, "layer", {"texture": f"{mname}_orm", "role": "orm"})
+
+    ET.SubElement(
+        asset,
+        "material",
+        {
+            "name": "flexspin_led_mat",
+            "rgba": "0.15 0.88 0.62 1",
+            "emission": "0.65",
+            "roughness": "0.22",
+            "metallic": "0.0",
+        },
+    )
+
+    vis_meshes = [
+        "base_housing_vis",
+        "base_rail_vis",
+        "base_dorsal_bumper_vis",
+        "base_led_vis",
+        "jaw_lower_alu_vis",
+        "jaw_lower_peek_vis",
+        "jaw_lower_fkm_vis",
+        "jaw_lower_silicone_vis",
+        "jaw_upper_alu_vis",
+        "jaw_upper_fkm_vis",
+        "jaw_upper_silicone_vis",
+    ]
+    for mn in vis_meshes:
+        ET.SubElement(
+            asset,
+            "mesh",
+            {
+                "name": f"flexspin_{mn}",
+                "file": f"meshes/flexspin_{variant_tag}/{mn}.obj",
+                "inertia": "shell",
+            },
+        )
+    for mn, mv in (("jaw_lower_blade_col", "48"), ("jaw_upper_palm_col", "64")):
+        ET.SubElement(
+            asset,
+            "mesh",
+            {
+                "name": f"flexspin_{mn}",
+                "file": f"meshes/flexspin_{variant_tag}/{mn}.obj",
+                "maxhullvert": mv,
+            },
+        )
+
+    jw = float(j["jaw_width"])
+    ct = float(j["cheek_thick"])
+    rw = float(j["rib_width"])
+    rr = float(j["rib_radius"])
+    ry = float(j["rib_y_offset"])
+    y_in = float(j["inner_plate_y"])
+    lt = float(j["lower_thick"])
+    umt = float(j["upper_metal_thick"])
+    pt = float(j["palm_thick"])
+    y_l_bot = -(y_in + lt)
+    half_cap = rw * 0.5 - rr
+    tcp_z = float(meta["tcp_pos"][2])
+    palm_pos = meta["palm_site_pos"]
+    nose_z = z_rail + float(j["upper_nose_dz"]) - 0.0065
+    nose_half = float(j["palm_w"]) * 0.5 - 0.0065
+    rail_span_y = float(v["base_d"]) + 0.004
+    by_off = float(v.get("base_y_off", 0.0))
+
+    base_col_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "0.55 0.012 0.002",
+        "solref": "0.010 1",
+        "solimp": "0.92 0.98 0.001",
+        "rgba": "0.25 0.55 0.90 0.45",
+    }
+    spatula_col_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "0.18 0.005 0.001",
+        "solref": "0.010 1",
+        "solimp": "0.92 0.98 0.001",
+        "rgba": "0.90 0.80 0.35 0.50",
+    }
+    wave_rib_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "1.65 0.045 0.005",
+        "solref": "0.008 1",
+        "solimp": "0.95 0.99 0.001",
+        "rgba": "0.95 0.45 0.15 0.55",
+    }
+    silicone_pad_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "1.15 0.035 0.004",
+        "solref": "0.022 1",
+        "solimp": "0.88 0.96 0.002",
+        "rgba": "0.18 0.78 0.45 0.50",
+    }
+    vis_attr = {
+        "type": "mesh",
+        "contype": "0",
+        "conaffinity": "0",
+        "group": "2",
+        "density": "0",
+        "mass": "0",
+    }
+
+    bodies = {b.get("name"): b for b in root.iter("body")}
+    for side in ("L", "R"):
+        base_b = bodies.get(f"{side}_pgc_base_link")
+        if base_b is None:
+            raise RuntimeError(f"Body {side}_pgc_base_link missing from {base_mjcf}")
+        for child in list(base_b):
+            base_b.remove(child)
+
+        # Actuator base visuals & asymmetric low-profile colliders (+Y dorsal silicone bumper shields metal!)
+        for mname, mat in (
+            ("flexspin_base_housing_vis", "flexspin_housing_mat"),
+            ("flexspin_base_rail_vis", "flexspin_alu7075_mat"),
+            ("flexspin_base_dorsal_bumper_vis", "flexspin_silicone_mat"),
+            ("flexspin_base_led_vis", "flexspin_led_mat"),
+        ):
+            ET.SubElement(
+                base_b,
+                "geom",
+                {**vis_attr, "name": f"{side}_{mname}", "mesh": mname, "material": mat},
+            )
+        ET.SubElement(
+            base_b,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_base_housing_col",
+                "type": "box",
+                "pos": f"0 {by_off:.5f} {float(v['base_z_body']) * 0.5:.5f}",
+                "size": f"{float(v['base_w']) * 0.5:.5f} {float(v['base_d']) * 0.5:.5f} {float(v['base_z_body']) * 0.5:.5f}",
+                "mass": f"{float(v['base_mass_kg']) * 0.76:.3f}",
+            },
+        )
+        ET.SubElement(
+            base_b,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_base_rail_col",
+                "type": "box",
+                "pos": f"0 {by_off:.5f} {(float(v['base_z_body']) + z_rail) * 0.5:.5f}",
+                "size": f"{float(v['base_w']) * 0.42:.5f} {rail_span_y * 0.5:.5f} {(z_rail - float(v['base_z_body'])) * 0.5:.5f}",
+                "mass": f"{float(v['base_mass_kg']) * 0.21:.3f}",
+            },
+        )
+        ET.SubElement(
+            base_b,
+            "geom",
+            {
+                **silicone_pad_attr,
+                "name": f"{side}_base_dorsal_bumper_col",
+                "type": "box",
+                "pos": f"0 {by_off + float(v['base_d']) * 0.5 + 0.0028:.5f} {(float(v['base_z_flange']) + 0.008 + z_rail) * 0.5:.5f}",
+                "size": f"{float(v['base_w']) * 0.46:.5f} 0.0033 {(z_rail - float(v['base_z_flange']) - 0.008) * 0.5:.5f}",
+                "mass": f"{float(v['base_mass_kg']) * 0.03:.3f}",
+            },
+        )
+
+        # Clamping TCP site & wrist camera (offset clear of 78 mm wide jaws)
+        ET.SubElement(
+            base_b,
+            "site",
+            {
+                "name": f"{side}_tcp",
+                "pos": f"0 0 {tcp_z:.5f}",
+                "size": "0.005",
+                "rgba": "1 0.2 0.2 0.45",
+                "group": "4",
+            },
+        )
+        cam_pos = np.array([0.062, 0.0, 0.115])
+        cam_tgt = np.array([0.0, 0.0, z_rail + 0.110])
+        cam_quat = _quat_from_look_at(cam_pos, cam_tgt, up=(1.0, 0.0, 0.0))
+        ET.SubElement(
+            base_b,
+            "camera",
+            {
+                "name": f"{side}_wrist_cam",
+                "pos": " ".join(f"{val:.6g}" for val in cam_pos),
+                "quat": " ".join(f"{val:.6g}" for val in cam_quat),
+                "fovy": "58",
+            },
+        )
+
+        # finger1_link: Lower thin-spatula + staggered wave-rib jaw (-Y side, slides +Y to close)
+        f1 = ET.SubElement(base_b, "body", {"name": f"{side}_finger1_link", "pos": "0 0 0"})
+        ET.SubElement(
+            f1,
+            "joint",
+            {
+                "name": f"{side}_finger1_joint",
+                "type": "slide",
+                "axis": "0 1 0",
+                "range": f"{lo:.4f} {hi:.4f}",
+                "damping": "2.5",
+                "armature": "0.02",
+                "frictionloss": "0.05",
+            },
+        )
+        for mname, mat in (
+            ("flexspin_jaw_lower_alu_vis", "flexspin_alu7075_mat"),
+            ("flexspin_jaw_lower_peek_vis", "flexspin_peek_mat"),
+            ("flexspin_jaw_lower_fkm_vis", "flexspin_fkm_mat"),
+            ("flexspin_jaw_lower_silicone_vis", "flexspin_silicone_mat"),
+        ):
+            ET.SubElement(
+                f1,
+                "geom",
+                {**vis_attr, "name": f"{side}_{mname}", "mesh": mname, "material": mat},
+            )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_jaw_lower_neck_col",
+                "type": "box",
+                "pos": f"0 {-(y_in + lt * 0.5):.5f} {z_rail + 0.012:.5f}",
+                "size": f"{jw * 0.38:.5f} {lt * 0.48:.5f} 0.0115",
+                "mass": "0.021",
+            },
+        )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **spatula_col_attr,
+                "name": f"{side}_jaw_lower_spatula_col",
+                "type": "mesh",
+                "mesh": "flexspin_jaw_lower_blade_col",
+                "mass": "0.020",
+            },
+        )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **wave_rib_attr,
+                "name": f"{side}_jaw_lower_fkm_liner_col",
+                "type": "box",
+                "pos": f"0 -0.00380 {z_rail + 0.062:.5f}",
+                "size": f"{rw * 0.5:.5f} 0.00100 0.0360",
+                "mass": "0.006",
+            },
+        )
+        for k in range(3):
+            rz = z_rail + float(j[f"lower_rib_dz_{k}"])
+            ET.SubElement(
+                f1,
+                "geom",
+                {
+                    **wave_rib_attr,
+                    "name": f"{side}_jaw_lower_wave_rib_{k}_col",
+                    "type": "capsule",
+                    "fromto": f"{-half_cap:.5f} {-ry:.5f} {rz:.5f} {half_cap:.5f} {-ry:.5f} {rz:.5f}",
+                    "size": f"{rr:.5f}",
+                    "mass": "0.008",
+                },
+            )
+        for tag, sgn in (("pos_x", +1.0), ("neg_x", -1.0)):
+            ET.SubElement(
+                f1,
+                "geom",
+                {
+                    **silicone_pad_attr,
+                    "name": f"{side}_jaw_lower_cheek_{tag}_col",
+                    "type": "box",
+                    "pos": f"{sgn * (jw * 0.5 + ct * 0.5 - 0.0004):.5f} {(y_l_bot - y_in) * 0.5:.5f} {z_rail + 0.058:.5f}",
+                    "size": f"{ct * 0.5:.5f} {(lt + 0.001) * 0.5:.5f} 0.0340",
+                    "mass": "0.007",
+                },
+            )
+
+        # finger2_link: Upper 58.5 cm^2 crowned silicone soft-spin palm + staggered wave-rib jaw (+Y side, slides -Y to close)
+        f2 = ET.SubElement(base_b, "body", {"name": f"{side}_finger2_link", "pos": "0 0 0"})
+        ET.SubElement(
+            f2,
+            "joint",
+            {
+                "name": f"{side}_finger2_joint",
+                "type": "slide",
+                "axis": "0 -1 0",
+                "range": f"{lo:.4f} {hi:.4f}",
+                "damping": "2.5",
+                "armature": "0.02",
+                "frictionloss": "0.05",
+            },
+        )
+        for mname, mat in (
+            ("flexspin_jaw_upper_alu_vis", "flexspin_alu7075_mat"),
+            ("flexspin_jaw_upper_fkm_vis", "flexspin_fkm_mat"),
+            ("flexspin_jaw_upper_silicone_vis", "flexspin_silicone_mat"),
+        ):
+            ET.SubElement(
+                f2,
+                "geom",
+                {**vis_attr, "name": f"{side}_{mname}", "mesh": mname, "material": mat},
+            )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_jaw_upper_neck_col",
+                "type": "box",
+                "pos": f"0 0.0110 {z_rail + 0.012:.5f}",
+                "size": f"{jw * 0.36:.5f} 0.0062 0.0115",
+                "mass": "0.022",
+            },
+        )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_jaw_upper_backing_col",
+                "type": "box",
+                "pos": f"0 {y_in + umt * 0.5:.5f} {z_rail + 0.060:.5f}",
+                "size": f"{jw * 0.49:.5f} {umt * 0.48:.5f} 0.0410",
+                "mass": "0.015",
+            },
+        )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **wave_rib_attr,
+                "name": f"{side}_jaw_upper_fkm_liner_col",
+                "type": "box",
+                "pos": f"0 0.00380 {z_rail + 0.062:.5f}",
+                "size": f"{rw * 0.5:.5f} 0.00100 0.0360",
+                "mass": "0.006",
+            },
+        )
+        for k in range(3):
+            rz = z_rail + float(j[f"upper_rib_dz_{k}"])
+            ET.SubElement(
+                f2,
+                "geom",
+                {
+                    **wave_rib_attr,
+                    "name": f"{side}_jaw_upper_wave_rib_{k}_col",
+                    "type": "capsule",
+                    "fromto": f"{-half_cap:.5f} {+ry:.5f} {rz:.5f} {half_cap:.5f} {+ry:.5f} {rz:.5f}",
+                    "size": f"{rr:.5f}",
+                    "mass": "0.008",
+                },
+            )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **silicone_pad_attr,
+                "name": f"{side}_jaw_upper_palm_pad_col",
+                "type": "mesh",
+                "mesh": "flexspin_jaw_upper_palm_col",
+                "mass": "0.016",
+            },
+        )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **silicone_pad_attr,
+                "name": f"{side}_jaw_upper_nose_bumper_col",
+                "type": "capsule",
+                "fromto": f"{-nose_half:.5f} {y_in + 0.0055:.5f} {nose_z:.5f} {nose_half:.5f} {y_in + 0.0055:.5f} {nose_z:.5f}",
+                "size": "0.0065",
+                "mass": "0.006",
+            },
+        )
+        for tag, sgn in (("pos_x", +1.0), ("neg_x", -1.0)):
+            ET.SubElement(
+                f2,
+                "geom",
+                {
+                    **silicone_pad_attr,
+                    "name": f"{side}_jaw_upper_cheek_{tag}_col",
+                    "type": "box",
+                    "pos": f"{sgn * (jw * 0.5 + ct * 0.5 - 0.0004):.5f} {y_in + (umt + pt * 0.72) * 0.5:.5f} {z_rail + 0.062:.5f}",
+                    "size": f"{ct * 0.5:.5f} {(umt + pt * 0.72) * 0.5:.5f} 0.0360",
+                    "mass": "0.003",
+                },
+            )
+        ET.SubElement(
+            f2,
+            "site",
+            {
+                "name": f"{side}_palm_site",
+                "type": "box",
+                "pos": f"{palm_pos[0]:.5f} {palm_pos[1]:.5f} {palm_pos[2]:.5f}",
+                "size": "0.036 0.002 0.035",
+                "rgba": "0.15 0.85 0.50 0.40",
+                "group": "4",
+            },
+        )
+
+    # Update finger actuators for exact FlexSpin stroke & force rating
+    act = root.find("actuator")
+    if act is not None:
+        target_acts = {f"{s}_{f}_act" for s in ("L", "R") for f in ("finger1", "finger2")}
+        for el in act.findall("position"):
+            if el.get("name") in target_acts:
+                el.set("kp", "45000")
+                el.set("dampratio", "1.2")
+                el.set("ctrlrange", f"{lo:.4f} {hi:.4f}")
+                el.set("forcerange", f"{-fmax:.1f} {fmax:.1f}")
+
+    tree.write(out_mjcf, encoding="utf-8", xml_declaration=True)
+
+
+def _install_lpg300_gripper(
+    base_mjcf: Path,
+    gripper_dir: Path,
+    out_mjcf: Path,
+) -> None:
+    """Mount the real LPG-300-60 + FlexSpin production kit onto L & R wrists of Cruzr S2."""
+    meta = json.loads((gripper_dir / "gripper_meta.json").read_text(encoding="utf-8"))
+    v = meta["spec"]
+    j = meta["jaw"]
+    lo = float(v["stroke_half_open"])
+    hi = float(v["stroke_half_closed"])
+    fmax = float(v["max_force_n"])
+
+    robot_out = out_mjcf.parent
+    dst_mesh_dir = robot_out / "meshes" / "lpg300_flexspin"
+    dst_tex_dir = robot_out / "textures" / "lpg300_flexspin"
+    dst_mesh_dir.mkdir(parents=True, exist_ok=True)
+    dst_tex_dir.mkdir(parents=True, exist_ok=True)
+    for f in sorted((gripper_dir / "meshes").glob("*.obj")):
+        shutil.copy2(f, dst_mesh_dir / f.name)
+    for f in sorted((gripper_dir / "textures").glob("*.png")):
+        shutil.copy2(f, dst_tex_dir / f.name)
+
+    tree = ET.parse(base_mjcf)
+    root = tree.getroot()
+    root.set("model", "cruzr_s2_lpg300")
+
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.SubElement(root, "asset")
+
+    drop_meshes = {
+        "pgc_base_link",
+        "pgc_base_link_hull",
+        "finger1_link",
+        "finger1_link_hull",
+        "finger2_link",
+        "finger2_link_hull",
+    }
+    for m_el in list(asset.findall("mesh")):
+        if m_el.get("name") in drop_meshes:
+            asset.remove(m_el)
+
+    mat_specs = [
+        ("flexspin_silicone", "0.18", "0.22"),
+        ("flexspin_housing", "0.45", "0.55"),
+        ("flexspin_alu7075", "0.62", "0.68"),
+        ("flexspin_fkm", "0.14", "0.18"),
+        ("flexspin_peek", "0.34", "0.44"),
+    ]
+    for mname, spec, shin in mat_specs:
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": f"{mname}_rgb",
+                "type": "2d",
+                "file": f"textures/lpg300_flexspin/{mname}_albedo.png",
+                "colorspace": "sRGB",
+            },
+        )
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": f"{mname}_nrm",
+                "type": "2d",
+                "file": f"textures/lpg300_flexspin/{mname}_normal.png",
+                "colorspace": "linear",
+            },
+        )
+        ET.SubElement(
+            asset,
+            "texture",
+            {
+                "name": f"{mname}_orm",
+                "type": "2d",
+                "file": f"textures/lpg300_flexspin/{mname}_orm.png",
+                "colorspace": "linear",
+            },
+        )
+        mat_el = ET.SubElement(
+            asset,
+            "material",
+            {
+                "name": f"{mname}_mat",
+                "rgba": "1 1 1 1",
+                "specular": spec,
+                "shininess": shin,
+                "roughness": "1.0",
+                "metallic": "1.0",
+            },
+        )
+        ET.SubElement(mat_el, "layer", {"texture": f"{mname}_rgb", "role": "rgb"})
+        ET.SubElement(mat_el, "layer", {"texture": f"{mname}_nrm", "role": "normal"})
+        ET.SubElement(mat_el, "layer", {"texture": f"{mname}_orm", "role": "orm"})
+
+    ET.SubElement(
+        asset,
+        "material",
+        {
+            "name": "lpg300_rack_mat",
+            "rgba": "0.80 0.56 0.24 1",
+            "roughness": "0.30",
+            "metallic": "0.85",
+        },
+    )
+
+    vis_meshes = [
+        "base_housing_vis",
+        "base_rails_vis",
+        "housing_bumper_vis",
+        "slot_wiper_vis",
+        "rack_lower_vis",
+        "rack_upper_vis",
+        "thermal_shim_lower_vis",
+        "thermal_shim_upper_vis",
+        "lower_jaw_alu_vis",
+        "lower_peek_tip_vis",
+        "fkm_cartridge_lower_vis",
+        "lower_cheeks_vis",
+        "upper_jaw_alu_vis",
+        "fkm_cartridge_upper_vis",
+        "soft_palm_cartridge_vis",
+    ]
+    for mn in vis_meshes:
+        ET.SubElement(
+            asset,
+            "mesh",
+            {
+                "name": f"lpg300_{mn}",
+                "file": f"meshes/lpg300_flexspin/{mn}.obj",
+                "inertia": "shell",
+            },
+        )
+    ET.SubElement(
+        asset,
+        "mesh",
+        {
+            "name": "lpg300_lower_peek_tip_col",
+            "file": "meshes/lpg300_flexspin/lower_peek_tip_vis.obj",
+            "maxhullvert": "48",
+        },
+    )
+
+    rw = float(j["rib_width"])
+    rr = float(j["rib_radius"])
+    ry = float(j["rib_y_center"])
+    half_cap = rw * 0.5 - rr
+    tcp_z = float(j["tcp_z"])
+    palm_pos = meta.get("palm_site_pos", [0.0, 0.0275, 0.1640])
+
+    base_col_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "0.55 0.012 0.002",
+        "solref": "0.010 1",
+        "solimp": "0.92 0.98 0.001",
+        "rgba": "0.25 0.55 0.90 0.45",
+    }
+    spatula_col_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "0.18 0.005 0.001",
+        "solref": "0.010 1",
+        "solimp": "0.92 0.98 0.001",
+        "rgba": "0.90 0.80 0.35 0.50",
+    }
+    wave_rib_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "1.65 0.045 0.005",
+        "solref": "0.008 1",
+        "solimp": "0.95 0.99 0.001",
+        "rgba": "0.95 0.45 0.15 0.55",
+    }
+    silicone_pad_attr = {
+        "contype": "1",
+        "conaffinity": "13",
+        "group": "3",
+        "condim": "4",
+        "friction": "1.15 0.035 0.004",
+        "solref": "0.022 1",
+        "solimp": "0.88 0.96 0.002",
+        "rgba": "0.18 0.78 0.45 0.50",
+    }
+    vis_attr = {
+        "type": "mesh",
+        "contype": "0",
+        "conaffinity": "0",
+        "group": "2",
+        "density": "0",
+        "mass": "0",
+    }
+
+    bodies = {b.get("name"): b for b in root.iter("body")}
+    for side in ("L", "R"):
+        base_b = bodies.get(f"{side}_pgc_base_link")
+        if base_b is None:
+            raise RuntimeError(f"Body {side}_pgc_base_link missing from {base_mjcf}")
+        for child in list(base_b):
+            base_b.remove(child)
+
+        # Real LPG-300-60 base visuals (housing + HIWIN rails + form-fitting +Y silicone armor + PTFE slot wiper)
+        for mname, mat in (
+            ("lpg300_base_housing_vis", "flexspin_housing_mat"),
+            ("lpg300_base_rails_vis", "flexspin_alu7075_mat"),
+            ("lpg300_housing_bumper_vis", "flexspin_silicone_mat"),
+            ("lpg300_slot_wiper_vis", "flexspin_peek_mat"),
+        ):
+            ET.SubElement(
+                base_b,
+                "geom",
+                {**vis_attr, "name": f"{side}_{mname}", "mesh": mname, "material": mat},
+            )
+        ET.SubElement(
+            base_b,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_base_flange_motor_col",
+                "type": "cylinder",
+                "pos": "0 0 0.0410",
+                "size": "0.0305 0.0410",
+                "mass": "0.540",
+            },
+        )
+        ET.SubElement(
+            base_b,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_base_housing_col",
+                "type": "box",
+                "pos": "0 0 0.1010",
+                "size": "0.0380 0.0480 0.0160",
+                "mass": "0.440",
+            },
+        )
+        ET.SubElement(
+            base_b,
+            "geom",
+            {
+                **silicone_pad_attr,
+                "name": f"{side}_base_dorsal_bumper_col",
+                "type": "box",
+                "pos": "0 0.05180 0.09975",
+                "size": "0.0395 0.00370 0.01775",
+                "mass": "0.024",
+            },
+        )
+        for tag, sgn in (("pos_x", +1.0), ("neg_x", -1.0)):
+            ET.SubElement(
+                base_b,
+                "geom",
+                {
+                    **silicone_pad_attr,
+                    "name": f"{side}_base_side_bumper_{tag}_col",
+                    "type": "box",
+                    "pos": f"{sgn * 0.03985:.5f} 0.03625 0.10025",
+                    "size": "0.00165 0.01625 0.01625",
+                    "mass": "0.005",
+                },
+            )
+
+        ET.SubElement(
+            base_b,
+            "site",
+            {
+                "name": f"{side}_tcp",
+                "pos": f"0 0 {tcp_z:.5f}",
+                "size": "0.005",
+                "rgba": "1 0.2 0.2 0.45",
+                "group": "4",
+            },
+        )
+        cam_pos = np.array([0.068, 0.0, 0.118])
+        cam_tgt = np.array([0.0, 0.0, 0.215])
+        cam_quat = _quat_from_look_at(cam_pos, cam_tgt, up=(1.0, 0.0, 0.0))
+        ET.SubElement(
+            base_b,
+            "camera",
+            {
+                "name": f"{side}_wrist_cam",
+                "pos": " ".join(f"{val:.6g}" for val in cam_pos),
+                "quat": " ".join(f"{val:.6g}" for val in cam_quat),
+                "fovy": "58",
+            },
+        )
+
+        # finger1_link: Lower spatula + staggered wave-rib jaw riding real +X rack (-Y side)
+        f1 = ET.SubElement(base_b, "body", {"name": f"{side}_finger1_link", "pos": "0 0 0"})
+        ET.SubElement(
+            f1,
+            "joint",
+            {
+                "name": f"{side}_finger1_joint",
+                "type": "slide",
+                "axis": "0 1 0",
+                "range": f"{lo:.4f} {hi:.4f}",
+                "damping": "3.0",
+                "armature": "0.025",
+                "frictionloss": "0.06",
+            },
+        )
+        for mname, mat in (
+            ("lpg300_rack_lower_vis", "lpg300_rack_mat"),
+            ("lpg300_thermal_shim_lower_vis", "flexspin_peek_mat"),
+            ("lpg300_lower_jaw_alu_vis", "flexspin_alu7075_mat"),
+            ("lpg300_lower_peek_tip_vis", "flexspin_peek_mat"),
+            ("lpg300_fkm_cartridge_lower_vis", "flexspin_fkm_mat"),
+            ("lpg300_lower_cheeks_vis", "flexspin_silicone_mat"),
+        ):
+            ET.SubElement(
+                f1,
+                "geom",
+                {**vis_attr, "name": f"{side}_{mname}", "mesh": mname, "material": mat},
+            )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_jaw_lower_neck_col",
+                "type": "box",
+                "pos": "0.024 0.000 0.1285",
+                "size": "0.0110 0.0130 0.0055",
+                "mass": "0.045",
+            },
+        )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **spatula_col_attr,
+                "name": f"{side}_jaw_lower_spatula_blade_col",
+                "type": "box",
+                "pos": "0 -0.0084 0.1595",
+                "size": "0.0350 0.0040 0.0245",
+                "mass": "0.025",
+            },
+        )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **spatula_col_attr,
+                "name": f"{side}_jaw_lower_spatula_tip_col",
+                "type": "mesh",
+                "mesh": "lpg300_lower_peek_tip_col",
+                "mass": "0.009",
+            },
+        )
+        ET.SubElement(
+            f1,
+            "geom",
+            {
+                **wave_rib_attr,
+                "name": f"{side}_jaw_lower_fkm_liner_col",
+                "type": "box",
+                "pos": "0 -0.0035 0.1640",
+                "size": "0.0330 0.0009 0.0240",
+                "mass": "0.006",
+            },
+        )
+        for k in range(3):
+            rz = float(j[f"lower_rib_z_{k}"])
+            ET.SubElement(
+                f1,
+                "geom",
+                {
+                    **wave_rib_attr,
+                    "name": f"{side}_jaw_lower_wave_rib_{k}_col",
+                    "type": "capsule",
+                    "fromto": f"{-half_cap:.5f} {-ry:.5f} {rz:.5f} {half_cap:.5f} {-ry:.5f} {rz:.5f}",
+                    "size": f"{rr:.5f}",
+                    "mass": "0.006",
+                },
+            )
+        for tag, sgn in (("pos_x", +1.0), ("neg_x", -1.0)):
+            ET.SubElement(
+                f1,
+                "geom",
+                {
+                    **silicone_pad_attr,
+                    "name": f"{side}_jaw_lower_cheek_{tag}_col",
+                    "type": "box",
+                    "pos": f"{sgn * 0.0370:.5f} -0.0084 0.1615",
+                    "size": "0.0020 0.0040 0.0265",
+                    "mass": "0.004",
+                },
+            )
+
+        # finger2_link: Upper crowned soft-spin palm + staggered wave-rib jaw riding real -X rack (+Y side)
+        f2 = ET.SubElement(base_b, "body", {"name": f"{side}_finger2_link", "pos": "0 0 0"})
+        ET.SubElement(
+            f2,
+            "joint",
+            {
+                "name": f"{side}_finger2_joint",
+                "type": "slide",
+                "axis": "0 -1 0",
+                "range": f"{lo:.4f} {hi:.4f}",
+                "damping": "3.0",
+                "armature": "0.025",
+                "frictionloss": "0.06",
+            },
+        )
+        for mname, mat in (
+            ("lpg300_rack_upper_vis", "lpg300_rack_mat"),
+            ("lpg300_thermal_shim_upper_vis", "flexspin_peek_mat"),
+            ("lpg300_upper_jaw_alu_vis", "flexspin_alu7075_mat"),
+            ("lpg300_fkm_cartridge_upper_vis", "flexspin_fkm_mat"),
+            ("lpg300_soft_palm_cartridge_vis", "flexspin_silicone_mat"),
+        ):
+            ET.SubElement(
+                f2,
+                "geom",
+                {**vis_attr, "name": f"{side}_{mname}", "mesh": mname, "material": mat},
+            )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_jaw_upper_neck_col",
+                "type": "box",
+                "pos": "-0.024 0.000 0.1285",
+                "size": "0.0110 0.0130 0.0055",
+                "mass": "0.045",
+            },
+        )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **base_col_attr,
+                "name": f"{side}_jaw_upper_backing_col",
+                "type": "box",
+                "pos": "0 0.00815 0.1635",
+                "size": "0.0345 0.0036 0.0285",
+                "mass": "0.028",
+            },
+        )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **wave_rib_attr,
+                "name": f"{side}_jaw_upper_fkm_liner_col",
+                "type": "box",
+                "pos": "0 0.0035 0.1655",
+                "size": "0.0330 0.0009 0.0255",
+                "mass": "0.006",
+            },
+        )
+        for k in range(3):
+            rz = float(j[f"upper_rib_z_{k}"])
+            ET.SubElement(
+                f2,
+                "geom",
+                {
+                    **wave_rib_attr,
+                    "name": f"{side}_jaw_upper_wave_rib_{k}_col",
+                    "type": "capsule",
+                    "fromto": f"{-half_cap:.5f} {+ry:.5f} {rz:.5f} {half_cap:.5f} {+ry:.5f} {rz:.5f}",
+                    "size": f"{rr:.5f}",
+                    "mass": "0.006",
+                },
+            )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **silicone_pad_attr,
+                "name": f"{side}_jaw_upper_palm_pad_col",
+                "type": "box",
+                "pos": "0 0.0197 0.1655",
+                "size": "0.0380 0.0078 0.0305",
+                "mass": "0.024",
+            },
+        )
+        ET.SubElement(
+            f2,
+            "geom",
+            {
+                **silicone_pad_attr,
+                "name": f"{side}_jaw_upper_nose_bumper_col",
+                "type": "capsule",
+                "fromto": "-0.0340 0.0109 0.1935 0.0340 0.0109 0.1935",
+                "size": "0.0065",
+                "mass": "0.008",
+            },
+        )
+        for tag, sgn in (("pos_x", +1.0), ("neg_x", -1.0)):
+            ET.SubElement(
+                f2,
+                "geom",
+                {
+                    **silicone_pad_attr,
+                    "name": f"{side}_jaw_upper_cheek_{tag}_col",
+                    "type": "box",
+                    "pos": f"{sgn * 0.0370:.5f} 0.0132 0.1645",
+                    "size": "0.0020 0.0088 0.0295",
+                    "mass": "0.003",
+                },
+            )
+        ET.SubElement(
+            f2,
+            "site",
+            {
+                "name": f"{side}_palm_site",
+                "type": "box",
+                "pos": f"{palm_pos[0]:.5f} {palm_pos[1]:.5f} {palm_pos[2]:.5f}",
+                "size": "0.035 0.002 0.030",
+                "rgba": "0.15 0.85 0.50 0.40",
+                "group": "4",
+            },
+        )
+
+    # Enable full SE(2) planar navigation (base_x, base_y, base_yaw) around the open -Y workstation side.
+    wb = root.find("worldbody")
+    if wb is not None:
+        for top_body in wb.findall("body"):
+            if top_body.get("name") == "base_link":
+                has_yaw = False
+                for j_el in top_body.findall("joint"):
+                    jn = j_el.get("name")
+                    if jn == "base_x_joint":
+                        j_el.set("range", "-0.45 1.35")
+                    elif jn == "base_y_joint":
+                        j_el.set("range", "-1.65 0.25")
+                    elif jn == "base_yaw_joint":
+                        has_yaw = True
+                if not has_yaw:
+                    ET.SubElement(
+                        top_body,
+                        "joint",
+                        {
+                            "name": "base_yaw_joint",
+                            "type": "hinge",
+                            "axis": "0 0 1",
+                            "range": "-3.1416 3.1416",
+                            "damping": "12",
+                            "armature": "1.8",
+                        },
+                    )
+
+    act = root.find("actuator")
+    if act is not None:
+        target_acts = {f"{s}_{f}_act" for s in ("L", "R") for f in ("finger1", "finger2")}
+        has_yaw_act = False
+        for el in act.findall("position"):
+            an = el.get("name")
+            if an in target_acts:
+                el.set("kp", "50000")
+                el.set("dampratio", "1.2")
+                el.set("ctrlrange", f"{lo:.4f} {hi:.4f}")
+                el.set("forcerange", f"{-fmax:.1f} {fmax:.1f}")
+            elif an == "base_x_act":
+                el.set("ctrlrange", "-0.45 1.35")
+            elif an == "base_y_act":
+                el.set("ctrlrange", "-1.65 0.25")
+            elif an == "base_yaw_act":
+                has_yaw_act = True
+        if not has_yaw_act:
+            ET.SubElement(
+                act,
+                "position",
+                {
+                    "name": "base_yaw_act",
+                    "joint": "base_yaw_joint",
+                    "kp": "6000",
+                    "dampratio": "1.1",
+                    "ctrlrange": "-3.1416 3.1416",
+                    "forcerange": "-1500 1500",
+                },
+            )
+
+    tree.write(out_mjcf, encoding="utf-8", xml_declaration=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -1064,6 +2177,17 @@ def main() -> None:
         default=DEFAULT_BLENDER,
         help="Path to Blender binary with OpenUSD pxr",
     )
+    ap.add_argument(
+        "--gripper",
+        choices=("pgc", "flexspin_pgi140", "flexspin_250", "lpg300_flexspin"),
+        default="pgc",
+        help="End-effector variant: stock pgc, flexspin_pgi140, flexspin_250, or real lpg300_flexspin",
+    )
+    ap.add_argument(
+        "--reuse-base-robot",
+        action="store_true",
+        help="Reuse existing cruzr_s2.xml when installing a custom gripper (skips USD re-extraction)",
+    )
     ap.add_argument("--out", default="feibian/tank_deflash/assets/robot")
     args = ap.parse_args()
 
@@ -1072,86 +2196,113 @@ def main() -> None:
     usd_meshes_out = out / "usd_meshes"
     textures_out = out / "textures"
     out.mkdir(parents=True, exist_ok=True)
-    workdir = Path(tempfile.mkdtemp(prefix="cruzr_build_"))
+    mjcf_path = out / "cruzr_s2.xml"
 
-    try:
-        pkg_dir = _extract_urdf_pkg(Path(args.urdf), workdir / "urdf")
-        src_meshes = pkg_dir / "meshes" / "cruzr_s2_v1"
-        urdf_files = [
-            p for p in (pkg_dir / "urdf").rglob("*.urdf") if not p.name.startswith("._")
-        ]
-        if not urdf_files:
-            raise FileNotFoundError("no .urdf in package")
-        urdf_file = urdf_files[0]
+    import mujoco
 
-        _convert_urdf_meshes(src_meshes, meshes_out)
+    if not (args.reuse_base_robot and mjcf_path.exists()):
+        workdir = Path(tempfile.mkdtemp(prefix="cruzr_build_"))
+        try:
+            pkg_dir = _extract_urdf_pkg(Path(args.urdf), workdir / "urdf")
+            src_meshes = pkg_dir / "meshes" / "cruzr_s2_v1"
+            urdf_files = [
+                p
+                for p in (pkg_dir / "urdf").rglob("*.urdf")
+                if not p.name.startswith("._")
+            ]
+            if not urdf_files:
+                raise FileNotFoundError("no .urdf in package")
+            urdf_file = urdf_files[0]
 
-        tree = ET.parse(urdf_file)
-        root = tree.getroot()
-        for link in root.findall("link"):
-            name = link.get("name")
-            for vis in link.findall("visual"):
-                for mesh in vis.iter("mesh"):
-                    stem = Path(mesh.get("filename")).stem
-                    mesh.set("filename", f"meshes/{stem}.obj")
-            if name not in COLLISION_LINKS:
-                for coll in list(link.findall("collision")):
-                    link.remove(coll)
-            else:
-                for coll in link.findall("collision"):
-                    for mesh in coll.iter("mesh"):
+            _convert_urdf_meshes(src_meshes, meshes_out)
+
+            tree = ET.parse(urdf_file)
+            root = tree.getroot()
+            for link in root.findall("link"):
+                name = link.get("name")
+                for vis in link.findall("visual"):
+                    for mesh in vis.iter("mesh"):
                         stem = Path(mesh.get("filename")).stem
-                        mesh.set("filename", f"meshes/{stem}_hull.obj")
-        for joint in root.findall("joint"):
-            if joint.get("name") in FROZEN_JOINTS:
-                joint.set("type", "fixed")
-                for child in list(joint):
-                    if child.tag in {"axis", "limit", "dynamics", "mimic"}:
-                        joint.remove(child)
-        for side in ("L", "R"):
-            for finger in ("finger1", "finger2"):
-                joint = next(
-                    j
-                    for j in root.findall("joint")
-                    if j.get("name") == f"{side}_{finger}_joint"
-                )
-                limit = joint.find("limit")
-                if limit is not None:
-                    limit.set("lower", "-0.015")
-                    limit.set("upper", "0.05")
-        _mujoco_block(root)
-        urdf_out = out / "cruzr_s2_gripper.urdf"
-        tree.write(urdf_out, encoding="utf-8", xml_declaration=True)
+                        mesh.set("filename", f"meshes/{stem}.obj")
+                if name not in COLLISION_LINKS:
+                    for coll in list(link.findall("collision")):
+                        link.remove(coll)
+                else:
+                    for coll in link.findall("collision"):
+                        for mesh in coll.iter("mesh"):
+                            stem = Path(mesh.get("filename")).stem
+                            mesh.set("filename", f"meshes/{stem}_hull.obj")
+            for joint in root.findall("joint"):
+                if joint.get("name") in FROZEN_JOINTS:
+                    joint.set("type", "fixed")
+                    for child in list(joint):
+                        if child.tag in {"axis", "limit", "dynamics", "mimic"}:
+                            joint.remove(child)
+            for side in ("L", "R"):
+                for finger in ("finger1", "finger2"):
+                    joint = next(
+                        j
+                        for j in root.findall("joint")
+                        if j.get("name") == f"{side}_{finger}_joint"
+                    )
+                    limit = joint.find("limit")
+                    if limit is not None:
+                        limit.set("lower", "-0.015")
+                        limit.set("upper", "0.05")
+            _mujoco_block(root)
+            urdf_out = out / "cruzr_s2_gripper.urdf"
+            tree.write(urdf_out, encoding="utf-8", xml_declaration=True)
 
-        import mujoco
+            model = mujoco.MjModel.from_xml_path(str(urdf_out))
+            mujoco.mj_saveLastXML(str(mjcf_path), model)
 
-        model = mujoco.MjModel.from_xml_path(str(urdf_out))
-        mjcf_path = out / "cruzr_s2.xml"
-        mujoco.mj_saveLastXML(str(mjcf_path), model)
+            poses_json = workdir / "mjcf_poses.json"
+            _export_mjcf_poses(model, poses_json)
 
-        poses_json = workdir / "mjcf_poses.json"
-        _export_mjcf_poses(model, poses_json)
+            usd_file = _resolve_usd_file(Path(args.usd), workdir / "usd")
+            if (usd_file.parent / "SubUSDs" / "textures").is_dir():
+                _bake_usd_textures(usd_file.parent, textures_out, size=1024)
+            usd_manifest = _run_usd_extractor(
+                usd_file,
+                usd_meshes_out,
+                poses_json,
+                args.blender,
+            )
 
-        usd_file = _resolve_usd_file(Path(args.usd), workdir / "usd")
-        if (usd_file.parent / "SubUSDs" / "textures").is_dir():
-            _bake_usd_textures(usd_file.parent, textures_out, size=1024)
-        usd_manifest = _run_usd_extractor(
-            usd_file,
-            usd_meshes_out,
-            poses_json,
-            args.blender,
+            _append_mjcf_sections(mjcf_path, usd_manifest)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    target_mjcf = mjcf_path
+    if args.gripper in ("flexspin_pgi140", "flexspin_250"):
+        is_250 = args.gripper == "flexspin_250"
+        gdir = (
+            out.parent
+            / ("gripper_flexspin250" if is_250 else "gripper_flexspin")
+        ).resolve()
+        if not (gdir / "gripper_meta.json").exists():
+            raise FileNotFoundError(
+                f"FlexSpin gripper assets missing at {gdir}; run build_deflash_gripper.py first"
+            )
+        target_mjcf = out / ("cruzr_s2_flexspin250.xml" if is_250 else "cruzr_s2_flexspin.xml")
+        _install_flexspin_gripper(
+            mjcf_path, gdir, target_mjcf, "250" if is_250 else "pgi140"
         )
+    elif args.gripper == "lpg300_flexspin":
+        gdir = (out.parent / "gripper_lpg300").resolve()
+        if not (gdir / "gripper_meta.json").exists():
+            raise FileNotFoundError(
+                f"LPG-300-60 FlexSpin assets missing at {gdir}; run build_lpg300_gripper.py first"
+            )
+        target_mjcf = out / "cruzr_s2_lpg300.xml"
+        _install_lpg300_gripper(mjcf_path, gdir, target_mjcf)
 
-        _append_mjcf_sections(mjcf_path, usd_manifest)
-
-        # Verify compiled final MJCF loads cleanly
-        final_model = mujoco.MjModel.from_xml_path(str(mjcf_path))
-        print(
-            f"[robot] wrote {mjcf_path} ({final_model.nbody} bodies, {final_model.njnt} joints, "
-            f"{final_model.nmesh} meshes, {final_model.nmat} materials)"
-        )
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+    # Verify compiled final MJCF loads cleanly
+    final_model = mujoco.MjModel.from_xml_path(str(target_mjcf))
+    print(
+        f"[robot] wrote {target_mjcf} ({final_model.nbody} bodies, {final_model.njnt} joints, "
+        f"{final_model.nmesh} meshes, {final_model.nmat} materials)"
+    )
 
 
 if __name__ == "__main__":

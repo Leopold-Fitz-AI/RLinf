@@ -25,8 +25,20 @@ class TankClearanceEnvelope:
         raw_contour = task.layout.get("sidewall_contour_xy") or []
         if len(raw_contour) >= 16:
             pts = np.asarray(raw_contour, dtype=np.float64)
+            # Densify every closed-loop sidewall segment to <= 2 cm spacing so wall_y_at_x(),
+            # wall_x_at_y(), and hull distance queries never fall through sparse-edge gaps.
+            dense: list[np.ndarray] = []
+            n_raw = len(pts)
+            for i in range(n_raw):
+                p0 = pts[i]
+                p1 = pts[(i + 1) % n_raw]
+                seg_len = float(np.linalg.norm(p1 - p0))
+                n_sub = max(1, int(np.ceil(seg_len / 0.02)))
+                for k in range(n_sub):
+                    dense.append(p0 + (p1 - p0) * (k / float(n_sub)))
+            pts_dense = np.asarray(dense, dtype=np.float64)
             self._local_contour_3d = np.column_stack(
-                [pts, np.full(len(pts), 0.14, dtype=np.float64)]
+                [pts_dense, np.full(len(pts_dense), 0.14, dtype=np.float64)]
             )
         else:
             # Dense fallback perimeter matching tank_body.obj at z_local = 0.14 m
@@ -56,12 +68,12 @@ class TankClearanceEnvelope:
         """Return ``(pts_xy, inward_normals_xy)`` around the rigid vertical tank sidewall."""
         pts = self.contour_world()
         com_xy = self.task.data.xipos[self.task.tank_body][:2]
-        tangents = np.roll(pts, -1, axis=0) - np.roll(pts, 1, axis=0)
-        # CCW contour: inward normal is (-ty, tx)
+        # Smooth macro-tangent over +-3 vertices so molded sidewall recesses don't flip normals
+        win = 3 if len(pts) >= 16 else 1
+        tangents = np.roll(pts, -win, axis=0) - np.roll(pts, win, axis=0)
         normals = np.column_stack([-tangents[:, 1], tangents[:, 0]])
         norms = np.linalg.norm(normals, axis=1, keepdims=True)
         normals = np.divide(normals, np.maximum(norms, 1e-9))
-        # Ensure normal points inward toward tank CoM (handles any local concavity robustly)
         to_com = com_xy[None, :] - pts
         flip = np.sum(normals * to_com, axis=1) < 0.0
         normals[flip] = -normals[flip]
@@ -80,8 +92,18 @@ class TankClearanceEnvelope:
         t = self.task
         out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for side_name, eqs in t.seam_eqs.items():
-            if any(t.data.eq_active[eq] > 0.5 for eq in eqs):
+            check_eqs = (
+                (eqs + t.ear_seam_eqs)
+                if (side_name == "neg_y" and getattr(t, "has_neg_y_ear", False))
+                else eqs
+            )
+            if any(t.data.eq_active[eq] > 0.5 for eq in check_eqs):
                 v = t.flex_vertices_world(side_name)
+                if side_name == "neg_y" and getattr(t, "has_neg_y_ear", False):
+                    ev = t.data.flexvert_xpos[
+                        t.ear_vert_offset : t.ear_vert_offset + t.ear_vert_count
+                    ]
+                    v = np.vstack([v, ev])
                 out[side_name] = (v.min(axis=0), v.max(axis=0))
         return out
 
@@ -132,13 +154,23 @@ class SafeMotionController:
         self._snap_cb = on_snap
         self._scratch = mujoco.MjData(task.model)
 
-        # Standard tool orientations (fingers closed into rigid flat side-push pad)
-        self.rot_push_l = tool_rot((0.88, -0.35, -0.06), (0.0, 0.0, 1.0))
-        self.rot_push_r = tool_rot((0.88, +0.35, -0.06), (0.0, 0.0, 1.0))
-        self.rot_hook_l = tool_rot((0.82, -0.45, -0.22), (0.0, 0.0, 1.0))
-        self.rot_hook_r = tool_rot((0.82, +0.45, -0.22), (0.0, 0.0, 1.0))
-        self.rot_brace_l = tool_rot((0.32, -0.94, -0.06), (0.0, 0.0, 1.0))
-        self.rot_brace_r = tool_rot((0.32, +0.94, -0.06), (0.0, 0.0, 1.0))
+        # Standard tool orientations (fingers closed into compliant soft-spin palm/cheek pad)
+        if task.has_flexspin:
+            # Align 58.5 cm^2 crowned silicone dorsal palm (+Y) directly toward the tank sidewall
+            # with ~28 deg nose-in lead so silicone palm + nose bumper contact first (0 metal contact!)
+            self.rot_push_l = tool_rot((0.84, -0.46, -0.06), (0.0, -1.0, 0.0))
+            self.rot_push_r = tool_rot((0.84, +0.46, -0.06), (0.0, +1.0, 0.0))
+            self.rot_hook_l = tool_rot((0.78, -0.58, -0.16), (-0.45, -0.89, 0.0))
+            self.rot_hook_r = tool_rot((0.78, +0.58, -0.16), (-0.45, +0.89, 0.0))
+            self.rot_brace_l = tool_rot((0.36, -0.92, -0.06), (0.0, -1.0, 0.0))
+            self.rot_brace_r = tool_rot((0.36, +0.92, -0.06), (0.0, +1.0, 0.0))
+        else:
+            self.rot_push_l = tool_rot((0.88, -0.35, -0.06), (0.0, 0.0, 1.0))
+            self.rot_push_r = tool_rot((0.88, +0.35, -0.06), (0.0, 0.0, 1.0))
+            self.rot_hook_l = tool_rot((0.82, -0.45, -0.22), (0.0, 0.0, 1.0))
+            self.rot_hook_r = tool_rot((0.82, +0.45, -0.22), (0.0, 0.0, 1.0))
+            self.rot_brace_l = tool_rot((0.32, -0.94, -0.06), (0.0, 0.0, 1.0))
+            self.rot_brace_r = tool_rot((0.32, +0.94, -0.06), (0.0, 0.0, 1.0))
 
         # Partition colliding geoms for fast whole-environment mj_geomDistance checks
         self._arm_non_hand_geoms: dict[str, list[int]] = {"L": [], "R": []}
@@ -150,6 +182,22 @@ class SafeMotionController:
             "L": sorted(task.hand_geom_ids["L"]),
             "R": sorted(task.hand_geom_ids["R"]),
         }
+        self._metal_hand_geoms: dict[str, list[int]] = {
+            side: sorted(task.hand_geom_ids[side] & task.metal_hand_geom_ids)
+            for side in ("L", "R")
+        }
+        if task.has_flexspin:
+            for side in ("L", "R"):
+                for gi in self._metal_hand_geoms[side]:
+                    gn = (
+                        mujoco.mj_id2name(task.model, mujoco.mjtObj.mjOBJ_GEOM, gi)
+                        or ""
+                    )
+                    if any(
+                        k in gn
+                        for k in ("base_housing", "base_rail", "base_flange", "neck_col")
+                    ):
+                        self._arm_non_hand_geoms[side].append(gi)
         self._torso_geoms: list[int] = []
         for gi, bn in task.robot_non_hand_geom_ids.items():
             if bn.startswith("L_"):
@@ -163,7 +211,14 @@ class SafeMotionController:
         self._table_geoms = [
             gi
             for gi, gn in task.table_geom_ids.items()
-            if gn in ("table_top", "table_front_rail", "table_apron")
+            if gn
+            in (
+                "table_top",
+                "table_front_rail",
+                "table_apron",
+                "table_south_stop_l",
+                "table_south_stop_r",
+            )
         ]
         self._conv_geoms = [
             gi
@@ -180,11 +235,124 @@ class SafeMotionController:
         self._base_col_geoms = [
             gi for gi, bn in task.robot_all_geom_ids.items() if bn == "base_link"
         ]
+        self._torso_col_geoms = [
+            gi
+            for gi, bn in task.robot_non_hand_geom_ids.items()
+            if bn in ("torso_link", "waist_yaw_link", "head_pitch_link")
+        ]
+        self._upper_arm_geoms: dict[str, list[int]] = {
+            side: [
+                gi
+                for gi, bn in task.robot_non_hand_geom_ids.items()
+                if bn in (f"{side}_shoulder_roll_link", f"{side}_shoulder_yaw_link")
+            ]
+            for side in ("L", "R")
+        }
         self._fromto = np.zeros(6, dtype=np.float64)
+        self._jp_buf = np.zeros((3, task.model.nv), dtype=np.float64)
+        self._jr_buf = np.zeros((3, task.model.nv), dtype=np.float64)
 
     def _snap(self) -> None:
         if self._snap_cb is not None:
             self._snap_cb()
+
+    def _push_rot_for_dir(self, arm: str, d_dir: np.ndarray) -> np.ndarray:
+        """Select ergonomic closed-finger pushing orientation for ``arm`` pushing along ``d_dir``."""
+        if d_dir[0] < -0.35:
+            return self.rot_hook_l if arm == "L" else self.rot_hook_r
+        return self.rot_push_l if arm == "L" else self.rot_push_r
+
+    def _eval_ik_at_base(
+        self,
+        side: str,
+        target_pos: np.ndarray,
+        target_rot: np.ndarray | None,
+        base_xy: np.ndarray,
+        *,
+        waist_yaw: float = 0.0,
+        q_init: np.ndarray | None = None,
+        iters: int = 42,
+        rot_weight: float = 0.35,
+        use_init_as_bias: bool = False,
+    ) -> tuple[np.ndarray, float, float, float, float, float]:
+        """Scratch-only IK + whole-env clearance check at candidate ``base_xy`` (zero mutation to ``task.data``).
+
+        Returns ``(q_sol, pos_err, d_tank_non_hand, d_table_all, d_conv_all, d_hand_tank)``.
+        """
+        t = self.task
+        m = t.model
+        d = self._scratch
+        d.qpos[:] = t.data.qpos
+        d.qpos[t.base_qadr] = base_xy
+        d.qpos[t.waist_qadr] = waist_yaw
+        d.qpos[t.lifter_qadr] = t.torso_work_q
+        qadr = t.arm_qadr[side]
+        dofadr = t.arm_dofadr[side]
+        site = t.tcp_site[side]
+        lo, hi = t.arm_limits[side]
+        q_loc = (
+            np.clip(t.ergo_seed[side], lo, hi).copy()
+            if q_init is None
+            else np.clip(np.asarray(q_init, dtype=np.float64), lo, hi).copy()
+        )
+        q_bias = q_loc.copy() if (use_init_as_bias and q_init is not None) else t.ergo_seed[side]
+        jp = self._jp_buf
+        jr = self._jr_buf
+        tgt_p = np.asarray(target_pos, dtype=np.float64)
+        for _ in range(iters):
+            d.qpos[qadr] = q_loc
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_comPos(m, d)
+            err_p = tgt_p - d.site_xpos[site]
+            mujoco.mj_jacSite(m, d, jp, jr, site)
+            J_list = [jp[:, dofadr]]
+            e_list = [err_p]
+            if target_rot is not None:
+                cur_r = d.site_xmat[site].reshape(3, 3)
+                R_rel = target_rot @ cur_r.T
+                ang = float(np.arccos(np.clip((np.trace(R_rel) - 1.0) * 0.5, -1.0, 1.0)))
+                if ang > 1e-6:
+                    denom = 2.0 * np.sin(ang)
+                    rv = (
+                        np.array(
+                            [
+                                R_rel[2, 1] - R_rel[1, 2],
+                                R_rel[0, 2] - R_rel[2, 0],
+                                R_rel[1, 0] - R_rel[0, 1],
+                            ],
+                            dtype=np.float64,
+                        )
+                        / max(abs(denom), 1e-8)
+                        * ang
+                    )
+                else:
+                    rv = np.zeros(3, dtype=np.float64)
+                J_list.append(jr[:, dofadr] * rot_weight)
+                e_list.append(rv * rot_weight)
+            Jm = np.vstack(J_list)
+            em = np.concatenate(e_list)
+            if float(np.linalg.norm(em)) < 1.5e-3:
+                break
+            jjt = Jm @ Jm.T + (2.0e-2**2) * np.eye(Jm.shape[0])
+            J_pinv = Jm.T @ np.linalg.inv(jjt)
+            dq = J_pinv @ em + (np.eye(7) - J_pinv @ Jm) @ (0.08 * (q_bias - q_loc))
+            q_loc = np.clip(q_loc + np.clip(dq, -0.10, 0.10), lo, hi)
+        d.qpos[qadr] = q_loc
+        mujoco.mj_kinematics(m, d)
+        pos_err = float(np.linalg.norm(tgt_p - d.site_xpos[site]))
+        d_tank = self._min_pair_dist(self._arm_non_hand_geoms[side], self._tank_geoms, 0.25)
+        d_hand = self._min_pair_dist(self._hand_geoms[side], self._tank_geoms, 0.25)
+        d_tbl = (
+            self._min_pair_dist(self._arm_all_geoms[side], self._table_geoms, 0.20)
+            if self._table_geoms
+            else 0.20
+        )
+        d_conv = (
+            self._min_pair_dist(self._arm_all_geoms[side], self._conv_geoms, 0.25)
+            if self._conv_geoms
+            else 0.25
+        )
+        return q_loc, pos_err, d_tank, d_tbl, d_conv, d_hand
 
     # ------------------------------------------------- whole-body clearance & safe IK
     def _set_scratch(
@@ -344,8 +512,8 @@ class SafeMotionController:
         iters: int = 120,
         damping: float = 2.0e-2,
         min_clearance: float = 0.022,
-        min_table_clearance: float = 0.012,
-        min_conv_clearance: float = 0.018,
+        min_table_clearance: float = 0.024,
+        min_conv_clearance: float = 0.020,
         check_table: bool = True,
         check_conveyor: bool = True,
         max_joint_jump: float | None = None,
@@ -367,10 +535,26 @@ class SafeMotionController:
                 check_conveyor=check_conveyor,
                 check_tank_non_hand=True,
             )
+            d_torso = (
+                self._min_pair_dist(
+                    self._arm_all_geoms[side], self._torso_col_geoms, 0.15
+                )
+                if self._torso_col_geoms
+                else 0.15
+            )
+            d_self = (
+                self._min_pair_dist(
+                    self._hand_geoms[side], self._upper_arm_geoms[side], 0.15
+                )
+                if self._upper_arm_geoms[side]
+                else 0.15
+            )
             worst = min(
                 d_tank - min_clearance,
                 d_tbl - min_table_clearance,
                 d_conv - min_conv_clearance,
+                d_torso - 0.014,
+                d_self - 0.022,
             )
             return worst, d_tank, d_tbl, d_conv
 
@@ -420,10 +604,13 @@ class SafeMotionController:
         if worst >= 0.0:
             return q_sol
 
-        # Try elbow-flared ergonomic nullspace seeds to keep elbow/forearm clear of tank & conveyor
+        # Try elbow-flared ergonomic nullspace seeds to keep elbow/forearm/hand clear of tank, conveyor & shoulder
         lo, hi = t.arm_limits[side]
         s_sign = 1.0 if side == "L" else -1.0
-        local_cand = q_base + np.array([0.0, -0.20, +0.30 * s_sign, 0.0, 0.0, 0.0, 0.0])
+        unfold_cand = q_base.copy()
+        unfold_cand[3] = float(np.clip(max(q_base[3], -1.35), lo[3], hi[3]))
+        unfold_cand[1] = float(np.clip(q_base[1] - 0.15, lo[1], hi[1]))
+        local_cand = q_base + np.array([0.0, -0.20, +0.30 * s_sign, 0.25, 0.0, 0.0, 0.0])
         far_cands = [
             t.ergo_seed[side]
             + np.array([0.0, -0.25, +0.35 * s_sign, -0.15, 0.0, 0.0, 0.0]),
@@ -431,7 +618,9 @@ class SafeMotionController:
             + np.array([-0.25, -0.35, +0.55 * s_sign, -0.25, 0.0, 0.0, 0.0]),
         ]
         candidates = (
-            [local_cand] if max_joint_jump is not None else [*far_cands, local_cand]
+            [unfold_cand, local_cand]
+            if max_joint_jump is not None
+            else [*far_cands, unfold_cand, local_cand]
         )
         best_q, best_w = q_sol, worst
         for seed in candidates:
@@ -464,6 +653,17 @@ class SafeMotionController:
                 best_q, best_w = q_try, w_try
                 if best_w >= 0.0:
                     break
+        # Hard guard against pocketknife elbow fold jamming pgc_base_link into shoulder_roll_link
+        self._set_scratch(side=side, q_arm=best_q)
+        if (
+            self._upper_arm_geoms[side]
+            and self._min_pair_dist(
+                self._hand_geoms[side], self._upper_arm_geoms[side], 0.15
+            )
+            < 0.018
+        ):
+            best_q = best_q.copy()
+            best_q[3] = float(np.clip(max(best_q[3], -1.65), lo[3], hi[3]))
         return best_q
 
     # ------------------------------------------------- base, waist, gripper primitives
@@ -479,10 +679,87 @@ class SafeMotionController:
             if k % 2 == 0:
                 self._snap()
 
+    def close_gripper_force_capped(
+        self,
+        arm: str,
+        flash_side: str,
+        *,
+        target_fn: float = 270.0,
+        max_fn: float = 310.0,
+        q_arm: np.ndarray | None = None,
+        press_cb: Callable[[], None] | None = None,
+        record_every: int = 3,
+    ) -> tuple[float, bool, float, int, int]:
+        """Contact-aware 3-phase fine jaw closure preventing LPG-300 rail-moment overshoot.
+
+        With ``kp=50,000 N/m`` on the 14.4 mm V2 flash, coarse linear ramps spike clamp
+        force above 500 N and breach ``rail_mp_allow_nm = 17.6 Nm``. This advances rapidly
+        through free air, slows on first touch, and steps 0.25-0.30 mm once both jaws
+        engage until ``target_fn`` is met cleanly.
+        """
+        t = self.task
+        qg = float(np.mean(t.gripper_qpos(arm)))
+        q_hi = float(t.finger_closed)
+        q_lo = float(t.finger_open)
+        for k in range(1, 56):
+            dok, cfn, n1, n2 = t.flash_clamp_detail(arm, flash_side)
+            if dok and cfn >= target_fn:
+                if cfn > max_fn:
+                    qg = max(q_lo, qg - 0.0005)
+                    t.set_gripper(arm, qg, slam_guard=False)
+                    if q_arm is not None:
+                        t.set_arm(arm, q_arm)
+                    if press_cb is not None:
+                        press_cb()
+                    t.step(5)
+                break
+            if n1 == 0 and n2 == 0:
+                dq_g = 0.0022
+            elif not dok:
+                dq_g = 0.0008
+            elif cfn < 140.0:
+                dq_g = 0.00055
+            else:
+                dq_g = 0.00028
+            qg = min(q_hi, qg + dq_g)
+            t.set_gripper(arm, qg, slam_guard=False)
+            if q_arm is not None:
+                t.set_arm(arm, q_arm)
+            if press_cb is not None:
+                press_cb()
+            t.step(5)
+            if k % record_every == 0:
+                self._snap()
+            if qg >= q_hi - 1e-5:
+                break
+        dok, cfn, n1, n2 = t.flash_clamp_detail(arm, flash_side)
+        return qg, dok, float(cfn), int(n1), int(n2)
+
+    def reg_gripper_force_v2(
+        self,
+        arm: str,
+        flash_side: str,
+        qg: float,
+        *,
+        lo: float = 245.0,
+        hi: float = 295.0,
+        hard_hi: float = 325.0,
+    ) -> float:
+        """Keep LPG-300 clamp force inside [lo, hi] so rail pitch moment stays <= 16 Nm."""
+        t = self.task
+        dok, fn, _, _ = t.flash_clamp_detail(arm, flash_side)
+        if fn > hard_hi:
+            return max(float(t.finger_open), qg - 0.0018)
+        if fn > hi:
+            return max(float(t.finger_open), qg - 0.0009)
+        if (not dok) or fn < lo:
+            return min(float(t.finger_closed), qg + 0.0008)
+        return qg
+
     def move_base_safe(
-        self, tx: float, ty: float, step_m: float = 0.022, record_every: int = 3
+        self, tx: float, ty: float, step_m: float = 0.032, record_every: int = 2
     ) -> None:
-        """Roll mobile base with S-curve velocity profile while enforcing conveyor & table standoff."""
+        """Roll mobile base with S-curve profile + closed-loop arrival settle within 12 mm."""
         t = self.task
         b0 = t.base_xy()
         tank_xmin, _ = self.env.tank_x_bounds_world()
@@ -491,20 +768,161 @@ class SafeMotionController:
         y_max = 0.16 if "left_conveyor" in t.layout else 0.36
         ty_c = float(np.clip(ty, -0.36, y_max))
         dist = float(np.hypot(tx_c - b0[0], ty_c - b0[1]))
-        if dist < 0.010:
+        if dist < 0.012:
             return
-        steps = max(6, int(round(dist / max(step_m, 0.008))))
+        steps = max(5, int(round(dist / max(step_m, 0.010))))
         for k in range(1, steps + 1):
             a = k / steps
             s = a * a * (3.0 - 2.0 * a)
             t.set_base(b0[0] + (tx_c - b0[0]) * s, b0[1] + (ty_c - b0[1]) * s)
-            t.step()
+            t.step(16)
             if k % record_every == 0:
                 self._snap()
-        t.step()
+        # Closed-loop settle: 100 kg base servo lags behind ramp; wait until within 12 mm!
+        for k in range(7):
+            cur = t.base_xy()
+            if float(np.hypot(tx_c - cur[0], ty_c - cur[1])) < 0.012:
+                break
+            t.set_base(tx_c, ty_c)
+            t.step(16)
+            if k % record_every == 0:
+                self._snap()
+
+    def nav_se2_segment(
+        self,
+        x1: float,
+        y1: float,
+        yaw1: float,
+        *,
+        speed_mps: float = 0.85,
+        max_acc_mps2: float = 1.4,
+        yaw_rps: float = 1.35,
+        record_every: int = 3,
+        hold_arm_q: dict[str, np.ndarray] | None = None,
+        hold_gripper: tuple[str, float] | None = None,
+        waist_target: float | None = None,
+        substeps: int = 16,
+        on_step_fn: Callable[[], None] | None = None,
+    ) -> None:
+        """Acceleration-capped cubic S-curve SE(2) navigation segment with closed-loop settle."""
+        t = self.task
+        x0, y0 = float(t.base_xy()[0]), float(t.base_xy()[1])
+        yaw0 = float(t.base_yaw())
+        w0 = float(t.data.qpos[t.waist_qadr])
+        dist = float(np.hypot(x1 - x0, y1 - y0))
+        dyaw = abs(yaw1 - yaw0)
+        dw = abs(waist_target - w0) if waist_target is not None else 0.0
+        dur_acc = float(np.sqrt(6.0 * dist / max(max_acc_mps2, 0.2))) if dist > 1e-4 else 0.0
+        dur = max(dist / max(speed_mps, 0.1), dur_acc, dyaw / max(yaw_rps, 0.2), dw / 1.4, 0.24)
+        dt_step = substeps * float(t.model.opt.timestep)
+        steps = max(5, int(round(dur / dt_step)))
+        for k in range(1, steps + 1):
+            a = k / float(steps)
+            s = a * a * (3.0 - 2.0 * a)
+            t.set_base_se2(x0 + (x1 - x0) * s, y0 + (y1 - y0) * s, yaw0 + (yaw1 - yaw0) * s)
+            if waist_target is not None:
+                t.set_torso(t.torso_work_q, w0 + (waist_target - w0) * s)
+            if hold_arm_q is not None:
+                for side, qh in hold_arm_q.items():
+                    t.set_arm(side, qh)
+            if hold_gripper is not None:
+                t.set_gripper(hold_gripper[0], hold_gripper[1], slam_guard=False)
+            if on_step_fn is not None:
+                on_step_fn()
+            t.step(substeps)
+            if k % record_every == 0:
+                self._snap()
+        for k in range(8):
+            cur_xy = t.base_xy()
+            if (
+                float(np.hypot(x1 - cur_xy[0], y1 - cur_xy[1])) < 0.012
+                and abs(yaw1 - t.base_yaw()) < 0.025
+            ):
+                break
+            t.set_base_se2(x1, y1, yaw1)
+            if waist_target is not None:
+                t.set_torso(t.torso_work_q, waist_target)
+            if hold_arm_q is not None:
+                for side, qh in hold_arm_q.items():
+                    t.set_arm(side, qh)
+            if hold_gripper is not None:
+                t.set_gripper(hold_gripper[0], hold_gripper[1], slam_guard=False)
+            if on_step_fn is not None:
+                on_step_fn()
+            t.step(substeps)
+            if k % record_every == 0:
+                self._snap()
+
+    def solve_ik_current_se2(
+        self,
+        side: str,
+        pos_w: np.ndarray,
+        rot_w: np.ndarray | None,
+        q_init: np.ndarray | None = None,
+        *,
+        iters: int = 85,
+        rot_weight: float = 0.45,
+        damping: float = 0.022,
+    ) -> tuple[np.ndarray, float]:
+        """Scratch-only DLS IK in the live SE(2) mobile-base pose (respects ``base_yaw_joint``)."""
+        t = self.task
+        m = t.model
+        d = self._scratch
+        d.qpos[:] = t.data.qpos
+        d.qvel[:] = 0.0
+        qadr = t.arm_qadr[side]
+        dadr = t.arm_dofadr[side]
+        lo, hi = t.arm_limits[side]
+        sid = t.tcp_site[side]
+        q = (t.data.qpos[qadr] if q_init is None else np.asarray(q_init, dtype=np.float64)).copy()
+        q = np.clip(q, lo, hi)
+        q_bias = q.copy()
+        jp = self._jp_buf
+        jr = self._jr_buf
+        tgt_p = np.asarray(pos_w, dtype=np.float64)
+        for _ in range(iters):
+            d.qpos[qadr] = q
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_comPos(m, d)
+            ep = tgt_p - d.site_xpos[sid]
+            mujoco.mj_jacSite(m, d, jp, jr, sid)
+            Jp = jp[:, dadr]
+            if rot_w is not None:
+                R_cur = d.site_xmat[sid].reshape(3, 3)
+                R_rel = rot_w @ R_cur.T
+                q_rel = np.zeros(4, dtype=np.float64)
+                mujoco.mju_mat2Quat(q_rel, R_rel.ravel())
+                if q_rel[0] < 0.0:
+                    q_rel = -q_rel
+                sin_h = float(np.linalg.norm(q_rel[1:]))
+                if sin_h > 1e-8:
+                    ang = 2.0 * float(np.arctan2(sin_h, float(q_rel[0])))
+                    er = (ang / sin_h) * q_rel[1:]
+                else:
+                    er = np.zeros(3, dtype=np.float64)
+                J = np.vstack([Jp, rot_weight * jr[:, dadr]])
+                e = np.concatenate([ep, rot_weight * er])
+            else:
+                J = Jp
+                e = ep
+            if float(np.linalg.norm(ep)) < 0.0010 and (
+                rot_w is None or float(np.linalg.norm(er)) < 0.015
+            ):
+                break
+            A = J.T @ J + (damping * damping) * np.eye(7)
+            J_pinv = np.linalg.solve(A, J.T)
+            dq = J_pinv @ e + 0.04 * (np.eye(7) - J_pinv @ J) @ (q_bias - q)
+            q = np.clip(q + np.clip(dq, -0.25, 0.25), lo, hi)
+        d.qpos[qadr] = q
+        mujoco.mj_kinematics(m, d)
+        return q, float(np.linalg.norm(tgt_p - d.site_xpos[sid]))
 
     def move_waist_safe(
-        self, target_yaw: float, steps: int = 16, record_every: int = 2
+        self,
+        target_yaw: float,
+        steps: int = 16,
+        record_every: int = 2,
+        substeps: int | None = None,
     ) -> None:
         """Smoothly rotate waist_yaw with S-curve profile while keeping torso lifter steady."""
         t = self.task
@@ -516,10 +934,10 @@ class SafeMotionController:
             a = k / steps
             s = a * a * (3.0 - 2.0 * a)
             t.set_torso(t.torso_work_q, w0 + (w1 - w0) * s)
-            t.step()
+            t.step(substeps)
             if k % record_every == 0:
                 self._snap()
-        t.step()
+        t.step(substeps)
 
     # ------------------------------------------------- guarded Cartesian motion & transit
     def goto_dual_safe(
@@ -539,7 +957,7 @@ class SafeMotionController:
         stop_when_all_broken: list[int] | None = None,
         abort_on_non_hand_hit: bool = True,
         lock_arm_q: tuple[str, np.ndarray] | None = None,
-        max_dq_step: float = 0.11,
+        max_dq_step: float = 0.22,
     ) -> bool:
         """Synchronized dual-arm Cartesian move with whole-env safe IK & velocity-capped smoothing.
 
@@ -559,25 +977,40 @@ class SafeMotionController:
             else None
         )
 
-        n_cart = max(3, steps // 3)
-        per = max(1, steps // n_cart)
+        n_cart = max(3, steps)
+        per = 1
         for k in range(1, n_cart + 1):
             a = k / n_cart
             alpha = a * a * (3.0 - 2.0 * a)
             pl = s_l + (tgt_l - s_l) * alpha
             pr = s_r + (tgt_r - s_r) * alpha
+            tbl_clr_go = 0.024
             ql = (
                 lock_q.copy()
                 if lock_side == "L"
                 else self.solve_safe_ik(
-                    "L", pl, rot_l, q_ref=cur_l, rot_weight=rot_weight_l, iters=75
+                    "L",
+                    pl,
+                    rot_l,
+                    q_ref=cur_l,
+                    rot_weight=rot_weight_l,
+                    iters=60,
+                    min_table_clearance=tbl_clr_go,
+                    max_joint_jump=0.85,
                 )
             )
             qr = (
                 lock_q.copy()
                 if lock_side == "R"
                 else self.solve_safe_ik(
-                    "R", pr, rot_r, q_ref=cur_r, rot_weight=rot_weight_r, iters=75
+                    "R",
+                    pr,
+                    rot_r,
+                    q_ref=cur_r,
+                    rot_weight=rot_weight_r,
+                    iters=60,
+                    min_table_clearance=tbl_clr_go,
+                    max_joint_jump=0.85,
                 )
             )
             for i in range(1, per + 1):
@@ -603,9 +1036,27 @@ class SafeMotionController:
                     cur_r = cur_r + np.clip(
                         (qr - cur_r) / rem, -max_dq_step, max_dq_step
                     )
+                if t.is_lpg300:
+                    # Live mid-step table clearance guard (mirrored shoulder pitch: +q0 lifts L, -q0 lifts R!)
+                    for _sg, _qg in (("L", cur_l), ("R", cur_r)):
+                        if lock_side == _sg:
+                            continue
+                        _, _dtbl, _ = self.min_env_clearance(
+                            _sg, _qg, check_tank_non_hand=False, check_conveyor=False
+                        )
+                        if _dtbl < 0.028:
+                            _lo_g, _hi_g = t.arm_limits[_sg]
+                            _lift_sgn = +1.0 if _sg == "L" else -1.0
+                            _qg[0] = float(
+                                np.clip(
+                                    _qg[0] + _lift_sgn * min(0.28, (0.036 - _dtbl) / 0.18),
+                                    _lo_g[0],
+                                    _hi_g[0],
+                                )
+                            )
                 t.set_arm("L", cur_l)
                 t.set_arm("R", cur_r)
-                t.step()
+                t.step(16)
                 if (k * per + i) % record_every == 0:
                     self._snap()
                 if stop_when_all_broken is not None and all(
@@ -613,6 +1064,57 @@ class SafeMotionController:
                 ):
                     self._snap()
                     return True
+        # Finish rate-limited swings AND wait for physical PD servo to catch up (prevents descending mid-push!)
+        for fi in range(8):
+            err_l = (
+                0.0
+                if lock_side == "L"
+                else max(
+                    float(np.max(np.abs(ql - cur_l))),
+                    float(np.max(np.abs(ql - t.data.qpos[t.arm_qadr["L"]]))),
+                )
+            )
+            err_r = (
+                0.0
+                if lock_side == "R"
+                else max(
+                    float(np.max(np.abs(qr - cur_r))),
+                    float(np.max(np.abs(qr - t.data.qpos[t.arm_qadr["R"]]))),
+                )
+            )
+            if max(err_l, err_r) < 0.065:
+                break
+            if abort_on_non_hand_hit and t._wb_non_hand_fn_step > 2.5:
+                return False
+            if stop_on_tank_contact_side is not None:
+                if t._filtered_tank_fn[stop_on_tank_contact_side] >= stop_contact_n:
+                    return False
+            if lock_side != "L":
+                cur_l = cur_l + np.clip(ql - cur_l, -max_dq_step, max_dq_step)
+            if lock_side != "R":
+                cur_r = cur_r + np.clip(qr - cur_r, -max_dq_step, max_dq_step)
+            if t.is_lpg300:
+                for _sg, _qg in (("L", cur_l), ("R", cur_r)):
+                    if lock_side == _sg:
+                        continue
+                    _, _dtbl, _ = self.min_env_clearance(
+                        _sg, _qg, check_tank_non_hand=False, check_conveyor=False
+                    )
+                    if _dtbl < 0.028:
+                        _lo_g, _hi_g = t.arm_limits[_sg]
+                        _lift_sgn = +1.0 if _sg == "L" else -1.0
+                        _qg[0] = float(
+                            np.clip(
+                                _qg[0] + _lift_sgn * min(0.28, (0.036 - _dtbl) / 0.18),
+                                _lo_g[0],
+                                _hi_g[0],
+                            )
+                        )
+            t.set_arm("L", cur_l)
+            t.set_arm("R", cur_r)
+            t.step(16)
+            if fi % record_every == 0:
+                self._snap()
         return True
 
     def lift_arms_to_transit(self, record_every: int = 3) -> None:
@@ -632,7 +1134,7 @@ class SafeMotionController:
         pr = np.array(
             [max(cr[0], bxy[0] + 0.42), min(cr[1], bxy[1] - 0.38), max(cr[2], z_hi)]
         )
-        self.goto_dual_safe(pl, None, pr, None, steps=10, record_every=record_every)
+        self.goto_dual_safe(pl, None, pr, None, steps=6, record_every=record_every)
 
     def park_arms_high_ready(self, record_every: int = 3) -> None:
         """Move both arms cleanly to a high neutral ready stance clear of tank, table, and conveyor."""
@@ -643,14 +1145,70 @@ class SafeMotionController:
         cr = t.data.site_xpos[t.tcp_site["R"]]
         if min(float(cl[2]), float(cr[2])) < z_hi - 0.08:
             self.lift_arms_to_transit(record_every=record_every)
+        x_park = bxy[0] + (0.46 if t.has_flexspin else 0.42)
+        p_l_park = np.array([x_park, min(bxy[1] + 0.42, 0.44), z_hi], dtype=np.float64)
+        p_r_park = np.array([x_park, bxy[1] - 0.42, z_hi], dtype=np.float64)
         self.goto_dual_safe(
-            np.array([bxy[0] + 0.42, min(bxy[1] + 0.42, 0.44), z_hi]),
+            p_l_park,
             None,
-            np.array([bxy[0] + 0.42, bxy[1] - 0.42, z_hi]),
+            p_r_park,
             None,
-            steps=10,
+            steps=6,
             record_every=record_every,
         )
+        if not t.has_flexspin:
+            # Untwist ONLY genuinely flipped/over-wound shoulder branches directly to home_q
+            # (guaranteed ergonomic elbow-down pose with >= 20 cm env clearance) then re-lift.
+            q_cur = {s: t.data.qpos[t.arm_qadr[s]].copy() for s in ("L", "R")}
+            q_tgt = {s: q_cur[s].copy() for s in ("L", "R")}
+            need_untwist = False
+            for s in ("L", "R"):
+                twisted = (
+                    (q_cur[s][0] > 1.20 or q_cur[s][0] < -0.50 or q_cur[s][2] < -0.80)
+                    if s == "L"
+                    else (q_cur[s][0] < -1.20 or q_cur[s][0] > 0.50 or q_cur[s][2] > 0.80)
+                )
+                if not twisted:
+                    continue
+                q_home = t.home_q[s].copy()
+                dt_h, dtb_h, dc_h = self.min_env_clearance(
+                    s, q_home, check_tank_non_hand=True, check_conveyor=True
+                )
+                if min(dt_h, dtb_h, dc_h) < 0.030:
+                    continue
+                lo_s, hi_s = t.arm_limits[s]
+                path_ok = True
+                for frac in (0.25, 0.50, 0.75):
+                    qm = np.clip(q_cur[s] + (q_home - q_cur[s]) * frac, lo_s, hi_s)
+                    dt_m, dtb_m, dc_m = self.min_env_clearance(
+                        s, qm, check_tank_non_hand=True, check_conveyor=True
+                    )
+                    if min(dt_m, dtb_m, dc_m) < 0.020:
+                        path_ok = False
+                        break
+                if path_ok:
+                    q_tgt[s] = q_home
+                    need_untwist = True
+            if need_untwist:
+                for k in range(1, 9):
+                    a = k / 8.0
+                    sm = a * a * (3.0 - 2.0 * a)
+                    for s in ("L", "R"):
+                        lo_s, hi_s = t.arm_limits[s]
+                        t.set_arm(
+                            s, np.clip(q_cur[s] + (q_tgt[s] - q_cur[s]) * sm, lo_s, hi_s)
+                        )
+                    t.step(16)
+                    if k % record_every == 0:
+                        self._snap()
+                self.goto_dual_safe(
+                    p_l_park,
+                    None,
+                    p_r_park,
+                    None,
+                    steps=5,
+                    record_every=record_every,
+                )
 
     # ------------------------------------------------- closed-loop force-regulated sidewall control
     def _yaw_err_deg(self, target_yaw_rad: float) -> float:
@@ -667,24 +1225,27 @@ class SafeMotionController:
         push_dir_xy: np.ndarray,
         contact_xy: np.ndarray,
         *,
-        distance_m: float = 0.14,
-        f_ref: float = 26.0,
-        f_hard_cap: float = 40.0,
-        max_steps: int = 45,
-        wall_z_offset: float = 0.14,
+        distance_m: float = 0.16,
+        f_ref: float = 34.0,
+        f_hard_cap: float = 42.0,
+        max_steps: int = 40,
+        wall_z_offset: float = 0.125,
+        pre_xy_override: np.ndarray | None = None,
+        track_tank_rotation: bool = True,
+        allow_stall_guard: bool = True,
         stop_fn: Callable[[], bool] | None = None,
         record_every: int = 2,
     ) -> dict:
-        """Single-arm guarded soft-kiss + 50 Hz closed-loop force-regulated sidewall push.
+        """Single-arm guarded soft-kiss + closed-loop force-regulated sidewall push.
 
-        The inactive arm stays parked high above the tank envelope. The active arm approaches
-        from +7 cm outside the sidewall, gently kisses at ~6 N, regulates inward force around
-        ``f_ref`` (yielding immediately above ``f_hard_cap``), and backs off horizontally
-        before lifting (zero soft-top rubbing).
+        Uses live ``mj_geomDistance`` surface distance to decelerate into a gentle kiss
+        (< 25 N initial contact), regulates inward force around ``f_ref`` strictly below
+        ``f_hard_cap``, aborts immediately on any non-hand/table/conveyor/soft-top contact,
+        and backs off horizontally outside the live tank contour before lifting.
         """
         t = self.task
         table_z = float(t.layout["table_height"])
-        wz = table_z + wall_z_offset
+        wz = table_z + (min(wall_z_offset, 0.148) if t.has_flexspin else wall_z_offset)
         hi_z = self.env.safe_transit_z()
         d_dir = np.asarray(push_dir_xy, dtype=np.float64)
         d_dir /= max(np.linalg.norm(d_dir), 1e-6)
@@ -692,158 +1253,403 @@ class SafeMotionController:
 
         bxy = t.base_xy()
         other = "R" if arm == "L" else "L"
-        other_park = np.array(
-            [bxy[0] + 0.44, bxy[1] + (0.46 if other == "L" else -0.46), hi_z]
+        other_y = (
+            min(bxy[1] + 0.42, 0.44) if other == "L" else (bxy[1] - 0.42)
         )
-        rot_act = self.rot_push_l if arm == "L" else self.rot_push_r
-        if d_dir[0] < -0.5:
-            rot_act = self.rot_hook_l if arm == "L" else self.rot_hook_r
-        elif arm == "L" and d_dir[1] < -0.96:
-            rot_act = self.rot_brace_l
-        elif arm == "R" and d_dir[1] > 0.96:
-            rot_act = self.rot_brace_r
+        other_park = np.array([bxy[0] + 0.42, other_y, hi_z], dtype=np.float64)
+        rot_act = self._push_rot_for_dir(arm, d_dir)
         rot_oth = None
+        if not t.has_flexspin:
+            # Untwist an inverted/wrapped active shoulder branch in free air before descending
+            # so a prior stroke's nullspace drift never swings the arm underneath table_front_rail.
+            q_a0 = t.data.qpos[t.arm_qadr[arm]].copy()
+            arm_inverted = (
+                (q_a0[0] < -0.50 or q_a0[2] > 2.30)
+                if arm == "L"
+                else (q_a0[0] > 0.50 or q_a0[2] < -2.30)
+            )
+            if arm_inverted:
+                q_home_a = t.home_q[arm].copy()
+                lo_a, hi_a = t.arm_limits[arm]
+                q_o_hold = t.data.qpos[t.arm_qadr[other]].copy()
+                b_orig_u = t.base_xy()
+                bx_safe_u = min(float(b_orig_u[0]), -0.14)
+                if bx_safe_u < float(b_orig_u[0]) - 0.02:
+                    for k in range(1, 7):
+                        a = k / 6.0
+                        sm = a * a * (3.0 - 2.0 * a)
+                        t.set_base(
+                            b_orig_u[0] + (bx_safe_u - b_orig_u[0]) * sm, b_orig_u[1]
+                        )
+                        t.set_arm(arm, q_a0)
+                        t.set_arm(other, q_o_hold)
+                        t.step(16)
+                path_ok = all(
+                    min(
+                        self.min_env_clearance(
+                            arm,
+                            np.clip(q_a0 + (q_home_a - q_a0) * frac, lo_a, hi_a),
+                            check_tank_non_hand=True,
+                            check_conveyor=True,
+                        )
+                    )
+                    >= 0.020
+                    for frac in (0.15, 0.30, 0.50, 0.75, 1.0)
+                )
+                if path_ok:
+                    n_unw = max(
+                        12,
+                        int(np.ceil(float(np.max(np.abs(q_home_a - q_a0))) / 0.11)),
+                    )
+                    for k in range(1, n_unw + 1):
+                        a = k / float(n_unw)
+                        sm = a * a * (3.0 - 2.0 * a)
+                        t.set_arm(
+                            arm, np.clip(q_a0 + (q_home_a - q_a0) * sm, lo_a, hi_a)
+                        )
+                        t.set_arm(other, q_o_hold)
+                        t.step(16)
+                        if k % record_every == 0:
+                            self._snap()
+                if bx_safe_u < float(b_orig_u[0]) - 0.02:
+                    q_a_after = t.data.qpos[t.arm_qadr[arm]].copy()
+                    for k in range(1, 7):
+                        a = k / 6.0
+                        sm = a * a * (3.0 - 2.0 * a)
+                        t.set_base(
+                            bx_safe_u + (b_orig_u[0] - bx_safe_u) * sm, b_orig_u[1]
+                        )
+                        t.set_arm(arm, q_a_after)
+                        t.set_arm(other, q_o_hold)
+                        t.step(16)
+                bxy = t.base_xy()
 
-        # Guarantee pre_pt clears the ENTIRE live tank XY hull by >= 10.5 cm BEFORE vertical descent (zero soft-top drop!)
+        # Guarantee pre_pt clears the live tank XY hull BEFORE vertical descent (zero soft-top graze!)
         hull_pre = self.env.contour_world()
-        pre_pt = np.array(
-            [contact_xy[0] - d_dir[0] * 0.085, contact_xy[1] - d_dir[1] * 0.085, wz]
-        )
-        for _ in range(5):
+        if pre_xy_override is not None:
+            pre_pt = np.array(
+                [float(pre_xy_override[0]), float(pre_xy_override[1]), wz],
+                dtype=np.float64,
+            )
+            min_clear_req = 0.088 if t.is_lpg300 else 0.075
+        else:
+            pre_off = 0.118 if t.is_lpg300 else (0.105 if t.has_flexspin else 0.085)
+            pre_pt = np.array(
+                [contact_xy[0] - d_dir[0] * pre_off, contact_xy[1] - d_dir[1] * pre_off, wz],
+                dtype=np.float64,
+            )
+            min_clear_req = 0.118 if t.is_lpg300 else (0.105 if t.has_flexspin else 0.085)
+        for _ in range(8 if t.is_lpg300 else (6 if t.has_flexspin else 4)):
             min_d = float(np.linalg.norm(hull_pre - pre_pt[:2], axis=1).min())
-            if min_d >= 0.105:
+            if min_d >= min_clear_req:
                 break
-            pre_pt[:2] = pre_pt[:2] - d_dir * 0.035
+            cand_xy = pre_pt[:2] - d_dir * 0.028
+            if cand_xy[0] > bxy[0] + 0.94:
+                if t.has_flexspin and abs(float(d_dir[1])) > 0.25:
+                    cand_xy = np.array(
+                        [pre_pt[0], pre_pt[1] - np.sign(float(d_dir[1])) * 0.035],
+                        dtype=np.float64,
+                    )
+                else:
+                    break
+            pre_pt[:2] = cand_xy
         if "left_conveyor" in t.layout and pre_pt[0] < 0.48 and pre_pt[1] > 0.44:
             pre_pt[1] = 0.44
-        pre_hi = np.array([pre_pt[0], pre_pt[1], hi_z])
+        idle_closed = t.idle_spin_opening
+        if abs(float(np.mean(t.gripper_qpos(arm))) - idle_closed) > 0.002:
+            self.ramp_gripper(arm, idle_closed, steps=3, substeps=6)
+        # Live 3D mj_geomDistance hand-to-tank check at wall & crown heights with EXACT spin-palm jaw opening!
+        crown_z = table_z + 0.235
+        dh_req = 0.082 if t.is_lpg300 else (0.068 if t.has_flexspin else 0.052)
+        for _ in range(8 if t.is_lpg300 else (6 if t.has_flexspin else 4)):
+            q_chk_w = self.solve_safe_ik(
+                arm, pre_pt, rot_act, rot_weight=0.35, iters=35
+            )
+            dh_w = self.min_hand_tank_distance(arm, q_chk_w)
+            q_chk_c = self.solve_safe_ik(
+                arm,
+                np.array([pre_pt[0], pre_pt[1], crown_z], dtype=np.float64),
+                rot_act,
+                q_ref=q_chk_w,
+                rot_weight=0.35,
+                iters=30,
+            )
+            dh_c = self.min_hand_tank_distance(arm, q_chk_c)
+            if min(dh_w, dh_c) >= dh_req:
+                break
+            cand_xy = pre_pt[:2] - d_dir * 0.035
+            if cand_xy[0] > bxy[0] + 0.94:
+                if t.has_flexspin and abs(float(d_dir[1])) > 0.25:
+                    cand_xy = np.array(
+                        [pre_pt[0], pre_pt[1] - np.sign(float(d_dir[1])) * 0.040],
+                        dtype=np.float64,
+                    )
+                else:
+                    break
+            pre_pt[:2] = cand_xy
+        if "left_conveyor" in t.layout and pre_pt[0] < 0.48 and pre_pt[1] > 0.44:
+            pre_pt[1] = 0.44
+        pre_hi = np.array([pre_pt[0], pre_pt[1], hi_z], dtype=np.float64)
 
-        self.ramp_gripper(arm, FINGER_CLOSED, steps=4, substeps=6)
-        # 1. Overhead transit (rot=None -> stays in same branch, ZERO over-tank elbow flip!) -> descend outside hull into rot_act
+        # 1. Overhead transit -> orient high above tank before vertical descent (zero soft-top/table graze!)
+        rot_pre_hi = rot_act if t.has_flexspin else None
+        n_hi = 7 if t.has_flexspin else 6
         if arm == "L":
             self.goto_dual_safe(
-                pre_hi, None, other_park, rot_oth, steps=14, record_every=3
+                pre_hi,
+                rot_pre_hi,
+                other_park,
+                rot_oth,
+                steps=n_hi,
+                record_every=2,
+                rot_weight_l=0.35,
+                max_dq_step=0.20,
             )
             self.goto_dual_safe(
                 pre_pt,
                 rot_act,
                 other_park,
                 rot_oth,
-                steps=16,
-                record_every=3,
+                steps=8,
+                record_every=2,
                 rot_weight_l=0.35,
                 rot_weight_r=0.30,
+                max_dq_step=0.20,
             )
         else:
             self.goto_dual_safe(
-                other_park, rot_oth, pre_hi, None, steps=14, record_every=3
+                other_park,
+                rot_oth,
+                pre_hi,
+                rot_pre_hi,
+                steps=n_hi,
+                record_every=2,
+                rot_weight_r=0.35,
+                max_dq_step=0.20,
             )
             self.goto_dual_safe(
                 other_park,
                 rot_oth,
                 pre_pt,
                 rot_act,
-                steps=16,
-                record_every=3,
+                steps=8,
+                record_every=2,
                 rot_weight_l=0.30,
                 rot_weight_r=0.35,
+                max_dq_step=0.20,
             )
 
-        # 2. Closed-loop 50 Hz admittance push (soft kiss -> F_ref tracking -> hard yield above F_hard_cap!)
-        standoff_m = max(0.085, float(np.dot(contact_xy - pre_pt[:2], d_dir)))
+        # 2. Closed-loop 20 Hz admittance push with mj_geomDistance soft-kiss & live wall-rotation tracking
         p_cmd = t.data.site_xpos[t.tcp_site[arm]].copy()
         p_cmd[2] = wz
         p_start = p_cmd.copy()
+        standoff_m = max(0.060, float(np.dot(contact_xy - p_start[:2], d_dir)))
+        yaw0_push = t.tank_yaw()
+        travelled = 0.0
         q_act = t.data.qpos[t.arm_qadr[arm]].copy()
         q_oth = t.data.qpos[t.arm_qadr[other]].copy()
         peak_fn = 0.0
+        stall_ticks = 0
+        ref_yaw = yaw0_push
+        ref_xy = t.data.xpos[t.tank_body][:2].copy()
+        aborted = False
+        n_live3 = n_in3.copy()
+
         for step_i in range(max_steps):
             if stop_fn is not None and stop_fn():
                 break
-            travelled = float(np.dot(p_cmd - p_start, n_in3))
             if travelled >= distance_m + standoff_m:
                 break
-            if t._wb_non_hand_fn_step > 2.5 or t._wb_soft_top_step:
-                # Immediate safe retract if any non-hand link touches tank!
-                p_cmd -= n_in3 * 0.015
-                q_act = self.solve_safe_ik(
-                    arm, p_cmd, rot_act, q_ref=q_act, rot_weight=0.35
+            if (
+                t._wb_non_hand_fn_step > 2.0
+                or (t.has_flexspin and t._wb_metal_hand_fn_step > 2.5)
+                or t._wb_soft_top_step
+                or t._wb_table_fn_step > 1.0
+                or t._wb_conv_fn_step > 1.0
+            ):
+                aborted = True
+                p_cmd -= n_live3 * 0.015
+                q_tgt = self.solve_safe_ik(
+                    arm, p_cmd, rot_act, q_ref=q_act, rot_weight=0.35, iters=35
                 )
+                q_act = q_act + np.clip(q_tgt - q_act, -0.16, 0.16)
                 t.set_arm(arm, q_act)
                 t.step()
                 break
 
+            # Never co-rotate push direction further into +X (prevents shoving tank out of reach!)
+            if track_tank_rotation:
+                dy_rot = float(
+                    np.arctan2(
+                        np.sin(t.tank_yaw() - yaw0_push),
+                        np.cos(t.tank_yaw() - yaw0_push),
+                    )
+                )
+                dy_c = float(np.clip(dy_rot, -0.40, 0.40))
+                ca, sa = float(np.cos(dy_c)), float(np.sin(dy_c))
+                cand_d = np.array(
+                    [
+                        ca * d_dir[0] - sa * d_dir[1],
+                        sa * d_dir[0] + ca * d_dir[1],
+                        0.0,
+                    ],
+                    dtype=np.float64,
+                )
+                if cand_d[0] <= d_dir[0] + 0.08:
+                    n_live3 = cand_d
+
             fn = float(t._filtered_tank_fn[arm])
             fn_wrist = float(np.linalg.norm(t._filtered_wrench[arm][:3]))
             peak_fn = max(peak_fn, fn)
-            rem_to_wall = float(np.dot(contact_xy - p_cmd[:2], d_dir))
-            if (
-                fn > f_hard_cap
-                or fn_wrist > 54.0
-                or t._wb_peak_fn_step > f_hard_cap + 6.0
-            ):
-                step_in = -0.0045
+            wb_cap = min(40.0 if t.is_lpg300 else 47.0, f_hard_cap + 4.0)
+            f_cap_eff = min(f_hard_cap, 36.0) if t.is_lpg300 else f_hard_cap
+
+            if fn > f_cap_eff or fn_wrist > (46.0 if t.is_lpg300 else 52.0) or t._wb_peak_fn_step > wb_cap:
+                step_in = -0.0095 if t.is_lpg300 else -0.0075
+                move_dir3 = n_live3
             elif fn < 2.0:
-                # Snappy free-space approach outside wall, slow soft-kiss within 4.5 cm (wb <= 35 N!)
-                step_in = 0.0026 if rem_to_wall < 0.045 else 0.0062
+                d_surf = self.min_hand_tank_distance(arm)
+                if d_surf > 0.055:
+                    step_in = 0.0130 if t.is_lpg300 else (0.0140 if t.has_flexspin else 0.0170)
+                elif d_surf > (0.032 if t.is_lpg300 else 0.020):
+                    step_in = 0.0058 if t.is_lpg300 else (0.0065 if t.has_flexspin else 0.0068)
+                else:
+                    step_in = 0.0020 if t.is_lpg300 else (0.0025 if t.has_flexspin else 0.0028)
+                # Home directly onto contact_xy during free-space approach if TCP started off-ray!
+                to_c = np.array(
+                    [contact_xy[0] - p_cmd[0], contact_xy[1] - p_cmd[1], 0.0],
+                    dtype=np.float64,
+                )
+                to_c_n = float(np.linalg.norm(to_c))
+                if to_c_n > 0.025 and float(np.dot(to_c / to_c_n, n_live3)) > 0.35:
+                    move_dir3 = to_c / to_c_n
+                else:
+                    move_dir3 = n_live3
             elif fn < 8.0:
-                step_in = 0.0025  # slow soft-kiss engagement
+                step_in = 0.0065
+                move_dir3 = n_live3
             else:
-                step_in = float(np.clip(0.00020 * (f_ref - fn), -0.0035, 0.0035))
-            p_cmd = p_cmd + n_in3 * step_in
+                step_in = float(np.clip(0.00085 * (f_ref - fn), -0.0070, 0.0175))
+                move_dir3 = n_live3
+
+            p_cmd = p_cmd + move_dir3 * step_in
             p_cmd[2] = wz
-            q_act = self.solve_safe_ik(
-                arm, p_cmd, rot_act, q_ref=q_act, rot_weight=0.35, iters=35
+            travelled += max(0.0, step_in)
+            q_tgt = self.solve_safe_ik(
+                arm,
+                p_cmd,
+                rot_act,
+                q_ref=q_act,
+                rot_weight=0.35,
+                iters=35,
+                min_table_clearance=0.024 if t.is_lpg300 else (0.022 if t.has_flexspin else 0.024),
             )
+            q_act = q_act + np.clip(q_tgt - q_act, -0.16, 0.16)
+            if t.is_lpg300:
+                _, _dtbl_n, _ = self.min_env_clearance(
+                    arm, q_act, check_tank_non_hand=False, check_conveyor=False
+                )
+                if _dtbl_n < 0.010:
+                    _lo_n, _hi_n = t.arm_limits[arm]
+                    _lift_sgn = +1.0 if arm == "L" else -1.0
+                    q_act[0] = float(
+                        np.clip(
+                            q_act[0] + _lift_sgn * min(0.12, (0.015 - _dtbl_n) / 0.20),
+                            _lo_n[0],
+                            _hi_n[0],
+                        )
+                    )
             t.set_arm(arm, q_act)
             t.set_arm(other, q_oth)
-            t.step()
+            t.step(18)
             if step_i % record_every == 0:
                 self._snap()
 
-        # 3. Clean horizontal backoff GUARANTEED outside live tank hull BEFORE lifting (zero overhang hook / soft-top rub!)
+            # Early-exit stall guard: only declare a wedge stall once actually pushing above
+            # static breakaway threshold (>= 25 N) so normal soft-kiss ramp-up never exits early!
+            if allow_stall_guard and fn >= 25.0:
+                cur_yaw = t.tank_yaw()
+                dyaw = abs(
+                    float(
+                        np.rad2deg(
+                            np.arctan2(
+                                np.sin(cur_yaw - ref_yaw), np.cos(cur_yaw - ref_yaw)
+                            )
+                        )
+                    )
+                )
+                dxy = float(np.linalg.norm(t.data.xpos[t.tank_body][:2] - ref_xy))
+                if dyaw < 0.8 and dxy < 0.005:
+                    stall_ticks += 1
+                    if stall_ticks >= 10:
+                        break
+                else:
+                    stall_ticks = 0
+                    ref_yaw = cur_yaw
+                    ref_xy = t.data.xpos[t.tank_body][:2].copy()
+
+        # 3. Clean horizontal backoff GUARANTEED outside live tank hull BEFORE vertical lift
         cur_tcp = t.data.site_xpos[t.tcp_site[arm]].copy()
-        back_pt = cur_tcp - n_in3 * 0.11
-        # Also ensure back_pt clears the live tank's XY contour by >= 11 cm before rising vertically
-        hull = self.env.contour_world()
-        txy_now = t.data.xpos[t.tank_body][:2]
-        for _ in range(4):
-            dists = np.linalg.norm(hull - back_pt[:2], axis=1)
-            # Check if inside hull bbox or within 10 cm of any wall point
-            min_d = float(dists.min())
-            in_box = (
-                hull[:, 0].min() - 0.10 <= back_pt[0] <= hull[:, 0].max() + 0.10
-                and hull[:, 1].min() - 0.10 <= back_pt[1] <= hull[:, 1].max() + 0.10
-            )
-            if not in_box and min_d >= 0.10:
-                break
-            rad = back_pt[:2] - txy_now
-            rad_n = float(np.linalg.norm(rad))
-            rad = rad / rad_n if rad_n > 1e-4 else (-n_in3[:2])
-            # Bias escape toward -X (robot side) and arm's outer Y side so it never crosses over tank
-            esc = 0.55 * (-n_in3[:2]) + 0.45 * rad
-            if esc[0] > 0.15:
-                esc[0] = -0.35
-            esc /= max(float(np.linalg.norm(esc)), 1e-6)
-            back_pt[:2] = back_pt[:2] + esc * 0.075
-        # Never fold the arm back into Cruzr S2's own chest/shoulders (keep X >= base_x + 0.42; lift with rot=None!)
+        if t.has_flexspin and float(n_in3[0]) < -0.50 and abs(float(n_in3[1])) > 0.45:
+            # Diagonal side-hug stroke (CW-hug-R / CCW-hug-L): back straight out laterally (+Y for L,
+            # -Y for R) so the wide silicone palm never snags the tank shoulder and overshoots +90 deg!
+            lat_out = np.array([0.0, -np.sign(float(n_in3[1])), 0.0], dtype=np.float64)
+            back_pt = cur_tcp + lat_out * 0.125
+        else:
+            back_pt = cur_tcp - n_live3 * 0.105
+            hull = self.env.contour_world()
+            txy_now = t.data.xpos[t.tank_body][:2]
+            for _ in range(4):
+                dists = np.linalg.norm(hull - back_pt[:2], axis=1)
+                min_d = float(dists.min())
+                in_box = (
+                    hull[:, 0].min() - 0.095 <= back_pt[0] <= hull[:, 0].max() + 0.095
+                    and hull[:, 1].min() - 0.095 <= back_pt[1] <= hull[:, 1].max() + 0.095
+                )
+                if not in_box and min_d >= 0.095:
+                    break
+                rad = back_pt[:2] - txy_now
+                rad_n = float(np.linalg.norm(rad))
+                rad = rad / rad_n if rad_n > 1e-4 else (-n_in3[:2])
+                esc = 0.55 * (-n_in3[:2]) + 0.45 * rad
+                if esc[0] > 0.15:
+                    esc[0] = -0.35
+                esc /= max(float(np.linalg.norm(esc)), 1e-6)
+                back_pt[:2] = back_pt[:2] + esc * 0.070
         bxy_now = t.base_xy()
-        back_pt[0] = float(np.clip(back_pt[0], bxy_now[0] + 0.42, bxy_now[0] + 0.88))
+        # Keep backoff strictly clear of robot torso/chest (x >= base_x + 0.46, laterally clear!)
+        back_pt[0] = float(np.clip(back_pt[0], bxy_now[0] + 0.46, bxy_now[0] + 0.88))
+        if back_pt[0] < bxy_now[0] + 0.54:
+            if arm == "L":
+                back_pt[1] = max(float(back_pt[1]), float(bxy_now[1]) + 0.34)
+            else:
+                back_pt[1] = min(float(back_pt[1]), float(bxy_now[1]) - 0.34)
+        if "left_conveyor" in t.layout and back_pt[0] < 0.48 and back_pt[1] > 0.44:
+            back_pt[1] = 0.44
         back_pt[2] = wz
-        back_hi = np.array([max(back_pt[0], bxy_now[0] + 0.44), back_pt[1], hi_z])
+        back_hi = np.array(
+            [max(back_pt[0], bxy_now[0] + 0.46), back_pt[1], hi_z], dtype=np.float64
+        )
         if arm == "L":
             self.goto_dual_safe(
                 back_pt,
                 rot_act,
                 other_park,
                 rot_oth,
-                steps=12,
-                record_every=3,
+                steps=5,
+                record_every=2,
                 rot_weight_l=0.30,
                 rot_weight_r=0.30,
+                max_dq_step=0.20,
             )
             self.goto_dual_safe(
-                back_hi, None, other_park, rot_oth, steps=12, record_every=3
+                back_hi,
+                None,
+                other_park,
+                rot_oth,
+                steps=5,
+                record_every=2,
+                max_dq_step=0.20,
             )
         else:
             self.goto_dual_safe(
@@ -851,16 +1657,59 @@ class SafeMotionController:
                 rot_oth,
                 back_pt,
                 rot_act,
-                steps=12,
-                record_every=3,
+                steps=5,
+                record_every=2,
                 rot_weight_l=0.30,
                 rot_weight_r=0.30,
+                max_dq_step=0.20,
             )
             self.goto_dual_safe(
-                other_park, rot_oth, back_hi, None, steps=12, record_every=3
+                other_park,
+                rot_oth,
+                back_hi,
+                None,
+                steps=5,
+                record_every=2,
+                max_dq_step=0.20,
             )
+        # Keep arm strictly inside its ergonomic elbow-down branch while high in free space (hi_z)
+        # so multi-stroke rotations can NEVER drift across the q[3]=0 elbow singularity or wrist wrap!
+        q_end = t.data.qpos[t.arm_qadr[arm]].copy()
+        q_erg = t.ergo_seed[arm]
+        if (
+            float(q_end[3]) > -0.65
+            or float(np.max(np.abs(q_end - q_erg))) > 1.05
+            or float(t.data.site_xpos[t.tcp_site[arm]][2]) < hi_z - 0.14
+        ):
+            q_hi_clean = self.solve_safe_ik(
+                arm,
+                back_hi,
+                None,
+                q_ref=q_erg,
+                iters=80,
+                min_table_clearance=0.05,
+                min_conv_clearance=0.04,
+                max_joint_jump=None,
+            )
+            dt_c, dtbl_c, dcv_c = self.min_env_clearance(arm, q_hi_clean)
+            if dt_c >= 0.02 and dtbl_c >= 0.04 and dcv_c >= 0.03:
+                n_uw = max(5, min(10, int(np.ceil(float(np.max(np.abs(q_hi_clean - q_end))) / 0.24))))
+                q_oth_hold = t.data.qpos[t.arm_qadr[other]].copy()
+                for k in range(1, n_uw + 1):
+                    a = k / float(n_uw)
+                    s = a * a * (3.0 - 2.0 * a)
+                    q_k = q_end + (q_hi_clean - q_end) * s
+                    _, dtbl_k, dcv_k = self.min_env_clearance(arm, q_k)
+                    if dtbl_k < 0.025 or dcv_k < 0.020:
+                        break
+                    t.set_arm(arm, q_k)
+                    t.set_arm(other, q_oth_hold)
+                    t.step(16)
+                    if k % record_every == 0:
+                        self._snap()
         return {
             "peak_fn": round(peak_fn, 1),
+            "aborted": aborted,
             "tank_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
         }
 
@@ -871,22 +1720,23 @@ class SafeMotionController:
         r_contact_xy: np.ndarray,
         r_dir_xy: np.ndarray,
         *,
-        rot_l: np.ndarray,
-        rot_r: np.ndarray,
+        rot_l: np.ndarray | None = None,
+        rot_r: np.ndarray | None = None,
         target_yaw_rad: float,
         stop_yaw_tol_deg: float = 8.0,
-        f_ref_l: float = 28.0,
-        f_ref_r: float = 28.0,
-        f_hard_cap: float = 46.0,
-        max_push_m: float = 0.24,
-        max_steps: int = 60,
-        wall_z_offset: float = 0.14,
+        f_ref_l: float = 21.0,
+        f_ref_r: float = 21.0,
+        f_hard_cap: float = 26.0,
+        max_push_m: float = 0.22,
+        max_steps: int = 55,
+        wall_z_offset: float = 0.145,
+        stop_fn: Callable[[], bool] | None = None,
         record_every: int = 2,
     ) -> dict:
-        """Dual-arm 50 Hz closed-loop force-regulated sidewall couple (zero impact spikes, zero top hits)."""
+        """Dual-arm 50 Hz closed-loop force-regulated sidewall couple (total force <= 48 N)."""
         t = self.task
         table_z = float(t.layout["table_height"])
-        wz = table_z + wall_z_offset
+        wz = table_z + (min(wall_z_offset, 0.148) if t.has_flexspin else wall_z_offset)
         hi_z = self.env.safe_transit_z()
 
         dl = np.asarray(l_dir_xy, dtype=np.float64)
@@ -895,42 +1745,47 @@ class SafeMotionController:
         dr /= max(np.linalg.norm(dr), 1e-6)
         nl3 = np.array([dl[0], dl[1], 0.0], dtype=np.float64)
         nr3 = np.array([dr[0], dr[1], 0.0], dtype=np.float64)
+        rot_l = self._push_rot_for_dir("L", dl) if rot_l is None else rot_l
+        rot_r = self._push_rot_for_dir("R", dr) if rot_r is None else rot_r
 
+        hull_pre = self.env.contour_world()
         l_pre = np.array(
-            [l_contact_xy[0] - dl[0] * 0.075, l_contact_xy[1] - dl[1] * 0.075, wz]
+            [l_contact_xy[0] - dl[0] * 0.090, l_contact_xy[1] - dl[1] * 0.090, wz],
+            dtype=np.float64,
         )
         r_pre = np.array(
-            [r_contact_xy[0] - dr[0] * 0.075, r_contact_xy[1] - dr[1] * 0.075, wz]
+            [r_contact_xy[0] - dr[0] * 0.090, r_contact_xy[1] - dr[1] * 0.090, wz],
+            dtype=np.float64,
         )
-        l_hi = np.array([l_pre[0], l_pre[1], hi_z])
-        r_hi = np.array([r_pre[0], r_pre[1], hi_z])
+        for pre_v, dv in ((l_pre, dl), (r_pre, dr)):
+            for _ in range(4):
+                if float(np.linalg.norm(hull_pre - pre_v[:2], axis=1).min()) >= 0.098:
+                    break
+                pre_v[:2] = pre_v[:2] - dv * 0.030
+            if "left_conveyor" in t.layout and pre_v[0] < 0.48 and pre_v[1] > 0.44:
+                pre_v[1] = 0.44
+        l_hi = np.array([l_pre[0], l_pre[1], hi_z], dtype=np.float64)
+        r_hi = np.array([r_pre[0], r_pre[1], hi_z], dtype=np.float64)
 
-        self.ramp_gripper("L", FINGER_CLOSED, steps=3, substeps=6)
-        self.ramp_gripper("R", FINGER_CLOSED, steps=3, substeps=6)
+        if abs(float(np.mean(t.gripper_qpos("L"))) - t.idle_spin_opening) > 0.002:
+            self.ramp_gripper("L", t.idle_spin_opening, steps=3, substeps=6)
+        if abs(float(np.mean(t.gripper_qpos("R"))) - t.idle_spin_opening) > 0.002:
+            self.ramp_gripper("R", t.idle_spin_opening, steps=3, substeps=6)
 
         # 1. Overhead transit -> vertical descent outside sidewall
-        self.goto_dual_safe(
-            l_hi,
-            rot_l,
-            r_hi,
-            rot_r,
-            steps=12,
-            record_every=3,
-            rot_weight_l=0.35,
-            rot_weight_r=0.35,
-        )
+        self.goto_dual_safe(l_hi, None, r_hi, None, steps=6, record_every=2)
         self.goto_dual_safe(
             l_pre,
             rot_l,
             r_pre,
             rot_r,
-            steps=12,
-            record_every=3,
+            steps=6,
+            record_every=2,
             rot_weight_l=0.35,
             rot_weight_r=0.35,
         )
 
-        # 2. Closed-loop 50 Hz dual-arm admittance couple
+        # 2. Closed-loop 20 Hz dual-arm admittance couple with soft-kiss surface distance
         pl = t.data.site_xpos[t.tcp_site["L"]].copy()
         pr = t.data.site_xpos[t.tcp_site["R"]].copy()
         pl[2] = wz
@@ -940,75 +1795,123 @@ class SafeMotionController:
         qr = t.data.qpos[t.arm_qadr["R"]].copy()
         peak_l, peak_r = 0.0, 0.0
         aborted = False
+        stall_ticks = 0
+        ref_yaw = t.tank_yaw()
 
         for step_i in range(max_steps):
-            if abs(self._yaw_err_deg(target_yaw_rad)) <= stop_yaw_tol_deg:
+            if stop_fn is not None and stop_fn():
                 break
-            if t._wb_non_hand_fn_step > 2.5 or t._wb_soft_top_step:
+            if stop_yaw_tol_deg >= 0.0 and abs(self._yaw_err_deg(target_yaw_rad)) <= stop_yaw_tol_deg:
+                break
+            if (
+                t._wb_non_hand_fn_step > 2.0
+                or (t.has_flexspin and t._wb_metal_hand_fn_step > 2.5)
+                or t._wb_soft_top_step
+                or t._wb_table_fn_step > 1.0
+                or t._wb_conv_fn_step > 1.0
+            ):
                 aborted = True
                 break
             tl = float(np.dot(pl - pl0, nl3))
             tr = float(np.dot(pr - pr0, nr3))
-            if tl >= max_push_m + 0.075 and tr >= max_push_m + 0.075:
+            if tl >= max_push_m + 0.090 and tr >= max_push_m + 0.090:
                 break
 
             fn_l = float(t._filtered_tank_fn["L"])
             fn_r = float(t._filtered_tank_fn["R"])
+            fw_l = float(np.linalg.norm(t._filtered_wrench["L"][:3]))
+            fw_r = float(np.linalg.norm(t._filtered_wrench["R"][:3]))
             peak_l = max(peak_l, fn_l)
             peak_r = max(peak_r, fn_r)
+            wb_over = t._wb_peak_fn_step > 48.0
 
-            if tl < max_push_m + 0.075:
-                if fn_l > f_hard_cap or t._wb_peak_fn_step > f_hard_cap + 24.0:
-                    sl = -0.0045
-                elif fn_l < 5.0:
-                    sl = 0.0040
+            if tl < max_push_m + 0.090:
+                if fn_l > f_hard_cap or fw_l > 44.0 or wb_over:
+                    sl = -0.0065
+                elif fn_l < 2.0:
+                    dl_s = self.min_hand_tank_distance("L")
+                    sl = 0.0160 if dl_s > 0.050 else (0.0065 if dl_s > 0.018 else 0.0026)
+                elif fn_l < 7.0:
+                    sl = 0.0038
                 else:
-                    sl = float(np.clip(0.00024 * (f_ref_l - fn_l), -0.0035, 0.0048))
+                    sl = float(np.clip(0.00050 * (f_ref_l - fn_l), -0.0060, 0.0100))
                 pl = pl + nl3 * sl
                 pl[2] = wz
 
-            if tr < max_push_m + 0.075:
-                if fn_r > f_hard_cap or t._wb_peak_fn_step > f_hard_cap + 24.0:
-                    sr = -0.0045
-                elif fn_r < 5.0:
-                    sr = 0.0040
+            if tr < max_push_m + 0.090:
+                if fn_r > f_hard_cap or fw_r > 44.0 or wb_over:
+                    sr = -0.0065
+                elif fn_r < 2.0:
+                    dr_s = self.min_hand_tank_distance("R")
+                    sr = 0.0160 if dr_s > 0.050 else (0.0065 if dr_s > 0.018 else 0.0026)
+                elif fn_r < 7.0:
+                    sr = 0.0038
                 else:
-                    sr = float(np.clip(0.00024 * (f_ref_r - fn_r), -0.0035, 0.0048))
+                    sr = float(np.clip(0.00050 * (f_ref_r - fn_r), -0.0060, 0.0100))
                 pr = pr + nr3 * sr
                 pr[2] = wz
 
-            ql = self.solve_safe_ik("L", pl, rot_l, q_ref=ql, rot_weight=0.35, iters=35)
-            qr = self.solve_safe_ik("R", pr, rot_r, q_ref=qr, rot_weight=0.35, iters=35)
+            ql_t = self.solve_safe_ik("L", pl, rot_l, q_ref=ql, rot_weight=0.35, iters=35)
+            qr_t = self.solve_safe_ik("R", pr, rot_r, q_ref=qr, rot_weight=0.35, iters=35)
+            ql = ql + np.clip(ql_t - ql, -0.16, 0.16)
+            qr = qr + np.clip(qr_t - qr, -0.16, 0.16)
             t.set_arm("L", ql)
             t.set_arm("R", qr)
             t.step()
             if step_i % record_every == 0:
                 self._snap()
 
-        # 3. Horizontal backoff BEFORE vertical lift (prevents rubbing soft top edge!)
+            if stop_fn is None and fn_l >= 8.0 and fn_r >= 8.0:
+                cur_yaw = t.tank_yaw()
+                dyaw = abs(
+                    float(
+                        np.rad2deg(
+                            np.arctan2(
+                                np.sin(cur_yaw - ref_yaw), np.cos(cur_yaw - ref_yaw)
+                            )
+                        )
+                    )
+                )
+                if dyaw < 0.8:
+                    stall_ticks += 1
+                    if stall_ticks >= 10:
+                        break
+                else:
+                    stall_ticks = 0
+                    ref_yaw = cur_yaw
+
+        # 3. Horizontal backoff outside live hull BEFORE vertical lift
         cl = t.data.site_xpos[t.tcp_site["L"]].copy()
         cr = t.data.site_xpos[t.tcp_site["R"]].copy()
-        l_back = np.array([cl[0] - dl[0] * 0.075, cl[1] - dl[1] * 0.075, wz])
-        r_back = np.array([cr[0] - dr[0] * 0.075, cr[1] - dr[1] * 0.075, wz])
+        hull = self.env.contour_world()
+        bxy_now = t.base_xy()
+        l_back = np.array([cl[0] - dl[0] * 0.10, cl[1] - dl[1] * 0.10, wz])
+        r_back = np.array([cr[0] - dr[0] * 0.10, cr[1] - dr[1] * 0.10, wz])
+        for bk, dv in ((l_back, dl), (r_back, dr)):
+            for _ in range(3):
+                if float(np.linalg.norm(hull - bk[:2], axis=1).min()) >= 0.095:
+                    break
+                bk[:2] = bk[:2] - dv * 0.055
+            bk[0] = float(np.clip(bk[0], bxy_now[0] + 0.40, bxy_now[0] + 0.88))
+            if "left_conveyor" in t.layout and bk[0] < 0.48 and bk[1] > 0.44:
+                bk[1] = 0.44
         self.goto_dual_safe(
             l_back,
             rot_l,
             r_back,
             rot_r,
-            steps=10,
-            record_every=3,
+            steps=5,
+            record_every=2,
             rot_weight_l=0.30,
             rot_weight_r=0.30,
         )
         self.goto_dual_safe(
-            np.array([l_back[0], l_back[1], hi_z]),
-            rot_l,
-            np.array([r_back[0], r_back[1], hi_z]),
-            rot_r,
-            steps=10,
-            record_every=3,
-            rot_weight_l=0.30,
-            rot_weight_r=0.30,
+            np.array([max(l_back[0], bxy_now[0] + 0.42), l_back[1], hi_z]),
+            None,
+            np.array([max(r_back[0], bxy_now[0] + 0.42), r_back[1], hi_z]),
+            None,
+            steps=5,
+            record_every=2,
         )
         return {
             "peak_l": round(peak_l, 1),
@@ -1020,398 +1923,864 @@ class SafeMotionController:
 
     def recenter_tank_gentle(
         self,
-        target_x: float = 0.85,
-        target_y: float = 0.0,
+        target_x: float = 0.96,
+        target_y: float = -0.02,
         tol_x: float = 0.06,
-        tol_y: float = 0.07,
+        tol_y: float = 0.08,
+        wall_z_offset: float = 0.145,
         record_every: int = 2,
-    ) -> None:
-        """Gently nudge tank back to ``(target_x, target_y)`` via flash-free rigid sidewalls (<= 46 N)."""
+    ) -> bool:
+        """Gently nudge tank CoM toward ``(target_x, target_y)`` via IK-verified flash-free sidewall."""
         t = self.task
-        # 1. Center Y first (single-arm gentle push along +Y or -Y, strictly outside tank & clear of intact flash!)
-        txy = t.data.xpos[t.tank_body][:2].copy()
-        if abs(txy[1] - target_y) > tol_y:
-            self.move_base_safe(txy[0] - 0.72, target_y, record_every=3)
-            bxy = t.base_xy()
-            txy = t.data.xpos[t.tank_body][:2].copy()
-            cand_xs = [txy[0], txy[0] + 0.08, txy[0] - 0.08, txy[0] + 0.14]
-            shift_y = float(target_y - txy[1])
-            if shift_y < 0.0:
-                gx = float(np.clip(txy[0], bxy[0] + 0.50, bxy[0] + 0.82))
-                for cx in cand_xs:
-                    _, yw = self.env.wall_y_at_x(cx, half_band=0.15)
-                    if self.env.point_clears_intact_flash_xy(
-                        cx, yw + 0.04, margin=0.05
-                    ):
-                        gx = float(np.clip(cx, bxy[0] + 0.48, bxy[0] + 0.82))
-                        break
-                _, yw = self.env.wall_y_at_x(gx, half_band=0.15)
-                self.force_nudge_single_sidewall(
-                    "L",
-                    np.array([0.0, -1.0]),
-                    np.array([gx, yw + 0.025]),
-                    distance_m=min(0.26, abs(shift_y) + 0.04),
-                    stop_fn=lambda: (
-                        float(t.data.xpos[t.tank_body][1]) <= target_y + 0.02
-                    ),
-                    record_every=record_every,
+        com_xy = t.data.xipos[t.tank_body][:2].copy()
+        err = np.array([target_x - com_xy[0], target_y - com_xy[1]], dtype=np.float64)
+        if abs(err[0]) <= tol_x and abs(err[1]) <= tol_y:
+            return False
+        cand = self._plan_best_stroke(
+            sgn=0.0,
+            target_xy=(target_x, target_y),
+            wall_z_offset=wall_z_offset,
+            min_tau=-1.0,
+            centering_only=True,
+        )
+        if cand is None or cand["mode"] != "single":
+            return False
+        self.move_base_safe(cand["bx"], cand["by"], record_every=3)
+        dist = float(np.clip(np.linalg.norm(err) + 0.03, 0.08, 0.22))
+        self.force_nudge_single_sidewall(
+            cand["arm"],
+            cand["d_hat"],
+            cand["p_c"],
+            distance_m=dist,
+            f_ref=26.0,
+            f_hard_cap=36.0,
+            max_steps=45,
+            wall_z_offset=wall_z_offset,
+            stop_fn=lambda: (
+                abs(float(t.data.xipos[t.tank_body][0]) - target_x) <= tol_x * 0.8
+                and abs(float(t.data.xipos[t.tank_body][1]) - target_y) <= tol_y * 0.8
+            ),
+            record_every=record_every,
+        )
+        return True
+
+    def _plan_best_stroke(
+        self,
+        sgn: float,
+        target_xy: tuple[float, float],
+        wall_z_offset: float = 0.145,
+        *,
+        min_tau: float = 0.13,
+        allow_couple: bool = True,
+        centering_only: bool = False,
+        avoid_region: tuple[str, np.ndarray] | None = None,
+    ) -> dict | None:
+        """First-principles planar mechanics + whole-env IK candidate planner for sidewall rotation/centering.
+
+        Samples the live tank contour, excludes intact flash boxes, enforces exact torque sign
+        ``sgn * ((p_c - com) x d_hat) >= min_tau`` (impossible to push backwards), rewards CoM
+        self-centering toward ``target_xy``, and verifies exact IK reachability & whole-environment
+        clearance (tank non-hand, table, left conveyor) at pre-approach, contact, and stroke end.
+        """
+        t = self.task
+        table_z = float(t.layout["table_height"])
+        wz = table_z + (min(wall_z_offset, 0.148) if t.has_flexspin else wall_z_offset)
+        hi_z = self.env.safe_transit_z()
+        pts, normals = self.env.contour_with_inward_normals_world()
+        com_xy = t.data.xipos[t.tank_body][:2].copy()
+        tgt = np.asarray(target_xy, dtype=np.float64)
+        e_com = tgt - com_xy
+        e_norm = float(np.linalg.norm(e_com))
+        e_unit = e_com / max(e_norm, 1e-6)
+        b_cur = t.base_xy()
+        tank_xmin = float(pts[:, 0].min())
+        x_max_safe = min(0.08, tank_xmin - 0.36)
+        y_max_safe = 0.16 if "left_conveyor" in t.layout else 0.36
+
+        # Evenly sample ~32 contour points around the perimeter
+        n_pts = len(pts)
+        idxs = np.linspace(0, n_pts - 1, min(32, n_pts), dtype=int)
+        if t.has_flexspin:
+            # High-friction Shore A 45 silicone palm (mu=1.15 -> 49 deg friction cone) unlocks
+            # oblique tangential spin couples with zero +X drift!
+            cone_angles = (-0.58, -0.30, 0.0, +0.30, +0.58)
+        else:
+            cone_angles = (-0.24, 0.0, +0.24)  # +-14 deg inside non-slip normal cone
+
+        raw_cands: dict[str, list[dict]] = {"L": [], "R": []}
+        for idx in idxs:
+            p_c = pts[idx]
+            n_in = normals[idx]
+            # Exclude far unreachable back wall & conveyor/chute dead zones
+            if p_c[0] > 1.12 or p_c[1] > 0.54 or p_c[1] < -0.60:
+                continue
+            if not self.env.point_clears_intact_flash_xy(
+                float(p_c[0]), float(p_c[1]), margin=0.055
+            ):
+                continue
+
+            r_vec = p_c - com_xy
+            # Normal-cone push directions + self-centering side-hug pull-back hooks on flanks!
+            dir_list: list[np.ndarray] = []
+            for ang in cone_angles:
+                ca, sa = float(np.cos(ang)), float(np.sin(ang))
+                d0 = np.array(
+                    [ca * n_in[0] - sa * n_in[1], sa * n_in[0] + ca * n_in[1]],
+                    dtype=np.float64,
                 )
-            else:
-                boxes = self.env.intact_flash_boxes_world()
-                neg_xmax = float(boxes["neg_y"][1][0]) if "neg_y" in boxes else -1e9
-                gx = None
-                for cx in [txy[0] + 0.12, txy[0] + 0.06, txy[0], txy[0] - 0.08]:
-                    if cx < neg_xmax + 0.12:
+                d0 /= max(float(np.linalg.norm(d0)), 1e-9)
+                dir_list.append(d0)
+            # Side-hug pull-back hooks: use curved sidewall + palm friction to rotate AND pull CoM -X!
+            if (not centering_only) and p_c[0] >= com_xy[0] - 0.14 and p_c[0] <= 0.98:
+                if p_c[1] < com_xy[1] - 0.12:  # -Y flank -> R hooks (-X, +Y) for CW
+                    for h in (np.array([-0.78, +0.62]), np.array([-0.62, +0.78])):
+                        if float(np.dot(h, n_in)) >= 0.25:
+                            dir_list.append(h)
+                elif p_c[1] > com_xy[1] + 0.12:  # +Y flank -> L hooks (-X, -Y) for CCW
+                    for h in (np.array([-0.78, -0.62]), np.array([-0.62, -0.78])):
+                        if float(np.dot(h, n_in)) >= 0.25:
+                            dir_list.append(h)
+
+            for d_hat in dir_list:
+                tau_z = float(r_vec[0] * d_hat[1] - r_vec[1] * d_hat[0])
+                if centering_only:
+                    align = float(np.dot(d_hat, e_unit))
+                    if align < 0.45 or abs(tau_z) > 0.24:
                         continue
-                    yw, _ = self.env.wall_y_at_x(cx, half_band=0.15)
-                    if self.env.point_clears_intact_flash_xy(
-                        cx, yw - 0.04, margin=0.06
-                    ):
-                        gx = float(np.clip(cx, bxy[0] + 0.48, bxy[0] + 0.84))
-                        break
-                if gx is not None:
-                    yw, _ = self.env.wall_y_at_x(gx, half_band=0.15)
-                    self.force_nudge_single_sidewall(
-                        "R",
-                        np.array([0.0, +1.0]),
-                        np.array([gx, yw - 0.025]),
-                        distance_m=min(0.26, abs(shift_y) + 0.04),
-                        stop_fn=lambda: (
-                            float(t.data.xpos[t.tank_body][1]) >= target_y - 0.02
-                        ),
-                        record_every=record_every,
+                else:
+                    if sgn * tau_z < min_tau:
+                        continue
+
+                is_hook = d_hat[0] < -0.35
+                if is_hook:
+                    # Keep hook pre_xy inside Cruzr S2 max X reach (<= 0.95 m) while clearing tank in +-Y,
+                    # and verify the push ray pre_xy + s*d_hat hits the tank hull cleanly!
+                    pre_xy = np.array(
+                        [
+                            min(float(p_c[0] - d_hat[0] * 0.060), 0.95),
+                            float(p_c[1] - np.sign(d_hat[1]) * 0.095),
+                        ],
+                        dtype=np.float64,
+                    )
+                    ray_pts = pre_xy[None, :] + np.linspace(0.04, 0.16, 7)[:, None] * d_hat[None, :]
+                    ray_hit_d = float(
+                        np.linalg.norm(ray_pts[:, None, :] - pts[None, :, :], axis=2).min()
+                    )
+                    if ray_hit_d > 0.030:
+                        continue
+                else:
+                    pre_xy = p_c - d_hat * 0.088
+                if float(np.linalg.norm(pts - pre_xy, axis=1).min()) < 0.072:
+                    continue
+                if not self.env.point_clears_intact_flash_xy(
+                    float(pre_xy[0]), float(pre_xy[1]), margin=0.045
+                ):
+                    continue
+                if "left_conveyor" in t.layout and pre_xy[0] < 0.48 and pre_xy[1] > 0.44:
+                    continue
+
+                # Strong arm-reach envelope preservation (keep com_x <= 0.94 during rotation!)
+                # Actively reward side-hug pull-backs (-X) and zero-+X lateral pushes!
+                drift_score = float(np.dot(d_hat, e_com))
+                bnd_pen = 0.0
+                if com_xy[0] > 0.90 and d_hat[0] > 0.0:
+                    bnd_pen += 2.4 * d_hat[0] * (1.0 + 8.0 * (com_xy[0] - 0.90))
+                if com_xy[0] > 0.90 and d_hat[0] < 0.0:
+                    bnd_pen -= 1.45 * (-d_hat[0]) * (1.0 + 5.0 * (com_xy[0] - 0.90))
+                if com_xy[0] < 0.85 and d_hat[0] < -0.08:
+                    bnd_pen += 1.6 * (-d_hat[0])
+                if com_xy[1] > 0.08 and d_hat[1] > 0.08:
+                    bnd_pen += 1.8 * d_hat[1] * (1.0 + 4.5 * (com_xy[1] - 0.08))
+                if com_xy[1] < -0.22 and d_hat[1] < -0.08:
+                    bnd_pen += 1.2 * (-d_hat[1])
+
+                for arm in ("L", "R"):
+                    sh_y_off = 0.21 if arm == "L" else -0.21
+                    bx = float(
+                        np.clip(min(p_c[0], pre_xy[0]) - 0.56, -0.22, x_max_safe)
+                    )
+                    by = float(
+                        np.clip(
+                            0.5 * (p_c[1] + pre_xy[1]) - sh_y_off, -0.34, y_max_safe
+                        )
+                    )
+                    if arm == "L" and p_c[1] < by - 0.02:
+                        continue
+                    if arm == "R" and p_c[1] > by + 0.02:
+                        continue
+                    sh_xy = np.array([bx + 0.02, by + sh_y_off], dtype=np.float64)
+                    reach = float(np.linalg.norm(p_c - sh_xy))
+                    reach_pre = float(np.linalg.norm(pre_xy - sh_xy))
+                    if reach > 0.93 or reach_pre > 0.98 or reach < 0.30:
+                        continue
+
+                    avoid_pen = 0.0
+                    if avoid_region is not None and avoid_region[0] == arm:
+                        if float(np.linalg.norm(p_c - avoid_region[1])) < 0.16:
+                            avoid_pen = 1.6
+
+                    base_cost = 0.14 * float(np.hypot(bx - b_cur[0], by - b_cur[1]))
+                    if centering_only:
+                        h_score = (
+                            2.5 * float(np.dot(d_hat, e_unit))
+                            - 1.2 * abs(tau_z)
+                            - 0.30 * reach
+                            - base_cost
+                        )
+                    else:
+                        h_score = (
+                            4.6 * (sgn * tau_z)
+                            + 2.4 * drift_score
+                            - 0.25 * reach
+                            - bnd_pen
+                            - base_cost
+                            - avoid_pen
+                        )
+                    raw_cands[arm].append(
+                        {
+                            "arm": arm,
+                            "bx": bx,
+                            "by": by,
+                            "p_c": p_c.copy(),
+                            "pre_xy": pre_xy.copy(),
+                            "d_hat": d_hat.copy(),
+                            "tau_z": tau_z,
+                            "score": h_score,
+                        }
                     )
 
-        # 2. Never run rigid two-hand pinch-pull (side-hug rotation already self-centers X cleanly!)
-        return
+        # Stage 2: Exact IK + whole-env clearance verification (including crown-height hand clearance!)
+        verified: dict[str, list[dict]] = {"L": [], "R": []}
+        crown_z = table_z + 0.28
+        for arm in ("L", "R"):
+            c_list = sorted(raw_cands[arm], key=lambda c: c["score"], reverse=True)
+            picked_pts: list[np.ndarray] = []
+            for cand in c_list:
+                if len(verified[arm]) >= 6:
+                    break
+                if any(
+                    float(np.linalg.norm(cand["p_c"] - prev)) < 0.06
+                    for prev in picked_pts
+                ):
+                    continue
+                rot_act = self._push_rot_for_dir(arm, cand["d_hat"])
+                b_try = np.array([cand["bx"], cand["by"]], dtype=np.float64)
+                pre_pt = np.array(
+                    [cand["pre_xy"][0], cand["pre_xy"][1], wz], dtype=np.float64
+                )
+                mid_pt = np.array(
+                    [cand["pre_xy"][0], cand["pre_xy"][1], crown_z], dtype=np.float64
+                )
+                c_pt = np.array(
+                    [cand["p_c"][0], cand["p_c"][1], wz], dtype=np.float64
+                )
+                end_xy = cand["p_c"] + cand["d_hat"] * 0.11
+                end_pt = np.array([end_xy[0], end_xy[1], wz], dtype=np.float64)
+                hi_pt = np.array(
+                    [cand["pre_xy"][0], cand["pre_xy"][1], hi_z], dtype=np.float64
+                )
+
+                q_hi, err_hi, dt_hi, _, dc_hi, dh_hi = self._eval_ik_at_base(
+                    arm, hi_pt, None, b_try, iters=32
+                )
+                err_pre_lim = 0.065 if cand["d_hat"][0] < -0.35 else 0.032
+                if (
+                    err_hi > err_pre_lim + 0.015
+                    or dt_hi < 0.014
+                    or dc_hi < 0.018
+                    or dh_hi < 0.025
+                ):
+                    continue
+                # Check descending midpoint at tank crown height (guarantees soft_top_hits == 0!)
+                q_mid, _, dt_mid, _, dc_mid, dh_mid = self._eval_ik_at_base(
+                    arm, mid_pt, rot_act, b_try, q_init=q_hi, iters=32
+                )
+                if dt_mid < 0.014 or dc_mid < 0.018 or dh_mid < 0.025:
+                    continue
+                q_pre, err_pre, dt_pre, dtbl_pre, dc_pre, dh_pre = (
+                    self._eval_ik_at_base(
+                        arm, pre_pt, rot_act, b_try, q_init=q_mid, iters=42
+                    )
+                )
+                if (
+                    err_pre > err_pre_lim
+                    or dt_pre < 0.014
+                    or dtbl_pre < 0.014
+                    or dc_pre < 0.018
+                    or dh_pre < 0.022
+                ):
+                    continue
+                q_c, err_c, dt_c, dtbl_c, dc_c, _ = self._eval_ik_at_base(
+                    arm, c_pt, rot_act, b_try, q_init=q_pre, iters=40
+                )
+                if err_c > 0.028 or dt_c < 0.012 or dtbl_c < 0.014 or dc_c < 0.018:
+                    continue
+                _, err_e, _, dtbl_e, dc_e, _ = self._eval_ik_at_base(
+                    arm, end_pt, rot_act, b_try, q_init=q_c, iters=36
+                )
+                if err_e > 0.035 or dtbl_e < 0.014 or dc_e < 0.018:
+                    continue
+
+                cand["rot_act"] = rot_act
+                cand["min_clear"] = min(dt_pre, dt_c, dtbl_pre, dtbl_c, dc_pre, dc_c)
+                verified[arm].append(cand)
+                picked_pts.append(cand["p_c"])
+
+        # Stage 3: Prefer a verified low-drift dual-arm force couple when spinning by >= 35 deg
+        if allow_couple and (not centering_only) and verified["L"] and verified["R"]:
+            best_pair: dict | None = None
+            best_pair_score = -1e9
+            for cl in verified["L"]:
+                for cr in verified["R"]:
+                    if float(np.linalg.norm(cl["p_c"] - cr["p_c"])) < 0.28:
+                        continue
+                    net_dir = cl["d_hat"] + cr["d_hat"]
+                    if float(np.linalg.norm(net_dir)) > 1.45:
+                        continue
+                    if com_xy[0] > 0.96 and net_dir[0] > 0.35:
+                        continue
+                    tau_sum = sgn * (cl["tau_z"] + cr["tau_z"])
+                    if tau_sum < 0.36:
+                        continue
+                    bx_p = float(
+                        np.clip(0.5 * (cl["bx"] + cr["bx"]), -0.22, x_max_safe)
+                    )
+                    by_p = float(
+                        np.clip(0.5 * (cl["by"] + cr["by"]), -0.34, y_max_safe)
+                    )
+                    b_pair = np.array([bx_p, by_p], dtype=np.float64)
+                    ok_pair = True
+                    for c_arm in (cl, cr):
+                        a_name = c_arm["arm"]
+                        rot_a = c_arm["rot_act"]
+                        for pt_xy, r_tol, chk_t in (
+                            (c_arm["pre_xy"], 0.032, True),
+                            (c_arm["p_c"], 0.028, True),
+                            (c_arm["p_c"] + c_arm["d_hat"] * 0.09, 0.035, False),
+                        ):
+                            pt3 = np.array([pt_xy[0], pt_xy[1], wz], dtype=np.float64)
+                            _, err_p, dt_p, dtbl_p, dc_p, _ = self._eval_ik_at_base(
+                                a_name, pt3, rot_a, b_pair, iters=40
+                            )
+                            if (
+                                err_p > r_tol
+                                or (chk_t and dt_p < 0.012)
+                                or dtbl_p < 0.014
+                                or dc_p < 0.018
+                            ):
+                                ok_pair = False
+                                break
+                        if not ok_pair:
+                            break
+                    if not ok_pair:
+                        continue
+                    p_score = (
+                        3.2 * tau_sum
+                        + 2.0 * float(np.dot(net_dir, e_com))
+                        - 0.7 * float(np.linalg.norm(net_dir))
+                    )
+                    if p_score > best_pair_score:
+                        best_pair_score = p_score
+                        best_pair = {
+                            "mode": "couple",
+                            "bx": bx_p,
+                            "by": by_p,
+                            "L": cl,
+                            "R": cr,
+                            "tau_sum": tau_sum,
+                            "score": p_score,
+                        }
+            if best_pair is not None:
+                return best_pair
+
+        # Otherwise return highest-scoring verified single-arm stroke
+        all_single = verified["L"] + verified["R"]
+        if not all_single:
+            return None
+        best = max(all_single, key=lambda c: c["score"])
+        best["mode"] = "single"
+        return best
 
     def rotate_tank_in_place(
         self,
         target_yaw_rad: float,
         *,
         direction: int = 1,  # +1 = CCW, -1 = CW
-        target_xy: tuple[float, float] = (0.86, 0.0),
+        target_xy: tuple[float, float] = (0.96, -0.02),
         yaw_tol_deg: float = 10.0,
         max_strokes: int = 10,
-        wall_z_offset: float = 0.18,
+        wall_z_offset: float = 0.145,
         record_every: int = 2,
     ) -> dict:
-        """Rotate the 10 kg tank cleanly in place at ``target_xy`` using strictly NO-OVER-TOP sidewall pushes.
+        """Rotate the 9.1 kg tank cleanly in place at ``target_xy`` using verified 3-regime sidewall mechanics.
 
-        Uses proven zero-over-top mechanics (``non_hand=0``, ``soft_top=0``, ``wb_peak ~ 35 N``):
-          1. Near-wall off-center push when lengthwise (``|cos(yaw)| >= 0.90``) to break symmetry;
-          2. Self-centering side-hug push (``R(-0.78, +0.62)`` for CW, ``L(-0.78, -0.62)`` for CCW)
-             strictly on the flash-free outer sidewall at ``z = table_z + 0.18 m`` (above flash apron,
-             14 cm below soft top!), which simultaneously rotates AND pulls COM back to ``target_xy``!
+        Combines the 3 exact non-singular planar manipulation regimes for a robot anchored on
+        the ``-X`` side of the workbench (near-wall off-center push, flash-free near-corner
+        side push, and closed-loop X-centering side-hug pull) with first-principles runtime
+        verification (torque sign, intact-flash clearance, ``mj_geomDistance`` soft-kiss, and
+        whole-environment safe IK) plus automatic ``_plan_best_stroke`` fallback.
         """
         t = self.task
         self.park_arms_high_ready(record_every=3)
         strokes = 0
+        avoid_region: tuple[str, np.ndarray] | None = None
+        stalled_tags: set[str] = set()
+        tgt_x, tgt_y = float(target_xy[0]), float(target_xy[1])
+        tol_stop = max(5.0, yaw_tol_deg - 2.0)
+
         for _ in range(max_strokes):
             err_deg = self._yaw_err_deg(target_yaw_rad)
             if abs(err_deg) <= yaw_tol_deg:
                 break
 
+            yaw_before = t.tank_yaw()
+            yaw_deg = float(np.rad2deg(yaw_before))
+            com_xy = t.data.xipos[t.tank_body][:2].copy()
             txy = t.data.xpos[t.tank_body][:2].copy()
-            yaw = t.tank_yaw()
-            yaw_deg = float(np.rad2deg(yaw))
-            sgn = float(np.sign(err_deg)) if abs(err_deg) < 30.0 else float(direction)
+            sgn = float(np.sign(err_deg)) if abs(err_deg) < 42.0 else float(direction)
 
-            if sgn < 0.0:
-                # ---------------- CLOCKWISE (Stage 1: +13 -> -90 deg AND Phase 2: -90 -> -180 -> +90 deg) ----------------
-                # Rotating CW drifts slightly -Y into the wide-open right workbench zone (never into the +Y left conveyor!)
-                # and finishes every quadrant with the proven self-centering CW-hug-R (-0.78, +0.62) pull back to [0.86, 0.0]!
-                # Compute CW progress angle in [0, 360) relative to +90 deg target or -90 deg target:
-                if (
-                    abs(self._yaw_err_deg(-np.pi / 2.0)) < 130.0
-                    and abs(np.rad2deg(target_yaw_rad) + 90.0) < 25.0
+            # Adaptive X-pull factor for self-centering side-hug strokes: keeps com_x right near tgt_x!
+            dx_hug = (
+                -0.72
+                if com_xy[0] < tgt_x - 0.04
+                else (-0.82 if com_xy[0] > tgt_x + 0.01 else -0.74)
+            )
+            dy_hug = float(np.sqrt(max(0.15, 1.0 - dx_hug * dx_hug)))
+
+            executed = False
+            tag = ""
+
+            if sgn < 0.0 and abs(np.rad2deg(target_yaw_rad) + 90.0) < 35.0:
+                # ---- Stage 1 CW align (+13 -> -90 deg, both flashes intact) ----
+                if yaw_deg > -12.0 and "CW-near-L" not in stalled_tags:
+                    self.move_base_safe(txy[0] - 0.78, txy[1], record_every=2)
+                    txy = t.data.xpos[t.tank_body][:2].copy()
+                    ly = float(txy[1] + 0.28)
+                    x_min, _ = self.env.wall_x_at_y(ly, half_band=0.10)
+                    self.force_nudge_single_sidewall(
+                        "L",
+                        np.array([+0.95, -0.31]),
+                        np.array([x_min, ly]),
+                        distance_m=0.34 if t.has_flexspin else 0.32,
+                        f_ref=33.0,
+                        f_hard_cap=41.0,
+                        max_steps=40 if t.has_flexspin else 38,
+                        wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
+                        stop_fn=lambda: (
+                            np.rad2deg(t.tank_yaw()) <= (-24.0 if t.has_flexspin else -18.0)
+                            or float(t.data.xipos[t.tank_body][0]) >= 0.96
+                            or abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
+                        ),
+                        record_every=record_every,
+                    )
+                    tag = "CW-near-L"
+                    executed = True
+                elif (
+                    yaw_deg > -84.0
+                    and ((not t.has_flexspin) or yaw_deg > -32.0 or com_xy[1] < 0.19)
+                    and (not t.has_flexspin or "CW-hug-R" not in stalled_tags)
                 ):
-                    # Stage 1 Align (+13 -> -90 deg)
-                    if yaw_deg > -5.0:
-                        self.move_base_safe(txy[0] - 0.78, txy[1], record_every=3)
-                        txy = t.data.xpos[t.tank_body][:2].copy()
-                        ly = txy[1] + 0.34
-                        x_min, _ = self.env.wall_x_at_y(ly, half_band=0.10)
-                        self.force_nudge_single_sidewall(
-                            "L",
-                            np.array([+0.96, -0.28]),
-                            np.array([x_min, ly]),
-                            distance_m=0.36,
-                            f_ref=28.0,
-                            max_steps=115,
-                            wall_z_offset=wall_z_offset,
-                            stop_fn=lambda: (
-                                np.rad2deg(t.tank_yaw()) <= -12.0
-                                or abs(self._yaw_err_deg(target_yaw_rad)) <= yaw_tol_deg
-                            ),
-                            record_every=record_every,
-                        )
-                        tag = "CW-near"
-                    elif yaw_deg > -84.0:
-                        self.move_base_safe(txy[0] - 0.62, txy[1], record_every=3)
-                        bxy = t.base_xy()
-                        txy = t.data.xpos[t.tank_body][:2].copy()
-                        x_off = 0.15 if yaw_deg > -30.0 else 0.08
-                        rx = float(
-                            np.clip(txy[0] + x_off, bxy[0] + 0.56, bxy[0] + 0.86)
-                        )
-                        yw_r, _ = self.env.wall_y_at_x(rx, half_band=0.15)
-                        self.force_nudge_single_sidewall(
-                            "R",
-                            np.array([-0.78, +0.62]),
-                            np.array([rx, yw_r - 0.025]),
-                            distance_m=0.34,
-                            f_ref=28.0,
-                            max_steps=72,
-                            wall_z_offset=wall_z_offset,
-                            stop_fn=lambda: (
-                                abs(self._yaw_err_deg(target_yaw_rad))
-                                <= max(5.0, yaw_tol_deg - 2.0)
-                            ),
-                            record_every=record_every,
-                        )
-                        tag = "CW-hug-R"
-                    else:
-                        self.move_base_safe(
-                            txy[0] - 0.64, txy[1] + 0.06, record_every=3
-                        )
-                        bxy = t.base_xy()
-                        txy = t.data.xpos[t.tank_body][:2].copy()
-                        lx = float(np.clip(txy[0] + 0.22, bxy[0] + 0.56, bxy[0] + 0.88))
-                        _, yw_l = self.env.wall_y_at_x(lx, half_band=0.15)
-                        self.force_nudge_single_sidewall(
-                            "L",
-                            np.array([0.0, -1.0]),
-                            np.array([lx, yw_l + 0.025]),
-                            distance_m=0.22,
-                            f_ref=27.0,
-                            max_steps=56,
-                            wall_z_offset=wall_z_offset,
-                            stop_fn=lambda: (
-                                abs(self._yaw_err_deg(target_yaw_rad))
-                                <= max(5.0, yaw_tol_deg - 2.0)
-                            ),
-                            record_every=record_every,
-                        )
-                        tag = "CW-trim-L"
-                else:
-                    # Phase 2 CW 180-deg rotation (-90 -> -180/+180 -> +90 deg), neg_y already peeled, pos_y intact!
-                    # Map yaw into CW unwrapped angle starting near -90 deg: yaw_cw in [-290, -60]
-                    yaw_cw = yaw_deg - 360.0 if yaw_deg > 60.0 else yaw_deg
-                    if yaw_cw > -160.0:
-                        # Phase 2A (-90 -> -160 deg): R pushes clean near-right corner (3 strokes, nh=0, top=0, pos=0/14!)
-                        self.move_base_safe(txy[0] - 0.66, txy[1], record_every=3)
-                        bxy = t.base_xy()
-                        txy = t.data.xpos[t.tank_body][:2].copy()
-                        pts = self.env.contour_world()
-                        near_pts = pts[pts[:, 0] <= txy[0] - 0.22]
-                        if len(near_pts) > 0:
-                            idx_min_y = int(np.argmin(near_pts[:, 1]))
-                            r_x = float(
-                                np.clip(
-                                    near_pts[idx_min_y, 0], bxy[0] + 0.42, bxy[0] + 0.76
-                                )
+                    self.move_base_safe(txy[0] - 0.62, txy[1] - 0.04, record_every=2)
+                    bxy = t.base_xy()
+                    txy = t.data.xpos[t.tank_body][:2].copy()
+                    x_off = 0.04 if yaw_deg > -35.0 else 0.02
+                    rx = float(np.clip(txy[0] + x_off, bxy[0] + 0.56, bxy[0] + 0.85))
+                    yw_r, _ = self.env.wall_y_at_x(rx, half_band=0.15)
+                    self.force_nudge_single_sidewall(
+                        "R",
+                        np.array([dx_hug, +dy_hug]),
+                        np.array([rx, yw_r - 0.025]),
+                        distance_m=0.44,
+                        f_ref=34.0 if t.has_flexspin else 36.0,
+                        f_hard_cap=41.0 if t.has_flexspin else 43.0,
+                        max_steps=42,
+                        wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
+                        stop_fn=lambda: (
+                            abs(self._yaw_err_deg(target_yaw_rad))
+                            <= (tol_stop if t.has_flexspin else max(tol_stop, 9.5))
+                            or (
+                                t.has_flexspin
+                                and np.rad2deg(t.tank_yaw()) <= -34.0
+                                and float(t.data.xipos[t.tank_body][1]) >= 0.23
                             )
-                            yw_r = float(near_pts[idx_min_y, 1])
-                        else:
-                            r_x = float(
-                                np.clip(txy[0] - 0.24, bxy[0] + 0.42, bxy[0] + 0.76)
+                        ),
+                        record_every=record_every,
+                    )
+                    tag = "CW-hug-R"
+                    executed = True
+                elif "CW-trim-L" not in stalled_tags:
+                    self.move_base_safe(txy[0] - 0.64, min(txy[1] + 0.04, 0.14), record_every=2)
+                    bxy = t.base_xy()
+                    txy = t.data.xpos[t.tank_body][:2].copy()
+                    x_trim = 0.06 if yaw_deg > -65.0 else 0.14
+                    lx = float(np.clip(txy[0] + x_trim, bxy[0] + 0.52, bxy[0] + 0.84))
+                    _, yw_l = self.env.wall_y_at_x(lx, half_band=0.15)
+                    self.force_nudge_single_sidewall(
+                        "L",
+                        np.array([0.0, -1.0]),
+                        np.array([lx, yw_l + 0.025]),
+                        distance_m=0.38,
+                        f_ref=33.0,
+                        f_hard_cap=40.0,
+                        max_steps=44,
+                        wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
+                        stop_fn=lambda: (
+                            abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
+                            and float(t.data.xipos[t.tank_body][1]) <= tgt_y + 0.08
+                        ),
+                        record_every=record_every,
+                    )
+                    tag = "CW-trim-L"
+                    executed = True
+
+            elif sgn > 0.0 and abs(np.rad2deg(target_yaw_rad) - 90.0) < 35.0:
+                # ---- Phase 2 CCW 180-deg rotation (-90 -> 0 -> +90 deg, neg_y peeled, pos_y intact!) ----
+                # Sweeps into the wide-open -Y right workbench (away from left conveyor!) and finishes
+                # with a self-centering L side-hug back to target_xy with 0 pos_y breaks!
+                if (
+                    yaw_deg < -18.0
+                    or (
+                        (not t.has_flexspin)
+                        and yaw_deg < 6.0
+                        and com_xy[1] >= 0.10
+                    )
+                ) and "CCW-near-L" not in stalled_tags:
+                    by_ccw_l = (
+                        float(np.clip(txy[1] - 0.10, -0.24, 0.14))
+                        if t.has_flexspin
+                        else float(
+                            np.clip(
+                                txy[1] + (0.12 if com_xy[0] > 1.04 else 0.0),
+                                -0.18,
+                                0.14,
                             )
-                            yw_r, _ = self.env.wall_y_at_x(r_x, half_band=0.14)
-                        push_dir = (
-                            np.array([-0.28, +0.96])
-                            if yaw_cw > -115.0
-                            else np.array([+0.10, +0.995])
                         )
-                        wz_near = wall_z_offset if yaw_cw > -115.0 else 0.145
-                        self.force_nudge_single_sidewall(
-                            "R",
-                            push_dir,
-                            np.array([r_x, yw_r - 0.020]),
-                            distance_m=0.32,
-                            f_ref=28.0,
-                            max_steps=78,
-                            wall_z_offset=wz_near,
-                            stop_fn=lambda: (
-                                (
-                                    (
-                                        np.rad2deg(t.tank_yaw()) - 360.0
-                                        if np.rad2deg(t.tank_yaw()) > 60.0
-                                        else np.rad2deg(t.tank_yaw())
-                                    )
-                                    <= -162.0
-                                )
-                                or abs(self._yaw_err_deg(target_yaw_rad)) <= yaw_tol_deg
-                            ),
-                            record_every=record_every,
-                        )
-                        tag = "CW180-near-R"
-                    elif yaw_cw > -196.0:
-                        # Phase 2B (-160 -> -196 deg = +164 deg): tangential L push (+0.60, -0.80) rotates rapidly CW
-                        # with minimal +X drift so tank stays well inside base_x<=+0.08 arm reach for Phase 2C hug-R!
-                        self.move_base_safe(txy[0] - 0.68, txy[1], record_every=3)
-                        txy = t.data.xpos[t.tank_body][:2].copy()
-                        pts = self.env.contour_world()
-                        ly = min(float(pts[:, 1].max()) - 0.045, txy[1] + 0.36)
-                        x_min, _ = self.env.wall_x_at_y(ly, half_band=0.11)
-                        self.force_nudge_single_sidewall(
-                            "L",
-                            np.array([+0.35, -0.94]),
-                            np.array([x_min, ly]),
-                            distance_m=0.34,
-                            f_ref=28.0,
-                            max_steps=82,
-                            wall_z_offset=0.145,
-                            stop_fn=lambda: (
-                                (
-                                    (
-                                        np.rad2deg(t.tank_yaw()) - 360.0
-                                        if np.rad2deg(t.tank_yaw()) > 60.0
-                                        else np.rad2deg(t.tank_yaw())
-                                    )
-                                    <= -198.0
-                                )
-                                or abs(self._yaw_err_deg(target_yaw_rad)) <= yaw_tol_deg
-                            ),
-                            record_every=record_every,
-                        )
-                        tag = "CW180-near-L"
-                    else:
-                        # Phase 2C (+164 -> +90 deg): align mobile base_y beside yw_r (wide-open -Y side!)
-                        # within strict base_x <= +0.08 table clearance; pulls tank back toward x ~ 0.90!
-                        yw_r0, _ = self.env.wall_y_at_x(txy[0] + 0.04, half_band=0.15)
-                        self.move_base_safe(
-                            txy[0] - 0.62, min(txy[1], yw_r0 + 0.24), record_every=3
-                        )
-                        bxy = t.base_xy()
-                        txy = t.data.xpos[t.tank_body][:2].copy()
-                        boxes = self.env.intact_flash_boxes_world()
-                        pos_xmax = (
-                            float(boxes["pos_y"][1][0]) if "pos_y" in boxes else -1e9
-                        )
-                        rx_raw = max(txy[0] + 0.04, pos_xmax + 0.09)
-                        rx = float(np.clip(rx_raw, bxy[0] + 0.56, bxy[0] + 0.85))
-                        yw_r, _ = self.env.wall_y_at_x(rx, half_band=0.15)
-                        self.force_nudge_single_sidewall(
-                            "R",
-                            np.array([-0.88, +0.48]),
-                            np.array([rx, yw_r - 0.025]),
-                            distance_m=0.36,
-                            f_ref=28.0,
-                            max_steps=85,
-                            wall_z_offset=0.140,
-                            stop_fn=lambda: (
-                                abs(self._yaw_err_deg(target_yaw_rad))
-                                <= max(5.0, yaw_tol_deg - 2.0)
-                            ),
-                            record_every=record_every,
-                        )
-                        tag = "CW180-hug-R"
-            else:
-                # ---------------- COUNTER-CLOCKWISE (e.g. Phase 2: -90 -> +90 deg) ----------------
-                # Pure single-arm zero-over-top side-hug sequence (wb_peak ~ 35-45 N, nh=0, top=0, pos_y=0/14!)
-                if yaw_deg < -24.0:
-                    # Phase 2A (-90 -> -24 deg): neg_y is already gone! L pushes near-left corner (-0.28, -0.96)
-                    # on stroke 1, then (+0.10, -0.995) at z=+0.15 m on stroke 2 -> 2 clean strokes, minimal +X drift!
-                    self.move_base_safe(txy[0] - 0.66, txy[1], record_every=3)
+                    )
+                    self.move_base_safe(txy[0] - 0.66, by_ccw_l, record_every=2)
                     bxy = t.base_xy()
                     txy = t.data.xpos[t.tank_body][:2].copy()
                     pts = self.env.contour_world()
-                    near_pts = pts[pts[:, 0] <= txy[0] - 0.22]
+                    near_pts = pts[pts[:, 0] <= txy[0] - 0.20]
                     if len(near_pts) > 0:
                         idx_max_y = int(np.argmax(near_pts[:, 1]))
+                        l_x_cap = (
+                            0.76
+                            if t.has_flexspin
+                            else (0.64 if float(txy[1]) >= 0.12 else 0.85)
+                        )
                         l_x = float(
                             np.clip(
-                                near_pts[idx_max_y, 0], bxy[0] + 0.42, bxy[0] + 0.76
+                                near_pts[idx_max_y, 0] + (0.05 if t.has_flexspin else 0.03),
+                                bxy[0] + 0.44,
+                                bxy[0] + l_x_cap,
                             )
                         )
-                        yw_l = float(near_pts[idx_max_y, 1])
+                        _, yw_l = self.env.wall_y_at_x(
+                            l_x, half_band=0.20 if t.has_flexspin else 0.14
+                        )
                     else:
                         l_x = float(
-                            np.clip(txy[0] - 0.24, bxy[0] + 0.42, bxy[0] + 0.76)
+                            np.clip(
+                                txy[0] - 0.24,
+                                bxy[0] + 0.44,
+                                bxy[0] + (0.76 if t.has_flexspin else 0.85),
+                            )
                         )
-                        _, yw_l = self.env.wall_y_at_x(l_x, half_band=0.14)
+                        _, yw_l = self.env.wall_y_at_x(
+                            l_x, half_band=0.20 if t.has_flexspin else 0.14
+                        )
                     push_dir = (
-                        np.array([-0.28, -0.96])
-                        if yaw_deg < -65.0
-                        else np.array([+0.10, -0.995])
+                        np.array([-0.34, -0.940])
+                        if (t.has_flexspin and yaw_deg < -55.0)
+                        else (
+                            np.array([-0.20, -0.980])
+                            if t.has_flexspin
+                            else (
+                                np.array([-0.30, -0.954])
+                                if com_xy[0] > 1.06
+                                else (
+                                    np.array([-0.26, -0.966])
+                                    if yaw_deg < -68.0
+                                    else np.array([-0.18, -0.984])
+                                )
+                            )
+                        )
                     )
-                    wz_near = wall_z_offset if yaw_deg < -65.0 else 0.145
                     self.force_nudge_single_sidewall(
                         "L",
                         push_dir,
                         np.array([l_x, yw_l + 0.020]),
-                        distance_m=0.32,
-                        f_ref=34.0,
-                        max_steps=78,
-                        wall_z_offset=wz_near,
+                        distance_m=0.58 if t.has_flexspin else 0.44,
+                        f_ref=34.0 if t.has_flexspin else 35.0,
+                        f_hard_cap=40.0 if t.has_flexspin else 42.0,
+                        max_steps=72 if t.has_flexspin else 54,
+                        wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
                         stop_fn=lambda: (
-                            np.rad2deg(t.tank_yaw()) >= -22.0
-                            or abs(self._yaw_err_deg(target_yaw_rad)) <= yaw_tol_deg
+                            np.rad2deg(t.tank_yaw()) >= (-12.0 if t.has_flexspin else -6.0)
+                            or abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
                         ),
                         record_every=record_every,
                     )
                     tag = "CCW-near-L"
-                elif yaw_deg < 44.0:
-                    # Phase 2B (-24 -> +46 deg): clean R off-center push on the flash-free -Y corner!
-                    self.move_base_safe(txy[0] - 0.66, txy[1], record_every=3)
+                    executed = True
+                elif (
+                    yaw_deg < 22.0
+                    and (
+                        t.has_flexspin
+                        or (
+                            com_xy[0] < 1.06
+                            and (
+                                com_xy[1] < 0.10
+                                or "CCW-near-L" in stalled_tags
+                            )
+                            and not (yaw_deg >= 20.0 and com_xy[0] >= 1.02)
+                        )
+                    )
+                    and "CCW-near-R" not in stalled_tags
+                ):
+                    self.move_base_safe(txy[0] - 0.66, txy[1] - 0.08, record_every=2)
+                    bxy = t.base_xy()
                     txy = t.data.xpos[t.tank_body][:2].copy()
                     pts = self.env.contour_world()
-                    ry = max(float(pts[:, 1].min()) + 0.09, txy[1] - 0.40)
+                    ry = max(float(pts[:, 1].min()) + 0.09, float(txy[1]) - 0.38)
                     x_min, _ = self.env.wall_x_at_y(ry, half_band=0.11)
-                    pdir_r = (
-                        np.array([+0.80, +0.60])
-                        if yaw_deg < 8.0
-                        else np.array([+0.42, +0.91])
-                    )
+                    x_min = float(np.clip(x_min, bxy[0] + 0.44, bxy[0] + 0.84))
+                    com_y_cap_r = max(0.10, float(com_xy[1]) + 0.04)
+                    if t.has_flexspin:
+                        pdir_r = (
+                            np.array([+0.96, +0.28])
+                            if yaw_deg < 6.0
+                            else np.array([+0.80, +0.60])
+                        )
+                    else:
+                        # Near yaw=0 deg the -Y nose lies at r=[0,-0.38], so pure +X gives
+                        # maximum CCW torque (tau = -r_y*F_x) with minimal +Y drift toward conveyor;
+                        # once com_x >= 1.02 shift force more toward +Y so tank stays inside L reach.
+                        pdir_r = (
+                            np.array([+0.98, +0.20])
+                            if com_xy[1] >= 0.10
+                            else (
+                                np.array([+0.68, +0.733])
+                                if com_xy[0] >= 1.02
+                                else (
+                                    np.array([+0.92, +0.392])
+                                    if yaw_deg < 6.0
+                                    else np.array([+0.78, +0.626])
+                                )
+                            )
+                        )
                     self.force_nudge_single_sidewall(
                         "R",
                         pdir_r,
                         np.array([x_min, ry]),
-                        distance_m=0.30,
-                        f_ref=34.0,
-                        max_steps=78,
-                        wall_z_offset=0.15,
+                        distance_m=0.28 if t.has_flexspin else 0.34,
+                        f_ref=34.0 if t.has_flexspin else 35.0,
+                        f_hard_cap=41.0 if t.has_flexspin else 42.0,
+                        max_steps=40 if t.has_flexspin else 42,
+                        wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
                         stop_fn=lambda: (
-                            np.rad2deg(t.tank_yaw()) >= 46.0
-                            or abs(self._yaw_err_deg(target_yaw_rad)) <= yaw_tol_deg
+                            np.rad2deg(t.tank_yaw()) >= 28.0
+                            or (
+                                (not t.has_flexspin)
+                                and (
+                                    (
+                                        np.rad2deg(t.tank_yaw()) >= 20.0
+                                        and float(t.data.xipos[t.tank_body][0]) >= 1.02
+                                    )
+                                    or float(t.data.xipos[t.tank_body][0]) >= 1.065
+                                    or float(t.data.xipos[t.tank_body][1]) >= com_y_cap_r
+                                )
+                            )
+                            or abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
                         ),
                         record_every=record_every,
                     )
                     tag = "CCW-near-R"
-                else:
-                    # Phase 2C (+44 -> +90 deg): exact mirror L side-hug (-0.84, -0.54) on flash-free +X/+Y flank!
-                    # Simultaneously rotates CCW to +90 deg AND pulls COM back toward [0.90, 0.05]!
-                    self.move_base_safe(txy[0] - 0.62, txy[1], record_every=3)
+                    executed = True
+                elif (
+                    yaw_deg < (56.0 if t.has_flexspin else 65.0)
+                    or (t.is_lpg300 and "CCW-trim-L" in stalled_tags)
+                ) and "CCW-hug-L" not in stalled_tags:
+                    by_ccw_h = (
+                        min(txy[1] + 0.06, 0.14)
+                        if t.has_flexspin
+                        else float(np.clip(txy[1] + 0.06, -0.20, 0.12))
+                    )
+                    self.move_base_safe(txy[0] - 0.62, by_ccw_h, record_every=2)
                     bxy = t.base_xy()
                     txy = t.data.xpos[t.tank_body][:2].copy()
-                    lx = float(np.clip(txy[0] + 0.12, bxy[0] + 0.56, bxy[0] + 0.88))
+                    boxes = self.env.intact_flash_boxes_world()
+                    pos_xmax = (
+                        float(boxes["pos_y"][1][0]) if "pos_y" in boxes else -1e9
+                    )
+                    lx_raw = max(
+                        float(txy[0]) + (0.04 if yaw_deg < 55.0 else -0.02),
+                        pos_xmax + (0.16 if t.has_flexspin else 0.06),
+                    )
+                    lx_hi = bxy[0] + (
+                        0.85
+                        if t.has_flexspin
+                        else (0.74 if float(txy[0]) >= 1.09 else 0.80)
+                    )
+                    lx = float(np.clip(lx_raw, bxy[0] + 0.56, lx_hi))
                     _, yw_l = self.env.wall_y_at_x(lx, half_band=0.15)
+                    dx_ccw = -0.74 if t.has_flexspin else -0.55
+                    dy_ccw = float(np.sqrt(max(0.20, 1.0 - dx_ccw * dx_ccw)))
                     self.force_nudge_single_sidewall(
                         "L",
-                        np.array([-0.84, -0.54]),
-                        np.array([lx, yw_l + 0.030]),
-                        distance_m=0.36,
-                        f_ref=34.0,
-                        max_steps=80,
+                        np.array([dx_ccw, -dy_ccw]),
+                        np.array([lx, yw_l + 0.028]),
+                        distance_m=0.36 if t.has_flexspin else 0.44,
+                        f_ref=30.0 if t.has_flexspin else 36.0,
+                        f_hard_cap=38.0 if t.has_flexspin else 42.0,
+                        max_steps=42 if t.has_flexspin else 46,
                         wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
                         stop_fn=lambda: (
-                            abs(self._yaw_err_deg(target_yaw_rad))
-                            <= max(5.0, yaw_tol_deg - 2.0)
+                            np.rad2deg(t.tank_yaw())
+                            >= (74.0 if (t.is_lpg300 and "CCW-trim-L" in stalled_tags) else 64.0)
+                            or abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
                         ),
                         record_every=record_every,
                     )
                     tag = "CCW-hug-L"
+                    executed = True
+                elif "CCW-trim-L" not in stalled_tags:
+                    # Final trim (+56 -> +90 deg): push flash-free near-left sidewall (-0.30, -0.954)
+                    # with rot_push_l (0.2 mm IK error, huge +0.35 m CCW torque arm, pulls -X!)
+                    self.move_base_safe(txy[0] - 0.64, txy[1] + 0.06, record_every=2)
+                    bxy = t.base_xy()
+                    txy = t.data.xpos[t.tank_body][:2].copy()
+                    boxes = self.env.intact_flash_boxes_world()
+                    pos_xmax = (
+                        float(boxes["pos_y"][1][0]) if "pos_y" in boxes else -1e9
+                    )
+                    lx_raw = max(
+                        float(txy[0]) - 0.18,
+                        pos_xmax + (0.10 if t.has_flexspin else 0.08),
+                    )
+                    lx = float(np.clip(lx_raw, bxy[0] + 0.48, bxy[0] + 0.80))
+                    _, yw_l = self.env.wall_y_at_x(lx, half_band=0.14)
+                    self.force_nudge_single_sidewall(
+                        "L",
+                        np.array([-0.30, -0.954]),
+                        np.array([lx, yw_l + 0.022]),
+                        distance_m=0.40,
+                        f_ref=31.0 if t.has_flexspin else 35.0,
+                        f_hard_cap=38.0 if t.has_flexspin else 42.0,
+                        max_steps=42,
+                        wall_z_offset=wall_z_offset,
+                        track_tank_rotation=False,
+                        stop_fn=lambda: (
+                            abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
+                        ),
+                        record_every=record_every,
+                    )
+                    tag = "CCW-trim-L"
+                    executed = True
+
+            if not executed:
+                # Generic first-principles planar torque + CoM-centering fallback (any target yaw/direction!)
+                spin_target_xy = (min(tgt_x, 0.91), tgt_y)
+                plan = self._plan_best_stroke(
+                    sgn=sgn,
+                    target_xy=spin_target_xy,
+                    wall_z_offset=wall_z_offset,
+                    min_tau=0.13,
+                    allow_couple=False,
+                    avoid_region=avoid_region,
+                )
+                if plan is None:
+                    plan = self._plan_best_stroke(
+                        sgn=sgn,
+                        target_xy=spin_target_xy,
+                        wall_z_offset=wall_z_offset,
+                        min_tau=0.07,
+                        allow_couple=False,
+                        avoid_region=None,
+                    )
+                if plan is None:
+                    break
+                self.move_base_safe(plan["bx"], plan["by"], record_every=2)
+                push_dist = float(np.clip(abs(err_deg) / 130.0, 0.14, 0.34))
+                max_st = int(np.clip(round(push_dist / 0.011) + 12, 22, 42))
+                self.force_nudge_single_sidewall(
+                    plan["arm"],
+                    plan["d_hat"],
+                    plan["p_c"],
+                    distance_m=push_dist,
+                    f_ref=34.0,
+                    f_hard_cap=41.0,
+                    max_steps=max_st,
+                    wall_z_offset=wall_z_offset,
+                    pre_xy_override=plan["pre_xy"],
+                    track_tank_rotation=False,
+                    stop_fn=lambda: (
+                        abs(self._yaw_err_deg(target_yaw_rad)) <= tol_stop
+                    ),
+                    record_every=record_every,
+                )
+                tag = f"plan-{plan['arm']}(tau={plan['tau_z']:+.2f})"
+                if abs(float(np.rad2deg(t.tank_yaw() - yaw_before))) < 6.0:
+                    avoid_region = (plan["arm"], plan["p_c"].copy())
+                else:
+                    avoid_region = None
 
             strokes += 1
+            yaw_after = t.tank_yaw()
+            prog_deg = float(
+                np.rad2deg(
+                    np.arctan2(
+                        np.sin(yaw_after - yaw_before), np.cos(yaw_after - yaw_before)
+                    )
+                )
+            )
+            if executed and (sgn * prog_deg < 3.0):
+                stalled_tags.add(tag)
+            else:
+                stalled_tags.clear()
             m = t.metrics
             print(
-                f"  [safe-rot {strokes} ({tag})] yaw={np.rad2deg(t.tank_yaw()):+.1f}deg "
-                f"(err={self._yaw_err_deg(target_yaw_rad):+.1f}deg) "
+                f"  [safe-rot {strokes} ({tag})] yaw={np.rad2deg(yaw_after):+.1f}deg "
+                f"(err={self._yaw_err_deg(target_yaw_rad):+.1f}deg, d={prog_deg:+.1f}deg) "
                 f"xy={np.round(t.data.xpos[t.tank_body][:2], 3).tolist()} "
+                f"com={np.round(t.data.xipos[t.tank_body][:2], 3).tolist()} "
                 f"broken={m.broken}/{m.total} wb_peak={m.whole_body_peak_tank_force_n:.1f}N "
-                f"nh={m.non_hand_tank_contacts} top={m.soft_top_hits} tilt={m.max_tank_tilt_deg:.1f}deg",
+                f"nh={m.non_hand_tank_contacts} tbl={m.robot_table_contacts} "
+                f"conv={m.robot_conveyor_contacts} top={m.soft_top_hits} "
+                f"tilt={m.max_tank_tilt_deg:.1f}deg",
                 flush=True,
+            )
+
+        # If Stage 1 align or Phase 2 rotation drifted +Y past tgt_y + 0.12 m, center Y via up to 2
+        # pure-translation L-palm sidewall pushes through tank CoM so the upcoming peel is dead-centered!
+        for _ in range(2 if t.has_flexspin else 0):
+            com_end = t.data.xipos[t.tank_body][:2].copy()
+            if not (com_end[1] > tgt_y + 0.12 and abs(self._yaw_err_deg(target_yaw_rad)) <= yaw_tol_deg + 6.0):
+                break
+            self.move_base_safe(com_end[0] - 0.72, min(com_end[1] - 0.04, 0.14), record_every=2)
+            bxy_c = t.base_xy()
+            com_end = t.data.xipos[t.tank_body][:2].copy()
+            lx_c = float(np.clip(com_end[0], bxy_c[0] + 0.50, bxy_c[0] + 0.84))
+            _, yw_lc = self.env.wall_y_at_x(lx_c, half_band=0.14)
+            shift_y = float(np.clip(com_end[1] - tgt_y, 0.08, 0.36))
+            self.force_nudge_single_sidewall(
+                "L",
+                np.array([0.0, -1.0]),
+                np.array([lx_c, yw_lc + 0.022]),
+                distance_m=shift_y,
+                f_ref=32.0,
+                f_hard_cap=40.0,
+                max_steps=42,
+                wall_z_offset=wall_z_offset,
+                track_tank_rotation=False,
+                stop_fn=lambda: float(t.data.xipos[t.tank_body][1]) <= tgt_y + 0.05,
+                record_every=record_every,
             )
 
         self.park_arms_high_ready(record_every=3)
@@ -1419,6 +2788,430 @@ class SafeMotionController:
             "strokes": strokes,
             "final_yaw_deg": round(float(np.rad2deg(t.tank_yaw())), 2),
             "yaw_err_deg": round(self._yaw_err_deg(target_yaw_rad), 2),
+            "final_tank_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+            "broken_after": int(t.metrics.broken),
+        }
+
+    def untwist_arms_to_home(
+        self,
+        arms: tuple[str, ...] = ("L", "R"),
+        *,
+        dm: float = 0.058,
+        record_every: int = 3,
+    ) -> None:
+        """Safely unwind any over-rotated shoulder branch to ``home_q`` via a high-abducted waypoint."""
+        t = self.task
+
+        def _q5(s: float) -> float:
+            return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+
+        q_cur = {s: t.data.qpos[t.arm_qadr[s]].copy() for s in ("L", "R")}
+        q_mid = {s: q_cur[s].copy() for s in ("L", "R")}
+        q_tgt = {s: q_cur[s].copy() for s in ("L", "R")}
+        for s in arms:
+            q_mid[s][1] = -1.85
+            q_mid[s][3] = -2.00
+            q_tgt[s] = t.home_q[s].copy()
+        for q_goal in (q_mid, q_tgt):
+            qs = {s: t.data.qpos[t.arm_qadr[s]].copy() for s in ("L", "R")}
+            dq = max(float(np.max(np.abs(q_goal[s] - qs[s]))) for s in ("L", "R"))
+            if dq < 0.04:
+                continue
+            ns = max(10, int(np.ceil(dq / dm)))
+            for k in range(1, ns + 1):
+                w = _q5(k / float(ns))
+                for s in ("L", "R"):
+                    t.set_arm(s, qs[s] + (q_goal[s] - qs[s]) * w)
+                t.step(10)
+                if k % record_every == 0:
+                    self._snap()
+
+    def _lpg300_sidewall_stroke(
+        self,
+        arm: str,
+        bx: float,
+        by: float,
+        bw: float,
+        p_contact: np.ndarray,
+        push_dir_xy: np.ndarray,
+        *,
+        z_world: float,
+        max_steps: int = 125,
+        step_m_fast: float = 0.0110,
+        step_m_med: float = 0.0080,
+        step_m_slow: float = 0.0042,
+        wb_hi: float = 36.0,
+        wb_lo: float = 26.0,
+        f_arm_cap: float = 50.0,
+        base_follow_xy: tuple[float, float] = (0.70, 0.75),
+        base_x_bounds: tuple[float, float] = (-0.26, -0.02),
+        base_y_bounds: tuple[float, float] = (-0.70, 0.14),
+        stop_fn: Callable[[], bool] | None = None,
+        record_every: int = 3,
+    ) -> dict:
+        """Guarded LPG-300 closed-jaw sidewall push with soft-kiss approach and quintic ramps."""
+        t = self.task
+        tz = float(t.layout["table_height"])
+        d_xy = np.asarray(push_dir_xy, dtype=np.float64)
+        d_xy /= max(float(np.linalg.norm(d_xy)), 1e-6)
+        p_dir = np.array([d_xy[0], d_xy[1], 0.0], dtype=np.float64)
+        if arm == "L" and t.has_flexspin:
+            # Align crowned silicone dorsal palm (+Y) flat against the +Y tank wall in base frame
+            cb, sb = float(np.cos(bw)), float(np.sin(bw))
+            Rz_b = np.array([[cb, -sb, 0.0], [sb, cb, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            d_loc = np.array([cb * d_xy[0] + sb * d_xy[1], -sb * d_xy[0] + cb * d_xy[1]], dtype=np.float64)
+            rot_push = Rz_b @ self._push_rot_for_dir("L", d_loc)
+        else:
+            rot_push = tool_rot((d_xy[0], d_xy[1], 0.0), (0.0, 0.0, 1.0))
+        other = "R" if arm == "L" else "L"
+
+        def _q5(s: float) -> float:
+            return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+
+        # Unwind BOTH arms together if either shoulder is wound up (prevents L<->R collision)
+        q_chk = t.data.qpos[t.arm_qadr[arm]].copy()
+        q_ochk = t.data.qpos[t.arm_qadr[other]].copy()
+        if (
+            abs(float(q_chk[0] - t.home_q[arm][0])) > 1.25
+            or abs(float(q_ochk[0] - t.home_q[other][0])) > 1.25
+        ):
+            self.untwist_arms_to_home(arms=("L", "R"), record_every=record_every)
+
+        is_cool_stroke = t.episode_thermal_state == "cooled"
+        # Keep rubber pads 8 mm apart so rail pitch moment stays 0 Nm with flat bumper face
+        self.ramp_gripper(arm, -0.008, steps=2, substeps=6)
+        self.nav_se2_segment(
+            bx, by, bw,
+            speed_mps=1.65 if is_cool_stroke else 1.45,
+            yaw_rps=2.3 if is_cool_stroke else 2.1,
+            max_acc_mps2=3.2 if is_cool_stroke else 3.4,
+            record_every=record_every,
+        )
+        # Guarantee p_st lies >= 13.5 cm outside the ENTIRE live tank contour along the push corridor
+        p_c2 = np.asarray(p_contact[:2], dtype=np.float64)
+        n_perp = np.array([-d_xy[1], d_xy[0]], dtype=np.float64)
+        pts_tk = self.env.contour_world()
+        rel_tk = pts_tk - p_c2
+        near_mask = np.abs(rel_tk @ n_perp) <= 0.22
+        s_front = float(np.min(rel_tk[near_mask] @ d_xy)) if np.any(near_mask) else 0.0
+        s_back = min(0.0, s_front) - 0.155
+        p_st = np.array(
+            [float(p_c2[0]) + d_xy[0] * s_back, float(p_c2[1]) + d_xy[1] * s_back, z_world],
+            dtype=np.float64,
+        )
+        p_pre = np.array(
+            [p_st[0] - d_xy[0] * 0.04, p_st[1] - d_xy[1] * 0.04, max(z_world + 0.24, tz + 0.40)],
+            dtype=np.float64,
+        )
+        q_a = t.data.qpos[t.arm_qadr[arm]].copy()
+        q_o = t.data.qpos[t.arm_qadr[other]].copy()
+        # Chain qt_st -> qt_pre backwards on the same IK branch so descent never swings underhand into table_top
+        qt_st, e_st = self.solve_ik_current_se2(arm, p_st, rot_push, q_a, iters=90, rot_weight=0.40)
+        if e_st > 0.012:
+            qt_st, _ = self.solve_ik_current_se2(arm, p_st, rot_push, t.ergo_seed[arm], iters=90, rot_weight=0.40)
+        qt_pre, _ = self.solve_ik_current_se2(arm, p_pre, rot_push, qt_st, iters=90, rot_weight=0.30)
+        for qt in (qt_pre, qt_st):
+            q0 = q_a.copy()
+            ns = max(9, min(22, int(np.ceil(float(np.max(np.abs(qt - q0))) / 0.056))))
+            for k in range(1, ns + 1):
+                q_a = q0 + (qt - q0) * _q5(k / float(ns))
+                t.set_arm(other, q_o)
+                t.set_arm(arm, q_a)
+                t.step(10)
+                if k % record_every == 0:
+                    self._snap()
+                if t.whole_body_tank_contacts()[0] > 3.0:
+                    break
+
+        p_cur = t.data.site_xpos[t.tcp_site[arm]].copy()
+        p_cur[2] = z_world
+        aborted = False
+        had_contact = False
+        lost_ticks = 0
+        for k in range(max_steps):
+            if stop_fn is not None and stop_fn():
+                break
+            if (
+                t._wb_non_hand_fn_step > 2.5
+                or t._wb_metal_hand_fn_step > 2.5
+                or t._wb_soft_top_step
+                or t._wb_table_fn_step > 1.0
+                or t._wb_conv_fn_step > 1.0
+            ):
+                aborted = True
+                p_cur = p_cur - p_dir * 0.030
+                q_s, _ = self.solve_ik_current_se2(arm, p_cur, rot_push, q_a, iters=30, rot_weight=0.35)
+                q_a = q_a + np.clip(q_s - q_a, -0.044, 0.044)
+                t.set_arm(arm, q_a)
+                t.step(10)
+                break
+            wb_n, _, _, _, _ = t.whole_body_tank_contacts()
+            fa_n = float(np.linalg.norm(t._filtered_wrench[arm][:3]))
+            if wb_n >= 3.0:
+                had_contact = True
+                lost_ticks = 0
+            elif had_contact:
+                lost_ticks += 1
+                if lost_ticks >= 16:
+                    break
+            tcp_now = t.data.site_xpos[t.tcp_site[arm]]
+            if k >= 10 and float(tcp_now[2]) > z_world + 0.055:
+                break
+            if had_contact and float(np.linalg.norm(p_cur[:2] - tcp_now[:2])) > 0.085:
+                break
+            if fa_n > f_arm_cap + 4.0:
+                sd = -0.0055
+            elif wb_n < 2.0:
+                dh = self.min_hand_tank_distance(arm)
+                if dh > 0.060:
+                    sd = 0.0065
+                elif dh > 0.026:
+                    sd = 0.0028
+                elif dh > 0.010:
+                    sd = 0.0012
+                else:
+                    sd = 0.0008
+            else:
+                # Smooth proportional force regulation: caps steady push <= 40 N with zero impact spikes!
+                _wb_ref = 35.0 if wb_hi >= 35.5 else float(wb_hi)
+                _sd_cap = 0.0058 if step_m_med >= 0.0075 else float(step_m_med)
+                sd = float(np.clip(_sd_cap * (_wb_ref - wb_n) / max(_wb_ref - 2.0, 1.0), -0.0055, _sd_cap))
+                if fa_n > f_arm_cap:
+                    sd = min(sd, -0.0020)
+            p_cur = p_cur + p_dir * sd
+            p_cur[2] = z_world
+            bxy = t.base_xy()
+            bx_n = float(np.clip(float(bxy[0]) + p_dir[0] * max(0.0, sd) * base_follow_xy[0], *base_x_bounds))
+            by_n = float(np.clip(float(bxy[1]) + p_dir[1] * max(0.0, sd) * base_follow_xy[1], *base_y_bounds))
+            t.set_base_se2(bx_n, by_n, bw)
+            q_s, _ = self.solve_ik_current_se2(arm, p_cur, rot_push, q_a, iters=28, rot_weight=0.35)
+            q_a = q_a + np.clip(q_s - q_a, -0.048, 0.048)
+            t.set_arm(other, q_o)
+            t.set_arm(arm, q_a)
+            t.step(10)
+            if k % record_every == 0:
+                self._snap()
+
+        # Clean diagonal backoff (away + gentle +12 mm lift, well below soft_top) then vertical lift
+        p_live = t.data.site_xpos[t.tcp_site[arm]].copy()
+        p_back = p_live - p_dir * 0.12
+        p_back[2] = min(max(float(p_live[2]) + 0.012, z_world + 0.008), tz + 0.162)
+        for pt_ret in (
+            p_back,
+            p_live - p_dir * 0.14 + np.array([0.0, 0.0, 0.34], dtype=np.float64),
+        ):
+            qt, _ = self.solve_ik_current_se2(arm, pt_ret, rot_push, q_a, iters=50, rot_weight=0.10)
+            q0 = q_a.copy()
+            ns = max(
+                6 if is_cool_stroke else 8,
+                min(18, int(np.ceil(float(np.max(np.abs(qt - q0))) / (0.072 if is_cool_stroke else 0.052)))),
+            )
+            for k in range(1, ns + 1):
+                q_a = q0 + (qt - q0) * _q5(k / float(ns))
+                t.set_arm(other, q_o)
+                t.set_arm(arm, q_a)
+                t.step(10)
+                if k % record_every == 0:
+                    self._snap()
+        return {
+            "aborted": aborted,
+            "yaw_deg": round(float(np.rad2deg(t.tank_yaw())), 2),
+            "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+        }
+
+    def spin_tank_ccw_lpg300(
+        self,
+        target_yaw_deg: float = 88.0,
+        *,
+        west_only: bool = False,
+        target_xy: tuple[float, float] = (0.88, 0.02),
+        record_every: int = 3,
+    ) -> dict:
+        """Fast zero-collision CCW spin for LPG-300 (handles +1..+20->+88 deg & +88->+270 deg).
+
+        Keeps the mobile base in the ``-X`` operator corridor, enforces ``z_world <= tz + 0.155``
+        so the gripper pads stay cleanly below ``soft_top_z_local_m = 0.230 m``, and targets
+        the flash-free tank-local ``-X`` sidewall so intact ``pos_y`` is never disturbed.
+        """
+        t = self.task
+        tz = float(t.layout["table_height"])
+        strokes = 0
+
+        def _err_ccw_deg() -> float:
+            cur_d = float(np.rad2deg(t.tank_yaw()))
+            return float(((target_yaw_deg - cur_d + 180.0) % 360.0) - 180.0)
+
+        # Case A: Target in [+50..+98 deg] starting from ~-15..+30 deg (Stage 1 in_place OR Phase 2 south_nav)
+        if 50.0 <= float(target_yaw_deg) <= 98.0:
+            has_neg = "neg_y" in self.env.intact_flash_boxes_world()
+            if float(target_yaw_deg) <= 68.0:
+                # 1-2 west-corridor R strokes on flash-free tank-local -X wall (~5-6 s, zero flash disturb)
+                was_west_cool = (
+                    (not has_neg)
+                    and (t.episode_thermal_state == "cooled")
+                    and (float(t.data.xpos[t.tank_body][0]) < 0.83)
+                )
+                for _s in range(2):
+                    if float(np.rad2deg(t.tank_yaw())) >= float(target_yaw_deg) - 5.0:
+                        break
+                    strokes += 1
+                    R_tk = t.tank_rotmat()
+                    yaw0_d = float(np.rad2deg(t.tank_yaw()))
+                    if has_neg:
+                        y_loc = -0.16
+                        d_push = np.array([0.94, 0.34], dtype=np.float64)
+                        bw_r = float(np.deg2rad(+22.0))
+                        bx_hi, by_lo = -0.02, -0.44
+                    else:
+                        tk_x0 = float(t.data.xpos[t.tank_body][0])
+                        if was_west_cool and tk_x0 < 0.87:
+                            # Stroke 1 when tank starts west (x < 0.87): small |y_loc|=-0.06 shifts com_x east -> ~0.92
+                            # (matching spin1 pose for pos_y peel!) while clearing table_south_stop_l cleanly.
+                            y_loc = -0.06
+                            d_push = np.array([0.99, 0.14], dtype=np.float64)
+                            bw_r = float(np.deg2rad(+20.0))
+                            bx_hi, by_lo = -0.04, -0.44
+                        elif was_west_cool:
+                            y_loc = -0.18 if yaw0_d < 42.0 else -0.12
+                            d_push = np.array([0.97, 0.24], dtype=np.float64)
+                            bw_r = float(np.deg2rad(+22.0))
+                            bx_hi, by_lo = -0.02, -0.46
+                        else:
+                            y_loc = -0.22 if yaw0_d < 35.0 else -0.16
+                            d_push = np.array([0.97, 0.24], dtype=np.float64)
+                            bw_r = float(np.deg2rad(+24.0))
+                            bx_hi, by_lo = -0.02, -0.48
+                    d_push /= float(np.linalg.norm(d_push))
+                    z_push_r = tz + (0.136 if was_west_cool else 0.146)
+                    p_hit = (t.data.xpos[t.tank_body] + R_tk @ np.array([-0.235, y_loc, 0.144]))[:2]
+                    bx_w = float(np.clip(float(p_hit[0]) - (0.64 if (has_neg or was_west_cool) else 0.62), -0.26, bx_hi))
+                    by_w = float(np.clip(float(p_hit[1]) + 0.18, by_lo, 0.12))
+                    is_west_cool = was_west_cool
+                    stop_s1 = (was_west_cool and float(t.data.xpos[t.tank_body][0]) < 0.87)
+                    self._lpg300_sidewall_stroke(
+                        "R",
+                        bx_w,
+                        by_w,
+                        bw_r,
+                        p_hit,
+                        d_push,
+                        z_world=z_push_r,
+                        max_steps=165,
+                        step_m_fast=0.0065,
+                        step_m_med=0.0044 if is_west_cool else 0.0058,
+                        wb_hi=27.5 if is_west_cool else 31.5,
+                        wb_lo=21.0 if is_west_cool else 23.0,
+                        base_follow_xy=(0.65, 0.70),
+                        base_x_bounds=(-0.26, -0.02),
+                        base_y_bounds=(-0.46 if (has_neg or is_west_cool) else -0.50, 0.14),
+                        stop_fn=(
+                            (lambda: float(t.data.xpos[t.tank_body][0]) >= 0.89 or float(np.rad2deg(t.tank_yaw())) >= float(target_yaw_deg) - 2.0)
+                            if stop_s1
+                            else (lambda: float(np.rad2deg(t.tank_yaw())) >= float(target_yaw_deg) - (2.0 if is_west_cool else 9.0))
+                        ),
+                        record_every=record_every,
+                    )
+            else:
+                z_push_r = (tz + 0.155) if has_neg else (tz + 0.150)
+                for s_idx in range(5):
+                    err = _err_ccw_deg()
+                    if abs(err) <= 6.0 or err < -4.0:
+                        break
+                    strokes += 1
+                    yaw_d = float(np.rad2deg(t.tank_yaw()))
+                    R_tk = t.tank_rotmat()
+                    txy = t.data.xpos[t.tank_body][:2].copy()
+                    if yaw_d < 60.0:
+                        y_loc = float(np.interp(yaw_d, [0.0, 35.0, 50.0, 62.0], [-0.34, -0.14, +0.02, +0.06]))
+                        p_hit = (t.data.xpos[t.tank_body] + R_tk @ np.array([-0.235, y_loc, 0.150]))[:2]
+                        d_push = np.array([0.97, 0.24], dtype=np.float64)
+                        bw_r = float(np.deg2rad(+24.0))
+                        bx_w = float(np.clip(float(p_hit[0]) - 0.62, -0.26, 0.00))
+                        by_w = float(np.clip(float(p_hit[1]) + 0.18, -0.60, 0.12))
+                        self._lpg300_sidewall_stroke(
+                            "R", bx_w, by_w, bw_r,
+                            p_hit, d_push,
+                            z_world=z_push_r,
+                            max_steps=140,
+                            base_follow_xy=(0.65, 0.70),
+                            base_x_bounds=(-0.26, 0.00),
+                            base_y_bounds=(-0.62, 0.14),
+                            stop_fn=lambda: float(np.rad2deg(t.tank_yaw())) >= 66.0 or _err_ccw_deg() <= 4.0,
+                            record_every=record_every,
+                        )
+                    else:
+                        boxes = self.env.intact_flash_boxes_world()
+                        pos_xmax = float(boxes["pos_y"][1][0]) if "pos_y" in boxes else -1e9
+                        lx = float(np.clip(max(float(txy[0]) - 0.04, pos_xmax + 0.14), 0.56, 0.88))
+                        _, yw_l = self.env.wall_y_at_x(lx, half_band=0.08)
+                        p_hit = np.array([lx, yw_l], dtype=np.float64)
+                        d_push = np.array([-0.28, -0.96], dtype=np.float64)
+                        bw_l = float(np.deg2rad(-22.0))
+                        bx_w = float(np.clip(lx - 0.62, -0.24, 0.00))
+                        by_w = float(np.clip(yw_l + 0.02, -0.24, 0.14))
+                        self._lpg300_sidewall_stroke(
+                            "L", bx_w, by_w, bw_l,
+                            p_hit, d_push,
+                            z_world=tz + 0.140,
+                            max_steps=125,
+                            base_follow_xy=(0.45, 0.75),
+                            base_x_bounds=(-0.26, 0.00),
+                            base_y_bounds=(-0.44, 0.14),
+                            stop_fn=lambda: _err_ccw_deg() <= 4.0,
+                            record_every=record_every,
+                        )
+        else:
+            # Case B: Target near -90 deg (+270 deg) starting from ~+45..+95 deg (in_place Phase 2 CCW)
+            # pos_y is already peeled; neg_y is intact on +X/-Y side! Alternate L (NW -Y push) & R (SW +X/+Y push).
+            for s_idx in range(6):
+                err = _err_ccw_deg()
+                if abs(err) <= 9.0:
+                    break
+                strokes += 1
+                R_tk = t.tank_rotmat()
+                txy = t.data.xpos[t.tank_body][:2].copy()
+                yaw_d = float(np.rad2deg(t.tank_yaw()))
+                if 30.0 <= yaw_d <= 140.0:
+                    # Tank-local +Y wall (pos_y already peeled!) faces NW: L pushes straight -Y from north corridor (by=+0.14, bw=-6 deg) -> huge CCW lever arm!
+                    p_hit = (t.data.xpos[t.tank_body] + R_tk @ np.array([-0.14, +0.34, 0.145]))[:2]
+                    d_push = np.array([-0.08, -0.997], dtype=np.float64)
+                    bw_l = float(np.deg2rad(-6.0))
+                    bx_w = float(np.clip(float(p_hit[0]) - 0.68, -0.24, -0.04))
+                    by_w = float(np.clip(float(p_hit[1]) + 0.24, -0.10, 0.14))
+                    self._lpg300_sidewall_stroke(
+                        "L", bx_w, by_w, bw_l,
+                        p_hit, d_push,
+                        z_world=tz + 0.145,
+                        max_steps=135,
+                        base_follow_xy=(0.15, 0.85),
+                        base_x_bounds=(-0.24, -0.04),
+                        base_y_bounds=(-0.44, 0.14),
+                        stop_fn=lambda: float(np.rad2deg(t.tank_yaw())) >= 145.0 or float(np.rad2deg(t.tank_yaw())) < -110.0,
+                        record_every=record_every,
+                    )
+                else:
+                    # yaw in [+140..+180] or [-180..-99]: tank-local +X wall faces SW/west! R pushes +X/+Y on SW flank -> CCW to -90 deg!
+                    p_hit = (t.data.xpos[t.tank_body] + R_tk @ np.array([+0.235, +0.26, 0.145]))[:2]
+                    d_push = np.array([0.96, 0.28], dtype=np.float64)
+                    bw_r = float(np.deg2rad(+22.0))
+                    bx_w = float(np.clip(float(p_hit[0]) - 0.64, -0.24, -0.02))
+                    by_w = float(np.clip(float(p_hit[1]) + 0.18, -0.58, 0.12))
+                    self._lpg300_sidewall_stroke(
+                        "R", bx_w, by_w, bw_r,
+                        p_hit, d_push,
+                        z_world=tz + 0.145,
+                        max_steps=135,
+                        base_follow_xy=(0.65, 0.70),
+                        base_x_bounds=(-0.24, 0.00),
+                        base_y_bounds=(-0.60, 0.14),
+                        stop_fn=lambda: abs(_err_ccw_deg()) <= 7.0,
+                        record_every=record_every,
+                    )
+
+        return {
+            "strokes": strokes,
+            "final_yaw_deg": round(float(np.rad2deg(t.tank_yaw())), 2),
+            "yaw_err_deg": round(_err_ccw_deg(), 2),
             "final_tank_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
             "broken_after": int(t.metrics.broken),
         }

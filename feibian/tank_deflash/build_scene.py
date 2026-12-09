@@ -239,6 +239,7 @@ def _build_factory_surround_geoms(
     table_y_min: float,
     table_y_max: float,
     chute_meta: dict,
+    include_side_console: bool = True,
 ) -> list[str]:
     """Build far-side HMI cabinet, signal tower, weighing display, printer console, gantry & workshop walls."""
     lines: list[str] = []
@@ -270,35 +271,55 @@ def _build_factory_surround_geoms(
         ]
     )
 
-    # 2. Far-side (+X) brushed stainless industrial PLC/electrical control cabinet + dual HMI monitors + signal tower
-    cab_x0 = table_back_x + 0.04
+    # 2. Far-side (+X) cantilevered stainless PLC/HMI console (hollow >= 42 cm above tabletop, matches real factory)
+    cab_x0 = table_back_x + 0.10
     cab_d = 0.62
     cab_cx = cab_x0 + cab_d / 2.0
     cab_y0, cab_y1 = -1.02, 0.92
     cab_cy = 0.5 * (cab_y0 + cab_y1)
     cab_hy = 0.5 * (cab_y1 - cab_y0)
-    cab_h = 1.92
-    cab_cz = floor_z + cab_h / 2.0
+    cab_upper_z0 = table_top + 0.42
+    cab_upper_h = 0.68
+    cab_upper_z1 = cab_upper_z0 + cab_upper_h
+    cab_upper_cz = cab_upper_z0 + cab_upper_h / 2.0
+    lower_x0 = table_back_x + 0.36
+    lower_x1 = cab_x0 + cab_d
+    lower_d = lower_x1 - lower_x0
+    lower_cx = 0.5 * (lower_x0 + lower_x1)
+    lower_h = cab_upper_z0 - floor_z
+    lower_cz = floor_z + lower_h / 2.0
+    post_x = cab_x0 + 0.03
     lines.append(
-        "    <!-- Far-side (+X) stainless electrical/PLC control cabinet, dual HMI screens & signal tower -->"
+        "    <!-- Far-side (+X) cantilevered stainless PLC/HMI console with open under-HMI overhang -->"
     )
     lines.append(
-        f'    <geom name="plc_cabinet_body" type="box" pos="{cab_cx:.4f} {cab_cy:.4f} {cab_cz:.4f}" '
-        f'size="{cab_d / 2.0:.4f} {cab_hy:.4f} {cab_h / 2.0:.4f}" material="cabinet_steel_mat" '
+        f'    <geom name="plc_cabinet_body" type="box" pos="{cab_cx:.4f} {cab_cy:.4f} {cab_upper_cz:.4f}" '
+        f'size="{cab_d / 2.0:.4f} {cab_hy:.4f} {cab_upper_h / 2.0:.4f}" material="cabinet_steel_mat" '
         f'contype="2" conaffinity="15" group="0"/>'
     )
-    # Recessed dark bezel strip + 2 upper status monitors + 1 lower wide bright-green HMI screen (matches 工人撕飞边2.mp4)
     lines.append(
-        f'    <geom name="plc_cabinet_trim" type="box" pos="{cab_x0 - 0.006:.4f} {cab_cy:.4f} {floor_z + 1.44:.4f}" '
-        f'size="0.008 {cab_hy - 0.04:.4f} 0.42" material="steel_frame_mat" contype="0" conaffinity="0" group="2"/>'
+        f'    <geom name="plc_cabinet_lower_rear" type="box" pos="{lower_cx:.4f} {cab_cy:.4f} {lower_cz:.4f}" '
+        f'size="{lower_d / 2.0:.4f} {cab_hy:.4f} {lower_h / 2.0:.4f}" material="cabinet_steel_mat" '
+        f'contype="2" conaffinity="15" group="0"/>'
+    )
+    for post_tag, post_y in (("se", -0.94), ("ne", 0.88)):
+        lines.append(
+            f'    <geom name="plc_post_{post_tag}" type="box" pos="{post_x:.4f} {post_y:.4f} {lower_cz:.4f}" '
+            f'size="0.022 0.022 {lower_h / 2.0:.4f}" material="aluminum_extrusion_mat" '
+            f'contype="2" conaffinity="15" group="0"/>'
+        )
+    # Recessed dark bezel strip + 2 upper status monitors + 1 lower wide bright-green HMI screen
+    lines.append(
+        f'    <geom name="plc_cabinet_trim" type="box" pos="{cab_x0 - 0.006:.4f} {cab_cy:.4f} {cab_upper_cz:.4f}" '
+        f'size="0.008 {cab_hy - 0.04:.4f} {cab_upper_h / 2.0 - 0.02:.4f}" material="steel_frame_mat" '
+        f'contype="0" conaffinity="0" group="2"/>'
     )
     q_scr = _quat_mul(_quat_z(-math.pi / 2.0), _quat_x(math.pi / 2.0))
-    # Two upper smaller monitors + one prominent lower wide green screen
     for m_idx, (my, mz, mh, mw) in enumerate(
         (
-            (0.26, floor_z + 1.66, 0.13, 0.21),
-            (-0.36, floor_z + 1.66, 0.13, 0.21),
-            (-0.34, floor_z + 1.32, 0.16, 0.28),
+            (0.26, cab_upper_z0 + 0.495, 0.115, 0.21),
+            (-0.36, cab_upper_z0 + 0.495, 0.115, 0.21),
+            (-0.34, cab_upper_z0 + 0.175, 0.145, 0.28),
         )
     ):
         lines.append(
@@ -311,9 +332,9 @@ def _build_factory_surround_geoms(
             f'contype="0" conaffinity="0" group="2"/>'
         )
 
-    # Red/amber/green industrial stack signal tower light on top of cabinet (signature visual cue in video)
+    # Red/amber/green industrial stack signal tower light on top of cabinet
     tx, ty = cab_x0 + 0.10, -0.20
-    t_base_z = floor_z + cab_h
+    t_base_z = cab_upper_z1
     lines.extend(
         [
             f'    <geom name="signal_pole" type="cylinder" pos="{tx:.4f} {ty:.4f} {t_base_z + 0.07:.4f}" '
@@ -327,13 +348,13 @@ def _build_factory_surround_geoms(
         ]
     )
 
-    # Digital weighing scale display head on front-right stainless post (matches 工人撕飞边2.mp4)
-    sx, sy, sz = cab_x0 - 0.04, -0.92, floor_z + 1.24
+    # Digital weighing scale display head mounted on SE aluminum extrusion post (plc_post_se)
+    sx, sy, sz = cab_x0 - 0.02, -0.94, table_top + 0.36
     q_scale = _quat_mul(_quat_z(-math.pi / 4.0), _quat_x(math.pi / 2.0))
     lines.extend(
         [
-            f'    <geom name="scale_post" type="cylinder" pos="{sx + 0.08:.4f} {sy:.4f} {floor_z + 0.62:.4f}" '
-            f'size="0.016 0.62" material="aluminum_extrusion_mat" contype="0" conaffinity="0" group="2"/>',
+            f'    <geom name="scale_bracket" type="box" pos="{0.5 * (sx + post_x):.4f} {sy:.4f} {sz:.4f}" '
+            f'size="{abs(post_x - sx) / 2.0 + 0.01:.4f} 0.018 0.018" material="steel_frame_mat" contype="0" conaffinity="0" group="2"/>',
             f'    <geom name="scale_housing" type="box" pos="{sx:.4f} {sy:.4f} {sz:.4f}" quat="{_fmt(_quat_z(-math.pi / 4.0))}" '
             f'size="0.13 0.05 0.075" material="safety_yellow_mat" contype="0" conaffinity="0" group="2"/>',
             f'    <geom name="scale_face" type="box" pos="{sx - 0.038:.4f} {sy - 0.038:.4f} {sz:.4f}" quat="{_fmt(q_scale)}" '
@@ -344,35 +365,54 @@ def _build_factory_surround_geoms(
     # Overhead CCTV inspection camera bracket on cabinet corner
     lines.extend(
         [
-            f'    <geom name="cctv_arm" type="box" pos="{cab_x0 - 0.02:.4f} {-0.88:.4f} {floor_z + 1.88:.4f}" '
+            f'    <geom name="cctv_arm" type="box" pos="{cab_x0 - 0.02:.4f} {-0.88:.4f} {cab_upper_z1 - 0.04:.4f}" '
             f'size="0.10 0.018 0.018" material="white_steel_mat" contype="0" conaffinity="0" group="2"/>',
-            f'    <geom name="cctv_body" type="box" pos="{cab_x0 - 0.10:.4f} {-0.88:.4f} {floor_z + 1.85:.4f}" '
+            f'    <geom name="cctv_body" type="box" pos="{cab_x0 - 0.10:.4f} {-0.88:.4f} {cab_upper_z1 - 0.07:.4f}" '
             f'quat="{_fmt(_quat_z(-0.5))}" size="0.07 0.042 0.038" material="white_steel_mat" contype="0" conaffinity="0" group="2"/>',
         ]
     )
 
-    # 3. Foreground (-Y) industrial label printer & tool console (matches bottom-right foreground of 工人撕飞边1.mp4)
-    pr_cx, pr_cy = 0.94, table_y_min - 0.36
-    pr_h = 0.96
-    pr_top = floor_z + pr_h
-    lines.append("    <!-- Foreground (-Y) industrial label printer & tool console -->")
-    lines.extend(
-        [
-            f'    <geom name="printer_pedestal" type="box" pos="{pr_cx:.4f} {pr_cy:.4f} {floor_z + pr_h / 2.0:.4f}" '
-            f'size="0.34 0.28 {pr_h / 2.0:.4f}" material="printer_beige_mat" contype="2" conaffinity="15" group="0"/>',
-            f'    <geom name="printer_opening" type="box" pos="{pr_cx:.4f} {pr_cy - 0.281:.4f} {pr_top - 0.20:.4f}" '
-            f'size="0.22 0.005 0.13" material="dark_panel_mat" contype="0" conaffinity="0" group="2"/>',
-            f'    <geom name="printer_top_pad" type="box" pos="{pr_cx:.4f} {pr_cy:.4f} {pr_top + 0.008:.4f}" '
-            f'size="0.33 0.26 0.008" material="steel_frame_mat" contype="0" conaffinity="0" group="2"/>',
-            # Folded blue-grey work rag & wooden-handle deburring scraper on printer top
-            f'    <geom name="tool_rag" type="box" pos="{pr_cx + 0.06:.4f} {pr_cy + 0.03:.4f} {pr_top + 0.024:.4f}" '
-            f'quat="{_fmt(_quat_z(0.28))}" size="0.13 0.09 0.012" material="work_rag_mat" contype="0" conaffinity="0" group="2"/>',
-            f'    <geom name="scraper_blade" type="box" pos="{pr_cx - 0.05:.4f} {pr_cy - 0.03:.4f} {pr_top + 0.022:.4f}" '
-            f'quat="{_fmt(_quat_z(0.12))}" size="0.065 0.035 0.003" material="aluminum_extrusion_mat" contype="0" conaffinity="0" group="2"/>',
-            f'    <geom name="scraper_handle" type="box" pos="{pr_cx + 0.05:.4f} {pr_cy - 0.02:.4f} {pr_top + 0.026:.4f}" '
-            f'quat="{_fmt(_quat_z(0.12))}" size="0.052 0.015 0.010" material="wood_handle_mat" contype="0" conaffinity="0" group="2"/>',
-        ]
-    )
+    # 3. Optional foreground (-Y) industrial label printer & tool console (removed when --no-side-console or lpg300_flexspin)
+    if include_side_console:
+        pr_cx, pr_cy = 0.94, table_y_min - 0.36
+        pr_h = 0.96
+        pr_top = floor_z + pr_h
+        lines.append("    <!-- Foreground (-Y) industrial label printer & tool console -->")
+        lines.extend(
+            [
+                f'    <geom name="printer_pedestal" type="box" pos="{pr_cx:.4f} {pr_cy:.4f} {floor_z + pr_h / 2.0:.4f}" '
+                f'size="0.34 0.28 {pr_h / 2.0:.4f}" material="printer_beige_mat" contype="2" conaffinity="15" group="0"/>',
+                f'    <geom name="printer_opening" type="box" pos="{pr_cx:.4f} {pr_cy - 0.281:.4f} {pr_top - 0.20:.4f}" '
+                f'size="0.22 0.005 0.13" material="dark_panel_mat" contype="0" conaffinity="0" group="2"/>',
+                f'    <geom name="printer_top_pad" type="box" pos="{pr_cx:.4f} {pr_cy:.4f} {pr_top + 0.008:.4f}" '
+                f'size="0.33 0.26 0.008" material="steel_frame_mat" contype="0" conaffinity="0" group="2"/>',
+                # Folded blue-grey work rag & wooden-handle deburring scraper on printer top
+                f'    <geom name="tool_rag" type="box" pos="{pr_cx + 0.06:.4f} {pr_cy + 0.03:.4f} {pr_top + 0.024:.4f}" '
+                f'quat="{_fmt(_quat_z(0.28))}" size="0.13 0.09 0.012" material="work_rag_mat" contype="0" conaffinity="0" group="2"/>',
+                f'    <geom name="scraper_blade" type="box" pos="{pr_cx - 0.05:.4f} {pr_cy - 0.03:.4f} {pr_top + 0.022:.4f}" '
+                f'quat="{_fmt(_quat_z(0.12))}" size="0.065 0.035 0.003" material="aluminum_extrusion_mat" contype="0" conaffinity="0" group="2"/>',
+                f'    <geom name="scraper_handle" type="box" pos="{pr_cx + 0.05:.4f} {pr_cy - 0.02:.4f} {pr_top + 0.026:.4f}" '
+                f'quat="{_fmt(_quat_z(0.12))}" size="0.052 0.015 0.010" material="wood_handle_mat" contype="0" conaffinity="0" group="2"/>',
+            ]
+        )
+
+    else:
+        # When the foreground (-Y) console is removed so the robot can navigate to the -Y edge,
+        # mount two low polyurethane-faced shoulder stop blocks flanking a 40 cm center channel:
+        # catches the rigid tank shoulders cleanly inside table_top (hull_ymin >= -0.81 m) across
+        # chute frictions 0.18..0.28 while letting the neg_y flash drape untouched off y = -0.82 m.
+        # 11 cm polyurethane-faced shoulder stop blocks flanking a 66 cm center channel:
+        # catches the tank's front bumper (which starts at z = 6..12 cm above table due to bottom bevel)
+        # so the tank settles cleanly inside table_top and never tips during south_nav peel.
+        lines.append(
+            "    <!-- Split -Y shoulder stops with wide center flash channel (catches z=6..11cm tank bumper) -->"
+        )
+        for tag, sx, hx in (("l", 0.60, 0.14), ("r", 1.48, 0.08)):
+            lines.append(
+                f'    <geom name="table_south_stop_{tag}" type="box" pos="{sx:.4f} -0.7850 {table_top + 0.055:.4f}" '
+                f'size="{hx:.2f} 0.020 0.055" material="dark_panel_mat" contype="2" conaffinity="15" '
+                f'friction="0.45 0.010 0.002" solref="0.035 1" group="0"/>'
+            )
 
     # 4. Overhead white steel gantry frame spanning the curved chute mouth + yellow safety warning sign
     ch_xc = float(chute_meta["x_center"])
@@ -458,6 +498,17 @@ def build(args: argparse.Namespace) -> None:
         f'    <mesh name="tank_body" file="../tank/{body_meta["visual_mesh"]}"/>',
         '    <mesh name="curved_chute_mesh" file="../factory/curved_chute.obj"/>',
     ]
+    if meta.get("clip_boss_mesh"):
+        mesh_assets.append(
+            f'    <mesh name="clip_boss" file="../tank/{meta["clip_boss_mesh"]}"/>'
+        )
+    for mkey, mfile in meta.get("clip_boss_meshes", {}).items():
+        if mkey.endswith("_hull"):
+            mesh_assets.append(
+                f'    <mesh name="{mkey}" file="../tank/{mfile}" maxhullvert="32"/>'
+            )
+        else:
+            mesh_assets.append(f'    <mesh name="{mkey}" file="../tank/{mfile}"/>')
     tank_hull_geoms: list[str] = []
     for h in body_meta["hulls"]:
         mname = f"tank_body_hull_{h['index']}"
@@ -471,12 +522,20 @@ def build(args: argparse.Namespace) -> None:
             f'group="3" rgba="0.85 0.35 0.25 0.35"/>'
         )
 
+    tank_clip_sites: list[str] = []
     flex_xml: list[str] = []
+    clip_boss_xml: list[str] = []
     eq_xml: list[str] = []
     layout_flex: dict[str, dict] = {}
 
-    total_verts = sum(int(m["n_verts"]) for m in flex_sides.values())
+    # Allocate total flash mass strictly proportional to CAD solid volumes (meta mass_kg)
+    raw_mass_sum = 0.0
+    for fmeta in flex_sides.values():
+        raw_mass_sum += float(fmeta.get("mass_kg", 1.0))
+        if fmeta.get("sub_flex_ear"):
+            raw_mass_sum += float(fmeta["sub_flex_ear"].get("mass_kg", 0.18))
     flash_total_mass = float(args.flash_total_mass)
+    mass_scale = flash_total_mass / max(raw_mass_sum, 1e-6)
 
     for side_name, fmeta in flex_sides.items():
         fname = fmeta["name"]
@@ -487,33 +546,187 @@ def build(args: argparse.Namespace) -> None:
         )
         seam_ids = list(fmeta["seam_vertex_indices"])
         lip_ids = list(fmeta["lip_vertex_indices"])
-        side_mass = flash_total_mass * (int(fmeta["n_verts"]) / max(total_verts, 1))
+        side_mass = float(fmeta.get("mass_kg", 1.45)) * mass_scale
+
+        # Real-production shell baseline: inner hinge stays supple while tank_deflash_task
+        # stiffens outer corrugated rows (iv>=2) 7.5x into a semi-rigid blow-molded tray;
+        # radius=0.0072 m gives realistic ~14.4 mm effective outer clamp bite thickness!
+        is_neg = side_name == "neg_y"
+        flex_young = "4.6e6" if is_neg else "3.8e6"
+        flex_thick = "0.0026" if is_neg else "0.0023"
+        flex_mat = "flash_neg_y_mat" if is_neg else "flash_pos_y_mat"
 
         flex_xml.append(
             f'    <flexcomp name="{fname}" type="mesh" file="../tank/{fmeta["mesh_file"]}"\n'
             f'              pos="{_fmt(tank_pos)}" quat="{_fmt(tank_quat)}"\n'
-            f'              radius="0.0040" mass="{side_mass:.4f}" dim="2"\n'
-            f'              material="flash_hdpe_mat" rgba="1 1 1 1">\n'
+            f'              radius="0.0072" mass="{side_mass:.4f}" dim="2"\n'
+            f'              material="{flex_mat}" rgba="1 1 1 1">\n'
             f'      <contact contype="8" conaffinity="3" selfcollide="none" condim="4"\n'
             f'               friction="1.4 0.03 0.003" solref="0.006 1" solimp="0.94 0.99 0.001"/>\n'
-            f'      <elasticity young="3.0e6" poisson="0.42" thickness="0.0022"\n'
-            f'                  elastic2d="both" damping="0.22"/>\n'
+            f'      <elasticity young="{flex_young}" poisson="0.42" thickness="{flex_thick}"\n'
+            f'                  elastic2d="both" damping="0.48"/>\n'
             f"    </flexcomp>"
         )
 
+        # Map CAD Omega-keyhole clips to their exact seam vertex so load passes 100% through clip_lock_*
+        clips_in = list(fmeta.get("clips", []))
+        clip_by_vid = {int(c["seam_vertex_id"]): c for c in clips_in}
+        clips_layout: list[dict] = []
+        bolsters_layout: list[dict] = []
+
         seam_eq_names: list[str] = []
+        seam_col_indices: list[int] = []
         for idx, vid in enumerate(seam_ids):
-            ename = f"seam_{side_name}_{idx}"
-            seam_eq_names.append(ename)
-            eq_xml.append(
-                f'    <connect name="{ename}" body1="{fname}_{vid}" body2="tank" '
-                f'anchor="0 0 0" solref="0.004 1" solimp="0.95 0.99 0.001"/>'
+            seam_col_indices.append(int(vid))
+            c = clip_by_vid.get(int(vid))
+            if c is not None:
+                cname = str(c["name"])
+                ename = f"clip_lock_{cname}"
+                seam_eq_names.append(ename)
+                eq_xml.append(
+                    f'    <connect name="{ename}" body1="{fname}_{vid}" body2="tank" '
+                    f'anchor="0 0 0" solref="0.003 1" solimp="0.97 0.995 0.0005"/>'
+                )
+                # Diagnostic group-4 site directly at CAD Omega-keyhole on tank body
+                tank_clip_sites.append(
+                    f'      <site name="clip_site_{cname}" type="cylinder" '
+                    f'pos="{_fmt(c["pos_in_tank"])}" size="0.008 0.008" '
+                    f'group="4" rgba="0.95 0.25 0.25 0.48"/>'
+                )
+                # Prominent 3D molded lock post + inner snap hook riding with flash via 3-vertex tripod!
+                boss_name = f"clip_boss_{cname}"
+                boss_mesh = Path(str(c.get("boss_mesh", "clip_boss.obj"))).stem
+                boss_hull = Path(str(c.get("boss_hull_mesh", ""))).stem if c.get("boss_hull_mesh") else ""
+                boss_w = _tank_to_world(
+                    np.asarray(c["boss_pos_in_tank"], dtype=np.float64),
+                    tank_pos,
+                    tank_yaw,
+                )
+                hull_line = (
+                    f'      <geom name="{boss_name}_col" type="mesh" mesh="{boss_hull}" '
+                    f'density="0" contype="8" conaffinity="1" condim="4" friction="0.8 0.02 0.002" '
+                    f'group="3" rgba="0.9 0.3 0.2 0.35"/>\n'
+                    if boss_hull
+                    else ""
+                )
+                clip_boss_xml.append(
+                    f'    <body name="{boss_name}" pos="{_fmt(boss_w)}" quat="{_fmt(tank_quat)}">\n'
+                    f'      <freejoint name="{boss_name}_free"/>\n'
+                    f'      <inertial pos="0 0 0.010" mass="0.008" diaginertia="5e-6 5e-6 5e-6"/>\n'
+                    f'      <geom name="{boss_name}_vis" type="mesh" mesh="{boss_mesh}" '
+                    f'material="clip_hdpe_mat" density="0" contype="0" conaffinity="0" group="2"/>\n'
+                    f"{hull_line}"
+                    f"    </body>"
+                )
+                for ti, tvid in enumerate(c["tripod_vertex_ids"]):
+                    eq_xml.append(
+                        f'    <connect name="clip_tripod_{cname}_{ti}" '
+                        f'body1="{fname}_{tvid}" body2="{boss_name}" '
+                        f'anchor="0 0 0" solref="0.008 1" solimp="0.92 0.98 0.001"/>'
+                    )
+                c_out = dict(c)
+                c_out["eq_name"] = ename
+                c_out["boss_body_name"] = boss_name
+                c_out["seam_list_idx"] = idx
+                clips_layout.append(c_out)
+            else:
+                ename = f"seam_{side_name}_{idx}"
+                seam_eq_names.append(ename)
+                eq_xml.append(
+                    f'    <connect name="{ename}" body1="{fname}_{vid}" body2="tank" '
+                    f'anchor="0 0 0" solref="0.004 1" solimp="0.95 0.99 0.001"/>'
+                )
+
+        # Optional 3D molded corrugated side bolster(s) attached via 3-vertex tripod (matches vid1 20.5s!)
+        for bol in fmeta.get("bolsters", []):
+            bname = str(bol["name"])
+            bmesh = Path(str(bol["mesh_file"])).stem
+            bw = _tank_to_world(
+                np.asarray(bol["pos_in_tank"], dtype=np.float64),
+                tank_pos,
+                tank_yaw,
+            )
+            clip_boss_xml.append(
+                f'    <body name="{bname}" pos="{_fmt(bw)}" quat="{_fmt(tank_quat)}">\n'
+                f'      <freejoint name="{bname}_free"/>\n'
+                f'      <inertial pos="0 0 0.004" mass="0.015" diaginertia="4e-5 1.2e-5 4e-5"/>\n'
+                f'      <geom name="{bname}_vis" type="mesh" mesh="{bmesh}" '
+                f'material="clip_hdpe_mat" density="0" contype="0" conaffinity="0" group="2"/>\n'
+                f"    </body>"
+            )
+            for ti, tvid in enumerate(bol["tripod_vertex_ids"]):
+                eq_xml.append(
+                    f'    <connect name="bolster_tripod_{bname}_{ti}" '
+                    f'body1="{fname}_{tvid}" body2="{bname}" '
+                    f'anchor="0 0 0" solref="0.008 1" solimp="0.92 0.98 0.001"/>'
+                )
+            bolsters_layout.append(
+                {
+                    "name": bname,
+                    "body_name": bname,
+                    "pos_in_tank": list(bol["pos_in_tank"]),
+                    "tripod_vertex_ids": list(bol["tripod_vertex_ids"]),
+                }
             )
 
+        # Optional +X pre-notched fragile ear sub-flex (models 油箱细节1.mp4 premature break-off!)
+        ear_layout: dict | None = None
+        if fmeta.get("sub_flex_ear"):
+            em = fmeta["sub_flex_ear"]
+            ename_flex = em["name"]
+            ear_mass = float(em.get("mass_kg", 0.17)) * mass_scale
+            flex_xml.append(
+                f'    <flexcomp name="{ename_flex}" type="mesh" file="../tank/{em["mesh_file"]}"\n'
+                f'              pos="{_fmt(tank_pos)}" quat="{_fmt(tank_quat)}"\n'
+                f'              radius="0.0058" mass="{ear_mass:.4f}" dim="2"\n'
+                f'              material="flash_neg_y_ear_mat" rgba="1 1 1 1">\n'
+                f'      <contact contype="8" conaffinity="3" selfcollide="none" condim="4"\n'
+                f'               friction="1.4 0.03 0.003" solref="0.006 1" solimp="0.94 0.99 0.001"/>\n'
+                f'      <elasticity young="4.2e6" poisson="0.42" thickness="0.0024"\n'
+                f'                  elastic2d="both" damping="0.48"/>\n'
+                f"    </flexcomp>"
+            )
+            ear_seam_eqs: list[str] = []
+            for eidx, evid in enumerate(em["seam_vertex_indices"]):
+                eq_n = f"seam_{ename_flex}_{eidx}"
+                ear_seam_eqs.append(eq_n)
+                eq_xml.append(
+                    f'    <connect name="{eq_n}" body1="{ename_flex}_{evid}" body2="tank" '
+                    f'anchor="0 0 0" solref="0.004 1" solimp="0.95 0.99 0.001"/>'
+                )
+            neck_eqs: list[str] = []
+            for bp in em["neck_bridge_pairs"]:
+                nq = str(bp["name"])
+                neck_eqs.append(nq)
+                eq_xml.append(
+                    f'    <connect name="{nq}" body1="{ename_flex}_{bp["ear_vertex_id"]}" '
+                    f'body2="{fname}_{bp["main_vertex_id"]}" '
+                    f'anchor="0 0 0" solref="0.004 1" solimp="0.95 0.99 0.001"/>'
+                )
+            ear_layout = {
+                "name": ename_flex,
+                "nu": int(em["nu"]),
+                "nv": int(em["nv"]),
+                "n_verts": int(em["n_verts"]),
+                "mass_kg": round(ear_mass, 4),
+                "slit_y_in_tank": float(em["slit_y_in_tank"]),
+                "row_zones": list(em.get("row_zones", [])),
+                "seam_vertex_indices": list(em["seam_vertex_indices"]),
+                "lip_vertex_indices": list(em["lip_vertex_indices"]),
+                "seam_eq_names": ear_seam_eqs,
+                "neck_eq_names": neck_eqs,
+                "neck_bridge_pairs": list(em["neck_bridge_pairs"]),
+                "vertices_in_tank": em["vertices_in_tank"],
+            }
+
         out_tank = np.asarray(fmeta["outward_dir_in_tank"], dtype=np.float64)
-        c, s = np.cos(tank_yaw), np.sin(tank_yaw)
+        c_y, s_y = np.cos(tank_yaw), np.sin(tank_yaw)
         out_world = np.array(
-            [c * out_tank[0] - s * out_tank[1], s * out_tank[0] + c * out_tank[1], 0.0]
+            [
+                c_y * out_tank[0] - s_y * out_tank[1],
+                s_y * out_tank[0] + c_y * out_tank[1],
+                0.0,
+            ]
         )
 
         layout_flex[side_name] = {
@@ -522,9 +735,17 @@ def build(args: argparse.Namespace) -> None:
             "nv": int(fmeta["nv"]),
             "n_verts": int(fmeta["n_verts"]),
             "mass_kg": round(side_mass, 4),
+            "row_zones": list(fmeta.get("row_zones", [])),
             "seam_vertex_indices": seam_ids,
+            "seam_col_indices": seam_col_indices,
+            "seam_pinned_mask": list(fmeta.get("seam_pinned_mask", [True] * int(fmeta["nu"]))),
+            "seam_zones": list(fmeta.get("seam_zones", [])),
             "lip_vertex_indices": lip_ids,
             "seam_eq_names": seam_eq_names,
+            "clips": clips_layout,
+            "bolsters": bolsters_layout,
+            "relief_windows": list(fmeta.get("relief_windows", [])),
+            "sub_flex_ear": ear_layout,
             "vertices_in_tank": fmeta["vertices_in_tank"],
             "lip_points_world_init": np.round(verts_world[lip_ids], 6).tolist(),
             "seam_points_world_init": np.round(verts_world[seam_ids], 6).tolist(),
@@ -554,9 +775,18 @@ def build(args: argparse.Namespace) -> None:
     leg_y_hi = table_y_max - 0.08
 
     # Build factory sub-assemblies
-    chute_geoms = _build_chute_geoms(
-        chute_meta, chute_friction=float(args.chute_friction)
+    gripper_mode = getattr(args, "gripper", "pgc")
+    include_side_console = (
+        not getattr(args, "no_side_console", False)
+        if getattr(args, "with_side_console", False) or getattr(args, "no_side_console", False)
+        else (gripper_mode != "lpg300_flexspin")
     )
+    chute_friction = (
+        float(args.chute_friction)
+        if args.chute_friction is not None
+        else (0.34 if include_side_console else 0.24)
+    )
+    chute_geoms = _build_chute_geoms(chute_meta, chute_friction=chute_friction)
     conveyor_geoms, conv_meta = _build_left_conveyor_geoms(floor_z)
     surround_geoms = _build_factory_surround_geoms(
         floor_z=floor_z,
@@ -566,6 +796,7 @@ def build(args: argparse.Namespace) -> None:
         table_y_min=table_y_min,
         table_y_max=table_y_max,
         chute_meta=chute_meta,
+        include_side_console=include_side_console,
     )
 
     # Cameras: 1:1 factory video view + crystal-clear 1080p multi-view inspection cameras
@@ -605,7 +836,39 @@ def build(args: argparse.Namespace) -> None:
         round(float(v) * float(args.tank_mass), 5) for v in unit_inertia
     ]
 
+    if gripper_mode == "flexspin_pgi140":
+        robot_inc = "../robot/cruzr_s2_flexspin.xml"
+        xml_name = "tank_deflash_flexspin.xml"
+        layout_name = "scene_layout_flexspin.json"
+        gmeta_path = tank_dir.parent / "gripper_flexspin" / "gripper_meta.json"
+    elif gripper_mode == "flexspin_250":
+        robot_inc = "../robot/cruzr_s2_flexspin250.xml"
+        xml_name = "tank_deflash_flexspin250.xml"
+        layout_name = "scene_layout_flexspin250.json"
+        gmeta_path = tank_dir.parent / "gripper_flexspin250" / "gripper_meta.json"
+    elif gripper_mode == "lpg300_flexspin":
+        robot_inc = "../robot/cruzr_s2_lpg300.xml"
+        xml_name = "tank_deflash_lpg300.xml"
+        layout_name = "scene_layout_lpg300.json"
+        gmeta_path = tank_dir.parent / "gripper_lpg300" / "gripper_meta.json"
+    else:
+        robot_inc = "../robot/cruzr_s2.xml"
+        xml_name = "tank_deflash.xml"
+        layout_name = "scene_layout.json"
+        gmeta_path = None
+    gripper_meta = (
+        json.loads(gmeta_path.read_text(encoding="utf-8"))
+        if (gmeta_path is not None and gmeta_path.exists())
+        else {
+            "variant": "pgc",
+            "palm_area_full_m2": 0.0003,
+            "palm_area_effective_m2": 0.0003,
+        }
+    )
+
     layout = {
+        "gripper_mode": gripper_mode,
+        "gripper_meta": gripper_meta,
         "tank_pose": tank_pos.round(6).tolist(),
         "tank_yaw": tank_yaw,
         "tank_pose_chute_top": chute_meta["tank_pose_chute_top"],
@@ -614,8 +877,9 @@ def build(args: argparse.Namespace) -> None:
             "x_center": chute_meta["x_center"],
             "inner_width": chute_meta["inner_width"],
             "top_yz": chute_meta["chute_top_yz"],
-            "friction": float(args.chute_friction),
+            "friction": chute_friction,
         },
+        "south_nav_enabled": bool(not include_side_console),
         "rear_conveyor": conv_meta,
         "left_conveyor": conv_meta,
         "floor_z": floor_z,
@@ -638,14 +902,14 @@ def build(args: argparse.Namespace) -> None:
         "flex_sides": layout_flex,
         "primary_side": "both",
     }
-    (out_dir / "scene_layout.json").write_text(
+    (out_dir / layout_name).write_text(
         json.dumps(layout, indent=2), encoding="utf-8"
     )
 
     xml = f"""<mujoco model="tank_deflash">
   <compiler angle="radian" autolimits="true"/>
   <option timestep="0.002" integrator="discrete" solver="Newton" iterations="80" cone="elliptic" impratio="12"/>
-  <size memory="140M"/>
+  <size memory="180M"/>
   <statistic center="0.55 0.25 1.05" extent="2.8"/>
 
   <!-- Single consolidated visual block (supports both Classic OpenGL and Filament PBR) -->
@@ -656,7 +920,7 @@ def build(args: argparse.Namespace) -> None:
     <global offwidth="1920" offheight="1080"/>
   </visual>
 
-  <include file="../robot/cruzr_s2.xml"/>
+  <include file="{robot_inc}"/>
 
   <asset>
     <texture name="workshop_sky" type="skybox" builtin="gradient"
@@ -669,6 +933,15 @@ def build(args: argparse.Namespace) -> None:
     <texture name="tank_hdpe_rough" type="2d" file="../textures/tank_hdpe_roughness.png" colorspace="linear"/>
     <texture name="flash_hdpe_albedo" type="2d" file="../textures/flash_hdpe_albedo.png" colorspace="sRGB"/>
     <texture name="flash_hdpe_rough" type="2d" file="../textures/flash_hdpe_roughness.png" colorspace="linear"/>
+    <texture name="flash_neg_y_albedo" type="2d" file="../textures/flash_neg_y_albedo.png" colorspace="sRGB"/>
+    <texture name="flash_neg_y_normal" type="2d" file="../textures/flash_neg_y_normal.png" colorspace="linear"/>
+    <texture name="flash_neg_y_rough" type="2d" file="../textures/flash_neg_y_roughness.png" colorspace="linear"/>
+    <texture name="flash_neg_y_ear_albedo" type="2d" file="../textures/flash_neg_y_ear_albedo.png" colorspace="sRGB"/>
+    <texture name="flash_neg_y_ear_normal" type="2d" file="../textures/flash_neg_y_ear_normal.png" colorspace="linear"/>
+    <texture name="flash_neg_y_ear_rough" type="2d" file="../textures/flash_neg_y_ear_roughness.png" colorspace="linear"/>
+    <texture name="flash_pos_y_albedo" type="2d" file="../textures/flash_pos_y_albedo.png" colorspace="sRGB"/>
+    <texture name="flash_pos_y_normal" type="2d" file="../textures/flash_pos_y_normal.png" colorspace="linear"/>
+    <texture name="flash_pos_y_rough" type="2d" file="../textures/flash_pos_y_roughness.png" colorspace="linear"/>
     <texture name="steel_albedo" type="2d" file="../textures/stainless_steel_albedo.png" colorspace="sRGB"/>
     <texture name="steel_rough" type="2d" file="../textures/stainless_steel_roughness.png" colorspace="linear"/>
     <texture name="chute_steel_albedo" type="2d" file="../textures/chute_polished_steel_albedo.png" colorspace="sRGB"/>
@@ -688,11 +961,31 @@ def build(args: argparse.Namespace) -> None:
       <layer texture="tank_hdpe_rough" role="roughness"/>
     </material>
 
-    <!-- Glossy jet-black corrugated soft blow-molded HDPE flash skirt -->
+    <!-- Glossy jet-black corrugated blow-molded HDPE flash skirts & prominent molded clip studs/bolster -->
     <material name="flash_hdpe_mat" rgba="1 1 1 1" specular="0.62" shininess="0.70"
               roughness="1.0" metallic="0.04">
       <layer texture="flash_hdpe_albedo" role="rgb"/>
       <layer texture="flash_hdpe_rough" role="roughness"/>
+    </material>
+    <material name="clip_hdpe_mat" rgba="0.068 0.072 0.080 1" specular="0.72" shininess="0.80"
+              roughness="0.28" metallic="0.05"/>
+    <material name="flash_neg_y_mat" rgba="1 1 1 1" specular="0.62" shininess="0.70"
+              roughness="1.0" metallic="0.04">
+      <layer texture="flash_neg_y_albedo" role="rgb"/>
+      <layer texture="flash_neg_y_normal" role="normal"/>
+      <layer texture="flash_neg_y_rough" role="roughness"/>
+    </material>
+    <material name="flash_neg_y_ear_mat" rgba="1 1 1 1" specular="0.62" shininess="0.70"
+              roughness="1.0" metallic="0.04">
+      <layer texture="flash_neg_y_ear_albedo" role="rgb"/>
+      <layer texture="flash_neg_y_ear_normal" role="normal"/>
+      <layer texture="flash_neg_y_ear_rough" role="roughness"/>
+    </material>
+    <material name="flash_pos_y_mat" rgba="1 1 1 1" specular="0.62" shininess="0.70"
+              roughness="1.0" metallic="0.04">
+      <layer texture="flash_pos_y_albedo" role="rgb"/>
+      <layer texture="flash_pos_y_normal" role="normal"/>
+      <layer texture="flash_pos_y_rough" role="roughness"/>
     </material>
 
     <!-- Brushed 304 stainless steel industrial workbench -->
@@ -834,10 +1127,14 @@ def build(args: argparse.Namespace) -> None:
       <geom name="tank_body_vis" type="mesh" mesh="tank_body" material="tank_hdpe_mat"
             density="0" contype="0" conaffinity="0" group="2"/>
 {chr(10).join(tank_hull_geoms)}
+{chr(10).join(tank_clip_sites)}
     </body>
 
-    <!-- Real CAD deformable 2D Kirchhoff-Love HDPE flash aprons (-Y long and +Y short) -->
+    <!-- Real CAD deformable 2D Kirchhoff-Love HDPE flash aprons (-Y U-shaped + +X ear, +Y diagonal) -->
 {chr(10).join(flex_xml)}
+
+    <!-- Molded blow-molding snap-clip lock studs riding on CAD Omega-keyhole locations -->
+{chr(10).join(clip_boss_xml)}
   </worldbody>
 
   <equality>
@@ -854,7 +1151,7 @@ def build(args: argparse.Namespace) -> None:
   </contact>
 </mujoco>
 """
-    xml_path = out_dir / "tank_deflash.xml"
+    xml_path = out_dir / xml_name
     xml_path.write_text(xml, encoding="utf-8")
     print(f"[scene] wrote {xml_path}")
     print(
@@ -888,8 +1185,8 @@ def main() -> None:
     ap.add_argument(
         "--chute-friction",
         type=float,
-        default=0.34,
-        help="sliding friction on polished curved stainless chute",
+        default=None,
+        help="sliding friction on polished curved stainless chute (default 0.34 with console, 0.24 without)",
     )
     ap.add_argument("--tank-x", type=float, default=0.94)
     ap.add_argument("--tank-y", type=float, default=0.0)
@@ -916,6 +1213,22 @@ def main() -> None:
         choices=("long", "short"),
         default="long",
         help="'long' faces -Y apron toward robot (-90 deg); 'short' faces +Y apron (+90 deg)",
+    )
+    ap.add_argument(
+        "--gripper",
+        choices=("pgc", "flexspin_pgi140", "flexspin_250", "lpg300_flexspin"),
+        default="pgc",
+        help="Robot gripper variant to include in the compiled scene",
+    )
+    ap.add_argument(
+        "--no-side-console",
+        action="store_true",
+        help="Remove the foreground (-Y) label-printer/tool console box next to the workbench",
+    )
+    ap.add_argument(
+        "--with-side-console",
+        action="store_true",
+        help="Force-include the foreground (-Y) label-printer/tool console box",
     )
     ns = ap.parse_args()
     if ns.flash_side == "short":

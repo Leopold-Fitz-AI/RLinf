@@ -73,6 +73,7 @@ def _rotmat_to_rotvec(R: np.ndarray) -> np.ndarray:
 
 @dataclass
 class TaskConfig:
+    gripper_mode: str = "pgc"  # "pgc", "flexspin_pgi140", "flexspin_250", or "lpg300_flexspin"
     scene_xml: str = "feibian/tank_deflash/assets/scene/tank_deflash.xml"
     layout_json: str = "feibian/tank_deflash/assets/scene/scene_layout.json"
     primary_side: str = "both"  # "neg_y", "pos_y", or "both" (full 2-side rotate cycle)
@@ -100,11 +101,38 @@ class TaskConfig:
     damage_heal_rate_n: float = 8.0  # viscoelastic recovery below threshold (bumps never accumulate into failure)
     warm_seam_stretch: float = 0.14  # m emergency rubbery elongation rupture only
     cooled_seam_stretch: float = 0.15  # m emergency elongation rupture only
+    # Side-specific seam scaling (+Y short flash has no clips and peels effortlessly per 油箱细节2.mp4 0:31-0:39)
+    pos_y_seam_scale: float = 0.58
+    pos_y_relief_weak_mult: float = 0.82
+    # Spatially-zoned semi-rigid blow-molded shell (inner 2 mm hinge 1x vs outer 18-28 mm corrugated tray 4.2x, damped)
+    outer_shell_bending_mult: float = 4.2
+    outer_shell_stiffness_mult: float = 2.0
+    parison_tail_bending_mult: float = 2.2
+    parison_tail_stiffness_mult: float = 1.25
+    # 3 CAD Omega-keyhole snap-fit clips (卡扣) directional & sequential fracture mechanics
+    clip_break_force_warm_n: float = 38.0  # N per clip in peel direction (120 C warm)
+    clip_break_force_cooled_n: float = 58.0  # N per clip in peel direction (cooled worst-case)
+    clip_fracture_impulse_ns: float = 0.55  # N*s sustained excess overload to pop a snap clip
+    clip_inplane_lock_mult: float = 2.0  # Pure in-plane outward shear lock multiplier (油箱细节2.mp4)
+    clip_wrong_side_lock_mult: float = 3.6  # Pulling -X arm before front apron peels locks clips >135 N (vid2 0:04-0:13)
+    clip_peel_angle_ref_deg: float = 32.0  # Out-of-plane peel angle (deg) that unlocks Omega-slot shoulder
+    clip_neighbor_shield_mult: float = 1.35  # Paired -X double-clip synergy when neighbor clip is locked
+    clip_interior_shield_mult: float = 1.35  # Interior shielding before an adjacent seam crack tip reaches clip
+    clip_break_stretch_m: float = 0.045  # m mechanical pull-out limit under high load
+    # +X pre-notched fragile ear viscoelastic pull-speed fracture (models 油箱细节1.mp4 "除非我非常快")
+    ear_neck_break_force_warm_n: float = 11.5  # N/node nominal across thin scored neck
+    ear_neck_break_force_cooled_n: float = 17.5  # N/node across thin scored neck (cooled)
+    ear_neck_fracture_impulse_ns: float = 0.10  # N*s low fracture toughness on thin scored neck
+    ear_neck_break_stretch_m: float = 0.020  # m brittle neck rupture displacement
+    ear_slow_speed_mps: float = 0.14  # m/s slow isolated pull -> ductile necking & premature snap
+    ear_fast_speed_mps: float = 0.34  # m/s brisk continuous flip -> viscoelastic stiffening carries load into seam
+    ear_slow_neck_mult: float = 0.62  # softening factor at slow pull (~7.1 N ductile necking!)
+    ear_fast_neck_mult: float = 3.00  # rate-hardening factor at fast continuous peel (~34.5 N >> 17.3 N seam!)
     cooled_stiffness_scale: float = (
-        4.5  # warm 3 MPa soft rubbery -> cooled ~13.5 MPa firm solidified HDPE
+        1.40  # warm -> cooled solidified HDPE (layered on top of zoned corrugated shell)
     )
     cooled_bending_scale: float = (
-        6.5  # cooled flexural stiffening while staying tearable without shoving tank
+        1.20  # cooled flexural stiffening (4.2x * 1.20 = 5.04x, strictly below corner resonance)
     )
     render_width: int = 640
     render_height: int = 480
@@ -140,15 +168,58 @@ class TaskConfig:
     enable_conveyor: bool = True
     conveyor_speed_mps: float = 0.38
 
+    def __post_init__(self) -> None:
+        default_xml = "feibian/tank_deflash/assets/scene/tank_deflash.xml"
+        default_lay = "feibian/tank_deflash/assets/scene/scene_layout.json"
+        if self.gripper_mode == "flexspin_pgi140":
+            if self.scene_xml == default_xml:
+                self.scene_xml = (
+                    "feibian/tank_deflash/assets/scene/tank_deflash_flexspin.xml"
+                )
+            if self.layout_json == default_lay:
+                self.layout_json = (
+                    "feibian/tank_deflash/assets/scene/scene_layout_flexspin.json"
+                )
+        elif self.gripper_mode == "flexspin_250":
+            if self.scene_xml == default_xml:
+                self.scene_xml = (
+                    "feibian/tank_deflash/assets/scene/tank_deflash_flexspin250.xml"
+                )
+            if self.layout_json == default_lay:
+                self.layout_json = (
+                    "feibian/tank_deflash/assets/scene/scene_layout_flexspin250.json"
+                )
+        elif self.gripper_mode == "lpg300_flexspin":
+            if self.scene_xml == default_xml:
+                self.scene_xml = (
+                    "feibian/tank_deflash/assets/scene/tank_deflash_lpg300.xml"
+                )
+            if self.layout_json == default_lay:
+                self.layout_json = (
+                    "feibian/tank_deflash/assets/scene/scene_layout_lpg300.json"
+                )
+
 
 @dataclass
 class EpisodeMetrics:
+    gripper_mode: str = "pgc"
+    effective_pad_area_cm2: float = 3.0
     broken: int = 0
     total: int = 0
     broken_neg_y: int = 0
     total_neg_y: int = 0
     broken_pos_y: int = 0
     total_pos_y: int = 0
+    clips_broken: int = 0
+    clips_total: int = 0
+    clip_peak_forces_n: dict = field(default_factory=dict)
+    clip_break_times_s: dict = field(default_factory=dict)
+    ear_broken_seam: int = 0
+    ear_total_seam: int = 0
+    ear_neck_broken: int = 0
+    ear_neck_total: int = 0
+    ear_premature_break: bool = False
+    ear_peak_pull_speed_mps: float = 0.0
     thermal_state: str = "warm"
     target_node_break_n: float = 18.0
     peak_seam_node_force: float = 0.0
@@ -163,6 +234,10 @@ class EpisodeMetrics:
     whole_body_peak_tank_force_n: float = 0.0
     non_hand_tank_contacts: int = 0
     non_hand_peak_force_n: float = 0.0
+    non_pad_metal_tank_contacts: int = (
+        0  # Bare metal gripper links contacting 120 C tank (> 3 N -> marring/scratch risk)
+    )
+    non_pad_metal_peak_force_n: float = 0.0
     robot_conveyor_contacts: int = 0
     robot_conveyor_peak_force_n: float = 0.0
     robot_table_contacts: int = 0
@@ -183,6 +258,9 @@ class EpisodeMetrics:
     mean_tank_pressure_kpa: float = 0.0
     tank_dent_safe: bool = True  # Steady-state sidewall brace/push pressure <= 170 kPa (~30-50 N on 3 cm^2 pad)
     peak_clamp_force: float = 0.0
+    peak_rail_pitch_moment_nm: float = 0.0  # Live HIWIN MGN9C tandem pitch moment Mp (<= 17.6 N*m, fs>=3x)
+    peak_rail_roll_moment_nm: float = 0.0  # Live HIWIN MGN9C tandem roll moment Mr (<= 11.8 N*m, fs>=2x)
+    rail_moment_safe: bool = True
     dual_jaw_clamped: bool = False
     clamped_break_ratio_neg_y: float = 0.0
     clamped_break_ratio_pos_y: float = 0.0
@@ -363,6 +441,20 @@ class TankDeflashTask:
             ],
             dtype=int,
         )
+        self.base_yaw_jid = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_JOINT, "base_yaw_joint"
+        )
+        self.has_base_yaw = self.base_yaw_jid >= 0
+        self.base_yaw_qadr = (
+            int(self.model.jnt_qposadr[self.base_yaw_jid]) if self.has_base_yaw else -1
+        )
+        self.base_yaw_act = (
+            mujoco.mj_name2id(
+                self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, "base_yaw_act"
+            )
+            if self.has_base_yaw
+            else -1
+        )
 
         self.arm_jids: dict[str, list[int]] = {}
         self.arm_qadr: dict[str, np.ndarray] = {}
@@ -370,6 +462,7 @@ class TankDeflashTask:
         self.arm_act: dict[str, np.ndarray] = {}
         self.arm_limits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self.tcp_site: dict[str, int] = {}
+        self.palm_site: dict[str, int] = {}
         self.finger_act: dict[str, np.ndarray] = {}
         self.finger_qadr: dict[str, np.ndarray] = {}
         self.finger_dofadr: dict[str, np.ndarray] = {}
@@ -405,6 +498,9 @@ class TankDeflashTask:
             self.tcp_site[side] = mujoco.mj_name2id(
                 self.model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_tcp"
             )
+            self.palm_site[side] = mujoco.mj_name2id(
+                self.model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_palm_site"
+            )
             self.ft_site[side] = mujoco.mj_name2id(
                 self.model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_ft_site"
             )
@@ -438,6 +534,30 @@ class TankDeflashTask:
                 int(self.model.sensor_adr[tsid]) if tsid >= 0 else -1
             )
 
+        # Dynamically read jaw stroke limits and gripper profile from compiled MJCF & scene layout
+        l_f1_jid = int(self.model.actuator_trnid[self.finger_act["L"][0]][0])
+        self.finger_open = float(self.model.jnt_range[l_f1_jid][0])
+        self.finger_closed = float(self.model.jnt_range[l_f1_jid][1])
+        self.has_flexspin = bool(self.palm_site["L"] >= 0 and self.palm_site["R"] >= 0)
+        self.gripper_mode = str(self.layout.get("gripper_mode", self.cfg.gripper_mode))
+        self.is_lpg300 = self.gripper_mode == "lpg300_flexspin"
+        g_spec = self.layout.get("gripper_meta", {}).get("spec", {})
+        g_jaw = self.layout.get("gripper_meta", {}).get("jaw", {})
+        self.idle_spin_opening = (
+            0.0 if self.has_flexspin else self.finger_closed
+        )
+        self.rail_lever_arm_m = max(
+            0.03,
+            float(g_jaw.get("tcp_z", 0.165)) - float(g_spec.get("z_rail_center", 0.1045)),
+        )
+        self.rail_mp_allow_nm = float(g_spec.get("rail_mp_allow_nm", 17.6))
+        self.rail_mr_allow_nm = float(g_spec.get("rail_mr_allow_nm", 11.8))
+        self.effective_pad_area_m2 = float(
+            self.layout.get("gripper_meta", {}).get(
+                "palm_area_effective_m2", self.cfg.brace_pad_area_m2
+            )
+        )
+
         # Flex flash indexing & breakable seam <connect> equalities for both sides
         self.flex_sides: dict[str, dict] = self.layout["flex_sides"]
         self.thick_zones: dict[str, dict] = self.layout["thick_zones"]
@@ -459,10 +579,29 @@ class TankDeflashTask:
         self.flex_qadrs: dict[str, list[int]] = {}
         self.flex_dofadrs: dict[str, list[int]] = {}
         self.seam_eqs: dict[str, list[int]] = {}
+        self.seam_col_indices: dict[str, list[int]] = {}
+        self.seam_zones: dict[str, list[str]] = {}
+        self.clip_eq_meta: dict[int, dict] = {}
+        self.clip_eq_ids: list[int] = []
+        self.clip_boss_infos: list[dict] = []
+        self.bolster_infos: list[dict] = []
         self._rear_conv_geom = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_GEOM, "rear_conveyor_belt"
         )
 
+        # Optional +X pre-notched fragile ear sub-flex on -Y side
+        self.has_neg_y_ear: bool = False
+        self.ear_meta: dict | None = None
+        self.ear_flex_id: int = -1
+        self.ear_vert_offset: int = 0
+        self.ear_vert_count: int = 0
+        self.ear_body_ids: list[int] = []
+        self.ear_qadrs: list[int] = []
+        self.ear_dofadrs: list[int] = []
+        self.ear_seam_eqs: list[int] = []
+        self.ear_neck_eqs: list[int] = []
+
+        clip_name_to_eq: dict[str, int] = {}
         for side_name, fmeta in self.flex_sides.items():
             fname = fmeta["name"]
             fid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_FLEX, fname)
@@ -488,10 +627,138 @@ class TankDeflashTask:
                 mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_EQUALITY, ename)
                 for ename in fmeta["seam_eq_names"]
             ]
+            self.seam_col_indices[side_name] = [
+                int(c)
+                for c in fmeta.get(
+                    "seam_col_indices", list(range(len(self.seam_eqs[side_name])))
+                )
+            ]
+            self.seam_zones[side_name] = list(
+                fmeta.get("seam_zones", [""] * len(self.seam_eqs[side_name]))
+            )
 
-        self.seam_eqs_all = self.seam_eqs["neg_y"] + self.seam_eqs["pos_y"]
+            for bol in fmeta.get("bolsters", []):
+                bol_bid = mujoco.mj_name2id(
+                    self.model, mujoco.mjtObj.mjOBJ_BODY, str(bol["body_name"])
+                )
+                if bol_bid >= 0:
+                    self.bolster_infos.append(
+                        {
+                            "name": str(bol["name"]),
+                            "body_id": bol_bid,
+                            "qadr": int(
+                                self.model.jnt_qposadr[self.model.body_jntadr[bol_bid]]
+                            ),
+                            "pos_in_tank": np.asarray(
+                                bol["pos_in_tank"], dtype=np.float64
+                            ),
+                        }
+                    )
+
+            for c in fmeta.get("clips", []):
+                eq_id = mujoco.mj_name2id(
+                    self.model, mujoco.mjtObj.mjOBJ_EQUALITY, str(c["eq_name"])
+                )
+                if eq_id < 0:
+                    continue
+                boss_bid = mujoco.mj_name2id(
+                    self.model, mujoco.mjtObj.mjOBJ_BODY, str(c["boss_body_name"])
+                )
+                boss_qadr = (
+                    int(self.model.jnt_qposadr[self.model.body_jntadr[boss_bid]])
+                    if boss_bid >= 0
+                    else -1
+                )
+                boss_dofadr = (
+                    int(self.model.jnt_dofadr[self.model.body_jntadr[boss_bid]])
+                    if boss_bid >= 0
+                    else -1
+                )
+                cname = str(c["name"])
+                clip_name_to_eq[cname] = eq_id
+                f_nrm = np.asarray(
+                    c.get("flange_normal_in_tank", [0.0, 0.0, 1.0]), dtype=np.float64
+                )
+                f_nrm /= max(float(np.linalg.norm(f_nrm)), 1e-9)
+                out_d = np.asarray(
+                    c.get("outward_dir_in_tank", [0.0, -1.0, 0.0]), dtype=np.float64
+                )
+                out_d /= max(float(np.linalg.norm(out_d)), 1e-9)
+                cinfo = {
+                    "name": cname,
+                    "side": side_name,
+                    "zone": str(c.get("zone", "")),
+                    "eq_id": eq_id,
+                    "pos_in_tank": np.asarray(c["pos_in_tank"], dtype=np.float64),
+                    "boss_pos_in_tank": np.asarray(
+                        c["boss_pos_in_tank"], dtype=np.float64
+                    ),
+                    "flange_normal_local": f_nrm,
+                    "outward_dir_local": out_d,
+                    "paired_clip_name": c.get("paired_clip_name"),
+                    "paired_clip_eq_id": None,
+                    "boss_body_id": boss_bid,
+                    "boss_qadr": boss_qadr,
+                    "boss_dofadr": boss_dofadr,
+                }
+                self.clip_eq_meta[eq_id] = cinfo
+                self.clip_eq_ids.append(eq_id)
+                if boss_bid >= 0:
+                    self.clip_boss_infos.append(cinfo)
+
+            if side_name == "neg_y" and fmeta.get("sub_flex_ear"):
+                em = fmeta["sub_flex_ear"]
+                efid = mujoco.mj_name2id(
+                    self.model, mujoco.mjtObj.mjOBJ_FLEX, str(em["name"])
+                )
+                if efid >= 0:
+                    self.has_neg_y_ear = True
+                    self.ear_meta = em
+                    self.ear_flex_id = efid
+                    self.ear_vert_offset = int(self.model.flex_vertadr[efid])
+                    self.ear_vert_count = int(self.model.flex_vertnum[efid])
+                    ebids = [
+                        mujoco.mj_name2id(
+                            self.model,
+                            mujoco.mjtObj.mjOBJ_BODY,
+                            f"{em['name']}_{vid}",
+                        )
+                        for vid in range(self.ear_vert_count)
+                    ]
+                    self.ear_body_ids = ebids
+                    self.ear_qadrs = [
+                        int(self.model.jnt_qposadr[self.model.body_jntadr[b]])
+                        for b in ebids
+                    ]
+                    self.ear_dofadrs = [
+                        int(self.model.jnt_dofadr[self.model.body_jntadr[b]])
+                        for b in ebids
+                    ]
+                    self.ear_seam_eqs = [
+                        mujoco.mj_name2id(
+                            self.model, mujoco.mjtObj.mjOBJ_EQUALITY, ename
+                        )
+                        for ename in em["seam_eq_names"]
+                    ]
+                    self.ear_neck_eqs = [
+                        mujoco.mj_name2id(
+                            self.model, mujoco.mjtObj.mjOBJ_EQUALITY, nname
+                        )
+                        for nname in em["neck_eq_names"]
+                    ]
+
+        for cinfo in self.clip_eq_meta.values():
+            pname = cinfo.get("paired_clip_name")
+            if pname and pname in clip_name_to_eq:
+                cinfo["paired_clip_eq_id"] = clip_name_to_eq[pname]
+
+        self.seam_eqs_all = (
+            self.seam_eqs["neg_y"] + self.ear_seam_eqs + self.seam_eqs["pos_y"]
+        )
         if self.cfg.primary_side == "both":
             self.primary_eqs = list(self.seam_eqs_all)
+        elif self.cfg.primary_side == "neg_y":
+            self.primary_eqs = list(self.seam_eqs["neg_y"] + self.ear_seam_eqs)
         else:
             self.primary_eqs = list(self.seam_eqs[self.cfg.primary_side])
 
@@ -500,7 +767,17 @@ class TankDeflashTask:
         self.eq_fracture_impulse = np.full(self.model.neq, np.inf, dtype=np.float64)
         self.seam_damage = np.zeros(self.model.neq, dtype=np.float64)
         self._seam_break_times: dict[str, list[float]] = {"neg_y": [], "pos_y": []}
+        self._clip_peak_forces: dict[str, float] = {
+            c["name"]: 0.0 for c in self.clip_eq_meta.values()
+        }
+        self._clip_break_times: dict[str, float] = {}
+        self._ear_premature_break: bool = False
+        self._ear_pull_speed_mps: float = 0.0
+        self._ear_peak_pull_speed_mps: float = 0.0
         self._zipper_tip_breaks: int = 0
+
+        # Build spatially-zoned semi-rigid base elasticity arrays (thin 2 mm inner hinge vs 18-28 mm outer tray!)
+        self._init_zoned_flex_elasticity()
         self._zipper_total_breaks: int = 0
 
         # Precompute contact geom sets for pure-friction clamp, hand brace, and WHOLE-BODY tank safety auditing
@@ -536,6 +813,26 @@ class TankDeflashTask:
             self.hand_geom_ids[side] = g1 | g2 | gp
             all_hand_geoms |= self.hand_geom_ids[side]
 
+        # Classify non-marring compliant polymer/elastomer hand pads vs bare exposed metal links
+        self.soft_pad_geom_ids: set[int] = set()
+        for gi in all_hand_geoms:
+            gn = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gi) or ""
+            if any(
+                k in gn
+                for k in (
+                    "palm_pad",
+                    "nose_bumper",
+                    "dorsal_bumper",
+                    "side_bumper",
+                    "cheek_",
+                    "spatula",
+                    "wave_rib",
+                    "fkm_liner",
+                )
+            ):
+                self.soft_pad_geom_ids.add(gi)
+        self.metal_hand_geom_ids: set[int] = all_hand_geoms - self.soft_pad_geom_ids
+
         self.robot_all_geom_ids: dict[int, str] = {}
         self.robot_non_hand_geom_ids: dict[int, str] = {}
         self.arm_all_geom_ids: dict[str, list[int]] = {"L": [], "R": []}
@@ -568,6 +865,8 @@ class TankDeflashTask:
         self._fid_to_side: dict[int, str] = {
             fid: sname for sname, fid in self.flex_id.items()
         }
+        if self.has_neg_y_ear and self.ear_flex_id >= 0:
+            self._fid_to_side[self.ear_flex_id] = "neg_y"
         self._base_flex_conaffinity = self.model.flex_conaffinity.copy()
         self._flex_tank_col_enabled: dict[str, bool] = {"neg_y": False, "pos_y": False}
         self._cforce_buf = np.zeros(6, dtype=np.float64)
@@ -609,11 +908,14 @@ class TankDeflashTask:
         self._front_edge_pressed: dict[str, bool] = {"neg_y": False, "pos_y": False}
         self._wb_peak_fn_step: float = 0.0
         self._wb_non_hand_fn_step: float = 0.0
+        self._wb_metal_hand_fn_step: float = 0.0
         self._wb_conv_fn_step: float = 0.0
         self._wb_table_fn_step: float = 0.0
         self._wb_soft_top_step: bool = False
         self._wb_tilt_deg_step: float = 0.0
         self._arm_torque_util_step: float = 0.0
+        self._base_yaw_min: float = 0.0
+        self._base_yaw_max: float = 0.0
 
         # Nominal poses
         mujoco.mj_forward(self.model, self.data)
@@ -639,6 +941,9 @@ class TankDeflashTask:
         self.episode_yaw0 = self.tank_yaw()
         self._last_yaw = self.episode_yaw0
         self._unwrapped_yaw_delta = 0.0
+        byaw0 = self.base_yaw()
+        self._base_yaw_min = byaw0
+        self._base_yaw_max = byaw0
         self.episode_node_break = float(np.mean(self.cfg.warm_node_break_range))
         self.episode_thermal_state = self.cfg.thermal_state
         self._filtered_wrench = {
@@ -652,9 +957,17 @@ class TankDeflashTask:
 
     def _make_empty_metrics(self) -> EpisodeMetrics:
         return EpisodeMetrics(
+            gripper_mode=self.gripper_mode,
+            effective_pad_area_cm2=round(self.effective_pad_area_m2 * 1.0e4, 1),
             total=len(self.primary_eqs),
-            total_neg_y=len(self.seam_eqs["neg_y"]),
+            total_neg_y=len(self.seam_eqs["neg_y"]) + len(self.ear_seam_eqs),
             total_pos_y=len(self.seam_eqs["pos_y"]),
+            clips_total=len(self.clip_eq_ids),
+            clip_peak_forces_n={c["name"]: 0.0 for c in self.clip_eq_meta.values()},
+            clip_break_times_s={},
+            ear_total_seam=len(self.ear_seam_eqs),
+            ear_neck_total=len(self.ear_neck_eqs),
+            ear_premature_break=False,
             thermal_state=self.episode_thermal_state,
             target_node_break_n=round(self.episode_node_break, 2),
         )
@@ -753,6 +1066,14 @@ class TankDeflashTask:
         cnt = self.flex_vert_count[side_name]
         return self.data.flexvert_xpos[adr : adr + cnt].copy()
 
+    def ear_vertices_world(self) -> np.ndarray:
+        """Current ``(N, 3)`` world coordinates of the ``+X`` fragile ear sub-flex on ``neg_y``."""
+        if not self.has_neg_y_ear:
+            return np.zeros((0, 3), dtype=np.float64)
+        adr = self.ear_vert_offset
+        cnt = self.ear_vert_count
+        return self.data.flexvert_xpos[adr : adr + cnt].copy()
+
     def flex_lip_world(
         self, side_name: str, col_idx: int = -1
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -823,6 +1144,135 @@ class TankDeflashTask:
         )
         return {"L": home_l, "R": home_r}
 
+    def _init_zoned_flex_elasticity(self) -> None:
+        """Apply spatially-zoned flexural/membrane multipliers (supple inner hinge vs semi-rigid outer shell)."""
+        stiff = self._base_flex_stiffness.copy()
+        bend = self._base_flex_bending.copy()
+
+        specs: list[tuple[int, int, int, list[str]]] = []
+        for side_name, fmeta in self.flex_sides.items():
+            specs.append(
+                (
+                    self.flex_id[side_name],
+                    int(fmeta["nu"]),
+                    int(fmeta["nv"]),
+                    list(fmeta.get("row_zones", [])),
+                )
+            )
+        if self.has_neg_y_ear and self.ear_meta is not None:
+            specs.append(
+                (
+                    self.ear_flex_id,
+                    int(self.ear_meta["nu"]),
+                    int(self.ear_meta["nv"]),
+                    list(self.ear_meta.get("row_zones", [])),
+                )
+            )
+
+        s_outer = float(self.cfg.outer_shell_stiffness_mult)
+        b_outer = float(self.cfg.outer_shell_bending_mult)
+        s_tail = float(self.cfg.parison_tail_stiffness_mult)
+        b_tail = float(self.cfg.parison_tail_bending_mult)
+
+        def _row_mult(row: int, nv: int, rzones: list[str]) -> tuple[float, float]:
+            rz = rzones[row] if row < len(rzones) else ""
+            if rz in ("seam", "hinge") or row <= 1:
+                return 1.0, 1.0
+            if rz == "parison_tail" or (nv >= 7 and row == nv - 1):
+                return s_tail, b_tail
+            return s_outer, b_outer
+
+        for fid, nu, nv, rzones in specs:
+            eadr = int(self.model.flex_elemadr[fid])
+            enum = int(self.model.flex_elemnum[fid])
+            for loc_e in range(enum):
+                e = eadr + loc_e
+                v_ids = self.model.flex_elem[3 * e : 3 * e + 3]
+                rows = [int(v) // nu for v in v_ids]
+                if min(rows) == 0:
+                    sm = 1.0
+                else:
+                    sm = float(np.mean([_row_mult(r, nv, rzones)[0] for r in rows]))
+                stiff[21 * e : 21 * (e + 1)] *= sm
+
+            dadr = int(self.model.flex_edgeadr[fid])
+            dnum = int(self.model.flex_edgenum[fid])
+            for loc_d in range(dnum):
+                ed = dadr + loc_d
+                v0, v1 = int(self.model.flex_edge[ed, 0]), int(self.model.flex_edge[ed, 1])
+                r0, r1 = v0 // nu, v1 // nu
+                if min(r0, r1) == 0 or max(r0, r1) <= 1:
+                    bm = 1.0
+                elif min(r0, r1) == 1 and max(r0, r1) >= 2:
+                    bm = 2.5
+                else:
+                    bm = 0.5 * (
+                        _row_mult(r0, nv, rzones)[1] + _row_mult(r1, nv, rzones)[1]
+                    )
+                bend[17 * ed : 17 * (ed + 1)] *= bm
+
+        self._base_flex_stiffness = stiff
+        self._base_flex_bending = bend
+        self.model.flex_stiffness[:] = stiff
+        self.model.flex_bending[:] = bend
+
+    def _apply_thermal_fracture_params(
+        self,
+        thermal_mode: str,
+        node_break_n: float,
+        stretch_thr: float,
+        imp_thr: float,
+    ) -> None:
+        """Assign per-constraint fracture thresholds for regular seams, CAD snap clips, and +X ear neck."""
+        is_cooled = thermal_mode == "cooled"
+        if is_cooled:
+            self.model.flex_stiffness[:] = (
+                self._base_flex_stiffness * self.cfg.cooled_stiffness_scale
+            )
+            self.model.flex_bending[:] = (
+                self._base_flex_bending * self.cfg.cooled_bending_scale
+            )
+            clip_f = float(self.cfg.clip_break_force_cooled_n)
+            ear_neck_f = float(self.cfg.ear_neck_break_force_cooled_n)
+        else:
+            self.model.flex_stiffness[:] = self._base_flex_stiffness
+            self.model.flex_bending[:] = self._base_flex_bending
+            clip_f = float(self.cfg.clip_break_force_warm_n)
+            ear_neck_f = float(self.cfg.ear_neck_break_force_warm_n)
+
+        pos_y_scale = float(self.cfg.pos_y_seam_scale)
+        pos_y_weak = float(self.cfg.pos_y_relief_weak_mult)
+        for eq in self.seam_eqs["neg_y"]:
+            if eq in self.clip_eq_meta:
+                self.eq_break_force[eq] = clip_f
+                self.eq_break_stretch[eq] = float(self.cfg.clip_break_stretch_m)
+                self.eq_fracture_impulse[eq] = float(self.cfg.clip_fracture_impulse_ns)
+            else:
+                self.eq_break_force[eq] = node_break_n
+                self.eq_break_stretch[eq] = stretch_thr
+                self.eq_fracture_impulse[eq] = imp_thr
+
+        pos_zones = self.seam_zones.get("pos_y", [])
+        for idx, eq in enumerate(self.seam_eqs["pos_y"]):
+            z_mult = (
+                pos_y_weak
+                if (idx < len(pos_zones) and pos_zones[idx] == "pos_y_relief_weak")
+                else 1.0
+            )
+            self.eq_break_force[eq] = node_break_n * pos_y_scale * z_mult
+            self.eq_break_stretch[eq] = stretch_thr
+            self.eq_fracture_impulse[eq] = imp_thr * pos_y_scale * z_mult
+
+        for eq in self.ear_seam_eqs:
+            self.eq_break_force[eq] = node_break_n
+            self.eq_break_stretch[eq] = stretch_thr
+            self.eq_fracture_impulse[eq] = imp_thr
+
+        for eq in self.ear_neck_eqs:
+            self.eq_break_force[eq] = ear_neck_f
+            self.eq_break_stretch[eq] = float(self.cfg.ear_neck_break_stretch_m)
+            self.eq_fracture_impulse[eq] = float(self.cfg.ear_neck_fracture_impulse_ns)
+
     # ------------------------------------------------------------------ reset
     def reset(
         self,
@@ -862,27 +1312,22 @@ class TankDeflashTask:
                 else 0.30
             )
 
-        # Coupled thermal physics: stiffness + bending rigidity + seam fracture threshold
+        # Coupled thermal physics: stiffness + bending rigidity + seam & clip fracture thresholds.
+        # On a real blow-molding line (from_chute=True), every tank exits the mold hot (120 C, warm)
+        # down the 56-deg chute and cools on the workbench before robot handling begins.
         mode = thermal_state or self.cfg.thermal_state
         if mode == "random":
             mode = "warm" if float(self.rng.random()) < 0.5 else "cooled"
         self.episode_thermal_state = mode
+        self._deferred_cooled_after_chute = bool(use_chute and mode == "cooled")
         if mode == "cooled":
             lo_f, hi_f = self.cfg.cooled_node_break_range
             stretch_thr = self.cfg.cooled_seam_stretch
             imp_thr = self.cfg.cooled_fracture_impulse_ns
-            self.model.flex_stiffness[:] = (
-                self._base_flex_stiffness * self.cfg.cooled_stiffness_scale
-            )
-            self.model.flex_bending[:] = (
-                self._base_flex_bending * self.cfg.cooled_bending_scale
-            )
         else:
             lo_f, hi_f = self.cfg.warm_node_break_range
             stretch_thr = self.cfg.warm_seam_stretch
             imp_thr = self.cfg.warm_fracture_impulse_ns
-            self.model.flex_stiffness[:] = self._base_flex_stiffness
-            self.model.flex_bending[:] = self._base_flex_bending
 
         if self.cfg.node_break_override_n is not None:
             self.episode_node_break = float(self.cfg.node_break_override_n)
@@ -890,8 +1335,34 @@ class TankDeflashTask:
             self.episode_node_break = float(
                 self.rng.uniform(lo_f, hi_f) if randomize else 0.5 * (lo_f + hi_f)
             )
+        active_mode = "warm" if self._deferred_cooled_after_chute else mode
+        slide_break_f = (
+            0.5 * sum(self.cfg.warm_node_break_range)
+            if self._deferred_cooled_after_chute
+            else self.episode_node_break
+        )
+        slide_stretch = (
+            self.cfg.warm_seam_stretch
+            if self._deferred_cooled_after_chute
+            else stretch_thr
+        )
+        slide_imp = (
+            self.cfg.warm_fracture_impulse_ns
+            if self._deferred_cooled_after_chute
+            else imp_thr
+        )
+        self._target_cooled_params = (self.episode_node_break, stretch_thr, imp_thr)
+        self._apply_thermal_fracture_params(
+            active_mode, slide_break_f, slide_stretch, slide_imp
+        )
+
         self.seam_damage[:] = 0.0
         self._seam_break_times = {"neg_y": [], "pos_y": []}
+        self._clip_peak_forces = {c["name"]: 0.0 for c in self.clip_eq_meta.values()}
+        self._clip_break_times = {}
+        self._ear_premature_break = False
+        self._ear_pull_speed_mps = 0.0
+        self._ear_peak_pull_speed_mps = 0.0
         self._zipper_tip_breaks = 0
         self._zipper_total_breaks = 0
         self._last_clamped_time = {"neg_y": -1e9, "pos_y": -1e9}
@@ -907,15 +1378,13 @@ class TankDeflashTask:
         self._front_edge_pressed = {"neg_y": False, "pos_y": False}
         self._wb_peak_fn_step = 0.0
         self._wb_non_hand_fn_step = 0.0
+        self._wb_metal_hand_fn_step = 0.0
         self._wb_conv_fn_step = 0.0
         self._wb_table_fn_step = 0.0
         self._wb_soft_top_step = False
         self._wb_tilt_deg_step = 0.0
         self._arm_torque_util_step = 0.0
-        for eq in self.seam_eqs_all:
-            self.eq_break_force[eq] = self.episode_node_break
-            self.eq_break_stretch[eq] = stretch_thr
-            self.eq_fracture_impulse[eq] = imp_thr
+        for eq in self.seam_eqs_all + self.ear_neck_eqs:
             self.data.eq_active[eq] = 1
 
         if use_chute and "tank_pose_chute_top" in self.layout:
@@ -933,6 +1402,9 @@ class TankDeflashTask:
 
         # Settle mobile base, torso & arms into ergonomic working stance
         self.data.qpos[self.base_qadr] = 0.0
+        if self.has_base_yaw:
+            self.data.qpos[self.base_yaw_qadr] = 0.0
+            self.data.ctrl[self.base_yaw_act] = 0.0
         self.set_base(0.0, 0.0)
         self.data.qpos[self.lifter_qadr] = self.torso_work_q
         self.data.qpos[self.waist_qadr] = 0.0
@@ -940,7 +1412,8 @@ class TankDeflashTask:
         for side in ("L", "R"):
             self.data.qpos[self.arm_qadr[side]] = self.home_q[side]
             self.set_arm(side, self.home_q[side])
-            self.set_gripper(side, FINGER_OPEN, slam_guard=False)
+            self.data.qpos[self.finger_qadr[side]] = self.finger_open
+            self.set_gripper(side, self.finger_open, slam_guard=False)
         self.data.qvel[:] = 0.0
 
         mujoco.mj_forward(self.model, self.data)
@@ -950,6 +1423,9 @@ class TankDeflashTask:
         self.episode_yaw0 = self.tank_yaw()
         self._last_yaw = self.episode_yaw0
         self._unwrapped_yaw_delta = 0.0
+        byaw0 = self.base_yaw()
+        self._base_yaw_min = byaw0
+        self._base_yaw_max = byaw0
 
         # Let flexible HDPE flash aprons naturally settle/drape for 0.25 s when starting flat on table
         if not use_chute:
@@ -1000,8 +1476,22 @@ class TankDeflashTask:
         self.episode_yaw0 = self.tank_yaw()
         self._last_yaw = self.episode_yaw0
         self._unwrapped_yaw_delta = 0.0
+        byaw0 = self.base_yaw()
+        self._base_yaw_min = byaw0
+        self._base_yaw_max = byaw0
         # Reset tabletop tilt tracker after the 56-deg chute descent so max_tank_tilt_deg audits only tabletop handling!
         self.metrics.max_tank_tilt_deg = 0.0
+        # If this episode tests cooled-on-workbench handling, solidify the tank on table arrival
+        # (matches real factory: tank exits blow-molder hot down the chute, then cools while queued).
+        if getattr(self, "_deferred_cooled_after_chute", False):
+            self._deferred_cooled_after_chute = False
+            cf_f, cf_str, cf_imp = self._target_cooled_params
+            self._apply_thermal_fracture_params("cooled", cf_f, cf_str, cf_imp)
+            self.seam_damage[:] = 0.0
+            mujoco.mj_forward(self.model, self.data)
+            self.seam_ref_in_tank = [
+                self._seam_offset_in_tank(eq) for eq in range(self.model.neq)
+            ]
         return {
             "slide_duration_s": round(float(self.data.time) - t0, 3),
             "final_tank_xyz": [
@@ -1020,7 +1510,7 @@ class TankDeflashTask:
         }
 
     def set_tank_and_flex_pose(self, pos: np.ndarray, quat: np.ndarray) -> None:
-        """Place tank and both attached 2D deformable flex meshes consistently in world frame."""
+        """Place tank, all attached 2D deformable flex meshes, and molded clip studs consistently."""
         pos = np.asarray(pos, dtype=np.float64)
         quat = np.asarray(quat, dtype=np.float64)
         self.data.qpos[self.tank_qadr : self.tank_qadr + 3] = pos
@@ -1041,13 +1531,47 @@ class TankDeflashTask:
                 p0_w = self.tank_pose0 + R0 @ v_local[vid]
                 p_w = pos + R @ v_local[vid]
                 self.data.qpos[qadr : qadr + 3] = p_w - p0_w
+        if self.has_neg_y_ear and self.ear_meta is not None:
+            ev_local = np.asarray(self.ear_meta["vertices_in_tank"], dtype=np.float64)
+            for vid, qadr in enumerate(self.ear_qadrs):
+                p0_w = self.tank_pose0 + R0 @ ev_local[vid]
+                p_w = pos + R @ ev_local[vid]
+                self.data.qpos[qadr : qadr + 3] = p_w - p0_w
+        for cinfo in self.clip_boss_infos:
+            qadr = cinfo["boss_qadr"]
+            if qadr >= 0:
+                p_boss_w = pos + R @ cinfo["boss_pos_in_tank"]
+                self.data.qpos[qadr : qadr + 3] = p_boss_w
+                self.data.qpos[qadr + 3 : qadr + 7] = quat
+        for binfo in self.bolster_infos:
+            qadr = binfo["qadr"]
+            if qadr >= 0:
+                p_bol_w = pos + R @ binfo["pos_in_tank"]
+                self.data.qpos[qadr : qadr + 3] = p_bol_w
+                self.data.qpos[qadr + 3 : qadr + 7] = quat
         self.data.qvel[:] = 0.0
 
     # ------------------------------------------------------------- actuation
     def base_xy(self) -> np.ndarray:
         return self.data.qpos[self.base_qadr].copy()
 
+    def base_yaw(self) -> float:
+        return float(self.data.qpos[self.base_yaw_qadr]) if self.has_base_yaw else 0.0
+
+    def set_base_se2(self, x: float, y: float, yaw: float) -> None:
+        """Command full SE(2) planar mobile-base target when ``base_yaw_joint`` is present."""
+        if not self.has_base_yaw:
+            self.set_base(x, y)
+            return
+        self.data.ctrl[self.base_act[0]] = float(np.clip(x, -0.45, 1.35))
+        self.data.ctrl[self.base_act[1]] = float(np.clip(y, -1.65, 0.25))
+        self.data.ctrl[self.base_yaw_act] = float(np.clip(yaw, -np.pi, np.pi))
+
     def set_base(self, x: float, y: float) -> None:
+        if self.has_base_yaw and (abs(self.base_yaw()) >= 0.25 or y <= -0.60):
+            self.data.ctrl[self.base_act[0]] = float(np.clip(x, -0.45, 1.35))
+            self.data.ctrl[self.base_act[1]] = float(np.clip(y, -1.65, 0.25))
+            return
         self.data.ctrl[self.base_act[0]] = float(np.clip(x, -0.22, 0.08))
         y_max = (
             float(self.layout.get("left_conveyor", {}).get("safe_base_y_max", 0.16))
@@ -1076,14 +1600,14 @@ class TankDeflashTask:
     def set_gripper(
         self, side: str, opening: float, *, slam_guard: bool = True
     ) -> None:
-        """Set jaw closure (-0.014=open, +0.021=closed) with velocity-lookahead slam guard."""
-        cmd = float(np.clip(opening, FINGER_OPEN, FINGER_CLOSED))
+        """Set jaw closure (``self.finger_open`` to ``self.finger_closed``) with slam guard."""
+        cmd = float(np.clip(opening, self.finger_open, self.finger_closed))
         if slam_guard:
             fq = self.data.qpos[self.finger_qadr[side]]
             fdq = self.data.qvel[self.finger_dofadr[side]]
-            margin = FINGER_CLOSED - fq
+            margin = self.finger_closed - fq
             if float(np.min(margin - fdq * 0.02)) < 0.0005 and cmd > float(np.max(fq)):
-                cmd = min(cmd, FINGER_CLOSED - 0.001)
+                cmd = min(cmd, self.finger_closed - 0.001)
         for act in self.finger_act[side]:
             self.data.ctrl[act] = cmd
 
@@ -1131,6 +1655,20 @@ class TankDeflashTask:
                     if self._conv_y_max[side_name] is None
                     else max(self._conv_y_max[side_name], cy)
                 )
+        if self.has_neg_y_ear and not any(
+            self.data.eq_active[eq] > 0.5 for eq in self.ear_seam_eqs
+        ):
+            everts = self.data.flexvert_xpos[
+                self.ear_vert_offset : self.ear_vert_offset + self.ear_vert_count
+            ]
+            for vid, p in enumerate(everts):
+                if x0 <= p[0] <= x1 and y0 <= p[1] <= y1:
+                    z_belt = z_mid + (p[1] - ym) * slope_tan
+                    if -0.025 <= (p[2] - z_belt) <= 0.055:
+                        d = self.ear_dofadrs[vid]
+                        self.data.qvel[d : d + 3] = (
+                            0.85 * self.data.qvel[d : d + 3] + 0.15 * belt_v
+                        )
 
     def whole_body_tank_contacts(
         self,
@@ -1356,10 +1894,12 @@ class TankDeflashTask:
         tfn_R = 0.0
         wb_tank_fn = 0.0
         non_hand_fn = 0.0
+        metal_hand_fn = 0.0
         press_top_fn = 0.0
         conv_fn = 0.0
         table_fn = 0.0
         soft_top_hit = False
+        metal_hand_g = self.metal_hand_geom_ids
         # Clamp accumulators: (arm, flash_side) -> [n1, n2, fn_sum]
         cl_n1 = {
             ("L", "neg_y"): 0,
@@ -1436,6 +1976,8 @@ class TankDeflashTask:
                     tfn_R += fn
                 if rg in robot_nh:
                     non_hand_fn += fn
+                if rg in metal_hand_g:
+                    metal_hand_fn += fn
                 if fn > 3.0:
                     p_loc = R_tank.T @ (con.pos - p_tank)
                     if float(p_loc[2]) > z_top_lim:
@@ -1469,6 +2011,7 @@ class TankDeflashTask:
             wb_tank_fn,
             press_top_fn,
             non_hand_fn,
+            metal_hand_fn,
             conv_fn,
             table_fn,
             soft_top_hit,
@@ -1485,6 +2028,7 @@ class TankDeflashTask:
         wb_total_sum = 0.0
         wb_press_top_sum = 0.0
         wb_non_hand_max = 0.0
+        wb_metal_hand_max = 0.0
         wb_conv_max = 0.0
         wb_table_max = 0.0
         wb_soft_top = False
@@ -1503,6 +2047,7 @@ class TankDeflashTask:
                 tot_fn,
                 press_top_fn,
                 nh_fn,
+                mh_fn,
                 conv_fn,
                 table_fn,
                 top_hit,
@@ -1519,6 +2064,8 @@ class TankDeflashTask:
             wb_press_top_sum += press_top_fn
             if nh_fn > wb_non_hand_max:
                 wb_non_hand_max = nh_fn
+            if mh_fn > wb_metal_hand_max:
+                wb_metal_hand_max = mh_fn
             if conv_fn > wb_conv_max:
                 wb_conv_max = conv_fn
             if table_fn > wb_table_max:
@@ -1551,6 +2098,7 @@ class TankDeflashTask:
         self._filtered_tank_fn["R"] = tfn_R / float(n)
         self._wb_peak_fn_step = wb_total_sum / float(n)
         self._wb_non_hand_fn_step = wb_non_hand_max
+        self._wb_metal_hand_fn_step = wb_metal_hand_max
         self._wb_conv_fn_step = wb_conv_max
         self._wb_table_fn_step = wb_table_max
         self._wb_soft_top_step = wb_soft_top
@@ -1560,31 +2108,46 @@ class TankDeflashTask:
         return self.metrics
 
     # ----------------------------------------------------- seam fracture & contacts
-    def seam_forces(self) -> np.ndarray:
-        """Translational fracture force (N) carried by each seam ``<connect>`` constraint."""
-        forces = np.zeros(self.model.neq, dtype=np.float64)
+    def seam_force_vectors(self) -> np.ndarray:
+        """World-frame 3D force vector (N) carried by each ``<connect>`` equality constraint."""
+        fvecs = np.zeros((self.model.neq, 3), dtype=np.float64)
         nefc = int(self.data.nefc)
         if nefc == 0:
-            return forces
-        eq_mask = self.data.efc_type[:nefc] == int(
-            mujoco.mjtConstraint.mjCNSTR_EQUALITY
-        )
-        if not np.any(eq_mask):
-            return forces
-        eq_ids = self.data.efc_id[:nefc][eq_mask]
-        eq_f = self.data.efc_force[:nefc][eq_mask]
-        np.add.at(forces, eq_ids, eq_f * eq_f)
-        return np.sqrt(forces)
+            return fvecs
+        eq_type = int(mujoco.mjtConstraint.mjCNSTR_EQUALITY)
+        etypes = self.data.efc_type[:nefc]
+        eids = self.data.efc_id[:nefc]
+        eforce = self.data.efc_force[:nefc]
+        counts = np.zeros(self.model.neq, dtype=np.int32)
+        for ci in range(nefc):
+            if etypes[ci] != eq_type:
+                continue
+            eid = int(eids[ci])
+            axis = int(counts[eid])
+            if axis < 3:
+                fvecs[eid, axis] = float(eforce[ci])
+            counts[eid] = axis + 1
+        return fvecs
+
+    def seam_forces(self) -> np.ndarray:
+        """Translational fracture force magnitude (N) carried by each ``<connect>`` constraint."""
+        return np.linalg.norm(self.seam_force_vectors(), axis=1)
 
     def _update_seam_fracture(
         self, clamp_map: dict[tuple[str, str], tuple[bool, float]] | None = None
     ) -> None:
-        """Cohesive-zone fracture-energy zipper tearing: resists bumps, peels progressively from crack tips."""
-        forces = self.seam_forces()
+        """Cohesive-zone fracture with CAD Omega-keyhole directional snap-clip locking and +X fragile ear."""
+        f_vecs = self.seam_force_vectors()
+        forces = np.linalg.norm(f_vecs, axis=1)
+        R_tank = self.tank_rotmat()
         dt = float(self.model.opt.timestep)
         t_now = float(self.data.time)
         heal = float(self.cfg.damage_heal_rate_n)
         interior_mult = float(self.cfg.interior_strength_mult)
+        peel_ref_deg = max(float(self.cfg.clip_peel_angle_ref_deg), 1.0)
+        lock_mult = float(self.cfg.clip_inplane_lock_mult)
+        pair_shield = float(self.cfg.clip_neighbor_shield_mult)
+        clip_int_mult = float(self.cfg.clip_interior_shield_mult)
 
         # Refresh verified dual-jaw clamping timestamps per flash side BEFORE checking fractures
         if clamp_map is not None:
@@ -1600,26 +2163,84 @@ class TankDeflashTask:
                     if cl and cfn >= 25.0:
                         self._last_clamped_time[side_name] = t_now
 
+        # 1. Main parting seams (-Y with 3 CAD Omega-keyhole clips; +Y with bridged relief band)
         for side_name, eq_list in self.seam_eqs.items():
             n_eq = len(eq_list)
-            # Snapshot active mask so at most crack-tip nodes advance cleanly per substep
+            cols = self.seam_col_indices.get(side_name, list(range(n_eq)))
+            zones = self.seam_zones.get(side_name, [""] * n_eq)
             active_snap = [bool(self.data.eq_active[eq]) for eq in eq_list]
+            front_idxs = [i for i, z in enumerate(zones) if z == "front_apron"]
+            front_apron_peeled = (
+                sum(1 for i in front_idxs if not active_snap[i])
+                >= max(1, len(front_idxs) // 2)
+                if front_idxs
+                else True
+            )
             for idx, eq in enumerate(eq_list):
                 if not active_snap[idx]:
                     continue
-                is_crack_tip = (
-                    idx == 0
-                    or idx == n_eq - 1
-                    or (not active_snap[idx - 1])
-                    or (not active_snap[idx + 1])
+                left_torn = (idx == 0) or (not active_snap[idx - 1])
+                right_torn = (idx == n_eq - 1) or (not active_snap[idx + 1])
+                near_window = (
+                    (idx > 0 and abs(cols[idx] - cols[idx - 1]) > 1)
+                    or (idx + 1 < n_eq and abs(cols[idx + 1] - cols[idx]) > 1)
                 )
+                is_crack_tip = left_torn or right_torn
                 f = float(forces[eq])
                 self.metrics.peak_seam_node_force = max(
                     self.metrics.peak_seam_node_force, f
                 )
-                f_eff = self.eq_break_force[eq] * (
-                    1.0 if is_crack_tip else interior_mult
-                )
+
+                if eq in self.clip_eq_meta:
+                    cinfo = self.clip_eq_meta[eq]
+                    cname = cinfo["name"]
+                    self._clip_peak_forces[cname] = max(
+                        self._clip_peak_forces.get(cname, 0.0), f
+                    )
+                    # Decompose 3D clip force into out-of-plane peel (±Z) vs in-plane shear/pull
+                    n_peel = R_tank @ cinfo["flange_normal_local"]
+                    f_peel = abs(float(np.dot(f_vecs[eq], n_peel)))
+                    f_plane = float(
+                        np.linalg.norm(
+                            f_vecs[eq] - float(np.dot(f_vecs[eq], n_peel)) * n_peel
+                        )
+                    )
+                    peel_deg = float(np.rad2deg(np.arctan2(f_peel, max(f_plane, 1e-6))))
+                    alpha_peel = float(np.clip(peel_deg / peel_ref_deg, 0.0, 1.0))
+                    dir_mult = 1.0 + (1.0 - alpha_peel) * (lock_mult - 1.0)
+
+                    # -X double-clip arm requires sequential peel arriving from an already-peeled
+                    # front apron (right_torn AND >=50% front_apron torn); direct -X pull locks >135 N (vid2 0:04-0:13)!
+                    if cinfo.get("zone") == "neg_x_clip_arm" and not (
+                        right_torn and front_apron_peeled
+                    ):
+                        wrong_side_mult = float(self.cfg.clip_wrong_side_lock_mult)
+                    else:
+                        wrong_side_mult = 1.0
+
+                    paired_eq = cinfo.get("paired_clip_eq_id")
+                    paired_locked = (
+                        paired_eq is not None
+                        and self.data.eq_active[paired_eq] > 0.5
+                        and ((not is_crack_tip) or alpha_peel < 0.5)
+                    )
+                    p_mult = pair_shield if paired_locked else 1.0
+                    c_mult = 1.0 if is_crack_tip else clip_int_mult
+                    f_eff = (
+                        self.eq_break_force[eq]
+                        * dir_mult
+                        * wrong_side_mult
+                        * p_mult
+                        * c_mult
+                    )
+                else:
+                    seam_mult = (
+                        1.0
+                        if is_crack_tip
+                        else (1.45 if near_window else interior_mult)
+                    )
+                    f_eff = self.eq_break_force[eq] * seam_mult
+
                 if f > f_eff:
                     self.seam_damage[eq] += (f - f_eff) * dt
                 else:
@@ -1629,10 +2250,19 @@ class TankDeflashTask:
                 if not broken and is_crack_tip:
                     cur_off = self._seam_offset_in_tank(eq)
                     stretch = float(np.linalg.norm(cur_off - self.seam_ref_in_tank[eq]))
-                    broken = stretch > self.eq_break_stretch[eq]
+                    if eq in self.clip_eq_meta:
+                        broken = (stretch > self.eq_break_stretch[eq]) and (
+                            f >= 0.85 * f_eff
+                        )
+                    else:
+                        broken = stretch > self.eq_break_stretch[eq]
                 if broken:
                     self.data.eq_active[eq] = 0
                     self._seam_break_times[side_name].append(t_now)
+                    if eq in self.clip_eq_meta:
+                        self._clip_break_times[self.clip_eq_meta[eq]["name"]] = round(
+                            t_now, 3
+                        )
                     self._zipper_total_breaks += 1
                     if is_crack_tip:
                         self._zipper_tip_breaks += 1
@@ -1640,8 +2270,115 @@ class TankDeflashTask:
                         self._clamped_breaks[side_name] += 1
                     else:
                         self._unclamped_breaks[side_name] += 1
+
+        # 2. Optional +X pre-notched fragile ear seam & breakable neck bridge (油箱细节1.mp4)
+        if self.has_neg_y_ear:
+            ear_active = [bool(self.data.eq_active[eq]) for eq in self.ear_seam_eqs]
+            n_ear = len(self.ear_seam_eqs)
+            for idx, eq in enumerate(self.ear_seam_eqs):
+                if not ear_active[idx]:
+                    continue
+                is_tip = (
+                    idx == 0
+                    or idx == n_ear - 1
+                    or (not ear_active[idx - 1])
+                    or (not ear_active[idx + 1])
+                )
+                f = float(forces[eq])
+                f_eff = self.eq_break_force[eq] * (1.0 if is_tip else interior_mult)
+                if f > f_eff:
+                    self.seam_damage[eq] += (f - f_eff) * dt
+                else:
+                    self.seam_damage[eq] = max(0.0, self.seam_damage[eq] - heal * dt)
+                broken = self.seam_damage[eq] >= self.eq_fracture_impulse[eq]
+                if not broken and is_tip:
+                    cur_off = self._seam_offset_in_tank(eq)
+                    stretch = float(np.linalg.norm(cur_off - self.seam_ref_in_tank[eq]))
+                    broken = stretch > self.eq_break_stretch[eq]
+                if broken:
+                    self.data.eq_active[eq] = 0
+                    self._seam_break_times["neg_y"].append(t_now)
+                    self._zipper_total_breaks += 1
+                    if is_tip:
+                        self._zipper_tip_breaks += 1
+                    if (t_now - self._last_clamped_time["neg_y"]) <= 0.12:
+                        self._clamped_breaks["neg_y"] += 1
+                    else:
+                        self._unclamped_breaks["neg_y"] += 1
+
+            # Breakable narrow neck bridge across CAD slit y = -0.383 m with viscoelastic pull-speed coupling
+            # (models 油箱细节1.mp4 "这边就是很容易断的，除非我非常快": slow pull -> ductile necking snap;
+            # brisk continuous flip >= 0.38 m/s -> rate-hardening transfers load into main seam!)
+            v_tank = self.data.qvel[self.tank_dofadr : self.tank_dofadr + 3]
+            w_tank = self.data.qvel[self.tank_dofadr + 3 : self.tank_dofadr + 6]
+            p_tank = self.data.xpos[self.tank_body]
+            lip_vids = self.ear_meta["lip_vertex_indices"] if self.ear_meta else []
+            if lip_vids:
+                rel_spds = []
+                for vid in lip_vids:
+                    d_adr = self.ear_dofadrs[vid]
+                    v_v = self.data.qvel[d_adr : d_adr + 3]
+                    r_v = self.data.xpos[self.ear_body_ids[vid]] - p_tank
+                    v_t_pt = v_tank + np.cross(w_tank, r_v)
+                    rel_spds.append(float(np.linalg.norm(v_v - v_t_pt)))
+                inst_spd = float(np.mean(rel_spds))
+            else:
+                inst_spd = 0.0
+            # Asymmetric viscoelastic relaxation: fast strain-rate rise (15 ms), 280 ms memory through taut crack initiation
+            tau = 0.015 if inst_spd >= self._ear_pull_speed_mps else 0.280
+            ema_a = min(1.0, dt / tau)
+            self._ear_pull_speed_mps = (1.0 - ema_a) * self._ear_pull_speed_mps + ema_a * inst_spd
+            self._ear_peak_pull_speed_mps = max(
+                self._ear_peak_pull_speed_mps, self._ear_pull_speed_mps
+            )
+            v_lo = float(self.cfg.ear_slow_speed_mps)
+            v_hi = max(v_lo + 1e-3, float(self.cfg.ear_fast_speed_mps))
+            spd_frac = float(np.clip((self._ear_pull_speed_mps - v_lo) / (v_hi - v_lo), 0.0, 1.0))
+            rate_mult = float(self.cfg.ear_slow_neck_mult) + spd_frac * (
+                float(self.cfg.ear_fast_neck_mult) - float(self.cfg.ear_slow_neck_mult)
+            )
+            imp_rate_mult = 1.0 + 1.5 * spd_frac
+
+            neck_active = [bool(self.data.eq_active[eq]) for eq in self.ear_neck_eqs]
+            n_neck = len(self.ear_neck_eqs)
+            for idx, eq in enumerate(self.ear_neck_eqs):
+                if not neck_active[idx]:
+                    continue
+                is_slit_tip = (idx == n_neck - 1) or (
+                    idx + 1 < n_neck and not neck_active[idx + 1]
+                ) or (idx > 0 and not neck_active[idx - 1])
+                f = float(forces[eq])
+                f_eff = self.eq_break_force[eq] * rate_mult * (1.0 if is_slit_tip else 1.45)
+                if f > f_eff:
+                    self.seam_damage[eq] += (f - f_eff) * dt
+                else:
+                    self.seam_damage[eq] = max(0.0, self.seam_damage[eq] - heal * dt)
+                broken = self.seam_damage[eq] >= (self.eq_fracture_impulse[eq] * imp_rate_mult)
+                if not broken and is_slit_tip:
+                    b1 = int(self.model.eq_obj1id[eq])
+                    b2 = int(self.model.eq_obj2id[eq])
+                    dist = float(np.linalg.norm(self.data.xpos[b1] - self.data.xpos[b2]))
+                    broken = dist > (self.eq_break_stretch[eq] * (1.0 + 0.6 * spd_frac))
+                if broken:
+                    self.data.eq_active[eq] = 0
+
+            # Flag premature ear snap-off if all neck links broke while main -Y flash is still mostly attached!
+            if self.ear_neck_eqs and all(
+                not self.data.eq_active[eq] for eq in self.ear_neck_eqs
+            ):
+                main_broken = sum(
+                    1 for eq in self.seam_eqs["neg_y"] if not self.data.eq_active[eq]
+                )
+                if main_broken < max(1, len(self.seam_eqs["neg_y"]) // 2):
+                    self._ear_premature_break = True
+
+        # 3. Record full-side detachment timestamps
+        for side_name, eq_list in self.seam_eqs.items():
+            check_eqs = (
+                (eq_list + self.ear_seam_eqs) if side_name == "neg_y" else eq_list
+            )
             if self._detach_time[side_name] is None and all(
-                not self.data.eq_active[eq] for eq in eq_list
+                not self.data.eq_active[eq] for eq in check_eqs
             ):
                 self._detach_time[side_name] = t_now
 
@@ -1650,7 +2387,12 @@ class TankDeflashTask:
     ) -> tuple[bool, float, int, int]:
         """Return ``(both_jaws_touching_flash, total_normal_clamp_force_N, n_contacts_jaw1, n_contacts_jaw2)``."""
         g1, g2 = self.finger_geom_ids[side]
-        target_fid = self.flex_id[flash_side] if flash_side is not None else None
+        if flash_side is not None:
+            target_fids = {self.flex_id[flash_side]}
+            if flash_side == "neg_y" and self.has_neg_y_ear:
+                target_fids.add(self.ear_flex_id)
+        else:
+            target_fids = None
         n1 = 0
         n2 = 0
         fn_sum = 0.0
@@ -1658,8 +2400,8 @@ class TankDeflashTask:
         for ci in range(self.data.ncon):
             con = self.data.contact[ci]
             f0, f1 = int(con.flex[0]), int(con.flex[1])
-            if target_fid is not None:
-                if f0 != target_fid and f1 != target_fid:
+            if target_fids is not None:
+                if f0 not in target_fids and f1 not in target_fids:
                     continue
             elif f0 < 0 and f1 < 0:
                 continue
@@ -1714,7 +2456,11 @@ class TankDeflashTask:
 
     def _update_metrics(self) -> None:
         self.metrics.broken_neg_y = int(
-            sum(1 for i in self.seam_eqs["neg_y"] if not self.data.eq_active[i])
+            sum(
+                1
+                for i in (self.seam_eqs["neg_y"] + self.ear_seam_eqs)
+                if not self.data.eq_active[i]
+            )
         )
         self.metrics.broken_pos_y = int(
             sum(1 for i in self.seam_eqs["pos_y"] if not self.data.eq_active[i])
@@ -1722,6 +2468,24 @@ class TankDeflashTask:
         self.metrics.broken = int(
             sum(1 for i in self.primary_eqs if not self.data.eq_active[i])
         )
+        self.metrics.clips_broken = int(
+            sum(1 for i in self.clip_eq_ids if not self.data.eq_active[i])
+        )
+        self.metrics.clips_total = len(self.clip_eq_ids)
+        self.metrics.clip_peak_forces_n = {
+            k: round(float(v), 2) for k, v in self._clip_peak_forces.items()
+        }
+        self.metrics.clip_break_times_s = dict(self._clip_break_times)
+        self.metrics.ear_broken_seam = int(
+            sum(1 for i in self.ear_seam_eqs if not self.data.eq_active[i])
+        )
+        self.metrics.ear_total_seam = len(self.ear_seam_eqs)
+        self.metrics.ear_neck_broken = int(
+            sum(1 for i in self.ear_neck_eqs if not self.data.eq_active[i])
+        )
+        self.metrics.ear_neck_total = len(self.ear_neck_eqs)
+        self.metrics.ear_premature_break = bool(self._ear_premature_break)
+        self.metrics.ear_peak_pull_speed_mps = round(float(self._ear_peak_pull_speed_mps), 3)
         self.metrics.attachment_active = False
 
         # Whole-body safety invariants (ALL robot links + front-edge/soft-top + tank tilt + 75 N arm load!)
@@ -1737,6 +2501,15 @@ class TankDeflashTask:
             self.metrics.non_hand_tank_contacts += 1
             self.metrics.non_hand_peak_force_n = round(
                 max(self.metrics.non_hand_peak_force_n, self._wb_non_hand_fn_step), 2
+            )
+        if self._wb_metal_hand_fn_step > 3.0:
+            self.metrics.non_pad_metal_tank_contacts += 1
+            self.metrics.non_pad_metal_peak_force_n = round(
+                max(
+                    self.metrics.non_pad_metal_peak_force_n,
+                    self._wb_metal_hand_fn_step,
+                ),
+                2,
             )
         if self._wb_conv_fn_step > 1.0:
             self.metrics.robot_conveyor_contacts += 1
@@ -1834,6 +2607,12 @@ class TankDeflashTask:
         self._unwrapped_yaw_delta += dyaw
         self._last_yaw = cur_yaw
         self.metrics.tank_yaw_delta_deg = float(np.rad2deg(self._unwrapped_yaw_delta))
+        if self.has_base_yaw:
+            byaw = self.base_yaw()
+            if byaw < self._base_yaw_min:
+                self._base_yaw_min = byaw
+            if byaw > self._base_yaw_max:
+                self._base_yaw_max = byaw
 
         cur = self.data.xpos[self.tank_body]
         self.metrics.tank_shift_m = float(
@@ -1870,6 +2649,29 @@ class TankDeflashTask:
                 )
             self.metrics.peak_clamp_force = max(self.metrics.peak_clamp_force, cfn)
 
+            # Live HIWIN MGN9C tandem rail pitch & roll moment audit (first-principles Newton-Euler at rail center)
+            fx_l, fy_l, fz_l = (
+                float(self._filtered_wrench[side][0]),
+                float(self._filtered_wrench[side][1]),
+                float(self._filtered_wrench[side][2]),
+            )
+            f_clamp_cap = float(
+                self.layout.get("gripper_meta", {}).get("spec", {}).get("max_force_n", 240.0)
+            )
+            f_clamp_jaw = min(0.5 * cfn, f_clamp_cap) if clamped else 0.0
+            mp_nm = (f_clamp_jaw + abs(fy_l)) * self.rail_lever_arm_m + abs(fz_l) * 0.025
+            mr_nm = abs(fx_l) * self.rail_lever_arm_m
+            self.metrics.peak_rail_pitch_moment_nm = round(
+                max(self.metrics.peak_rail_pitch_moment_nm, mp_nm), 2
+            )
+            self.metrics.peak_rail_roll_moment_nm = round(
+                max(self.metrics.peak_rail_roll_moment_nm, mr_nm), 2
+            )
+            self.metrics.rail_moment_safe = (
+                self.metrics.peak_rail_pitch_moment_nm <= self.rail_mp_allow_nm
+                and self.metrics.peak_rail_roll_moment_nm <= self.rail_mr_allow_nm
+            )
+
             touch_tank, _, zname = self.tank_press_contact(side)
             pfn = float(self._filtered_tank_fn.get(side, 0.0))
             if touch_tank or pfn >= 1.0:
@@ -1882,11 +2684,11 @@ class TankDeflashTask:
                     mean_f = self._tank_contact_fn_sum / float(self._tank_contact_steps)
                     self.metrics.mean_tank_brace_force = round(mean_f, 2)
                     self.metrics.mean_tank_pressure_kpa = round(
-                        (mean_f / max(self.cfg.brace_pad_area_m2, 1e-6)) / 1000.0, 1
+                        (mean_f / max(self.effective_pad_area_m2, 1e-6)) / 1000.0, 1
                     )
-                pkpa = (pfn / max(self.cfg.brace_pad_area_m2, 1e-6)) / 1000.0
-                self.metrics.peak_tank_pressure_kpa = max(
-                    self.metrics.peak_tank_pressure_kpa, pkpa
+                pkpa = (pfn / max(self.effective_pad_area_m2, 1e-6)) / 1000.0
+                self.metrics.peak_tank_pressure_kpa = round(
+                    max(self.metrics.peak_tank_pressure_kpa, pkpa), 1
                 )
                 self.metrics.tank_dent_safe = (
                     self.metrics.mean_tank_pressure_kpa
@@ -1913,8 +2715,14 @@ class TankDeflashTask:
         )
 
         # Strict first-principles hard gates: 75 N single-arm load, <= 50 N / 170 kPa front-edge press, zero scrap/clipping!
+        metal_ok = (not self.has_flexspin) or (
+            self.metrics.non_pad_metal_tank_contacts == 0
+        )
+        rail_ok = (not self.is_lpg300) or self.metrics.rail_moment_safe
         safety_ok = (
             self.metrics.non_hand_tank_contacts == 0
+            and metal_ok
+            and rail_ok
             and self.metrics.robot_conveyor_contacts == 0
             and self.metrics.robot_table_contacts == 0
             and self.metrics.soft_top_hits == 0
@@ -1940,6 +2748,11 @@ class TankDeflashTask:
                     )
                 )
             )
+            rel_yaw_delta_deg = abs(self.metrics.tank_yaw_delta_deg)
+            if self.has_base_yaw and self.layout.get("south_nav_enabled", False):
+                rel_yaw_delta_deg += float(
+                    np.rad2deg(self._base_yaw_max - self._base_yaw_min)
+                )
             peel_ok = (
                 self.metrics.broken == len(self.primary_eqs)
                 and self.metrics.clamped_break_ratio_neg_y
@@ -1947,7 +2760,7 @@ class TankDeflashTask:
                 and self.metrics.clamped_break_ratio_pos_y
                 >= self.cfg.min_clamped_break_ratio
                 and (
-                    abs(self.metrics.tank_yaw_delta_deg) >= 150.0
+                    rel_yaw_delta_deg >= 150.0
                     or yaw_to_flipped <= 30.0
                 )
             )
@@ -2073,7 +2886,7 @@ class TankDeflashTask:
         dz_table = np.array([(p_tool[2] - z_ref) * 20.0], dtype=np.float64)
         g_tool = R_tool.T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
-        fq_margin = (FINGER_CLOSED - self.data.qpos[self.finger_qadr[side]]) * 500.0
+        fq_margin = (self.finger_closed - self.data.qpos[self.finger_qadr[side]]) * 500.0
         wrench = self.tool_wrench(side)
         wrench_scaled = np.concatenate([wrench[:3] / 5.0, wrench[3:] / 0.5])
 
@@ -2121,7 +2934,7 @@ class TankDeflashTask:
             obs[f"dq_{side}"] = self.data.qvel[self.arm_dofadr[side]].copy()
             obs[f"tau_{side}"] = self.data.actuator_force[self.arm_act[side]].copy()
             obs[f"fq_{side}"] = self.data.qpos[self.finger_qadr[side]].copy()
-            obs[f"fq_margin_{side}"] = FINGER_CLOSED - obs[f"fq_{side}"]
+            obs[f"fq_margin_{side}"] = self.finger_closed - obs[f"fq_{side}"]
             obs[f"wrench_{side}"] = self.tool_wrench(side)
             obs[f"tcp_pos_{side}"] = self.data.site_xpos[self.tcp_site[side]].copy()
             obs[f"tcp_rot_{side}"] = (

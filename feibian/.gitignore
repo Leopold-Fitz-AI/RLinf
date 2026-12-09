@@ -5,9 +5,12 @@
 urdf/
 usd/
 *.zip
+*.step
+*.mjz
 *.mp4
 *.mov
 *.mkv
+sx12_tank_with_flash_v2/
 tank_deflash/assets/
 tank_deflash/out/
 __pycache__/
