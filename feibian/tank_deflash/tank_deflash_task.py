@@ -120,14 +120,30 @@ class TaskConfig:
     clip_interior_shield_mult: float = 1.35  # Interior shielding before an adjacent seam crack tip reaches clip
     clip_break_stretch_m: float = 0.045  # m mechanical pull-out limit under high load
     # +X pre-notched fragile ear viscoelastic pull-speed fracture (models 油箱细节1.mp4 "除非我非常快")
-    ear_neck_break_force_warm_n: float = 11.5  # N/node nominal across thin scored neck
-    ear_neck_break_force_cooled_n: float = 17.5  # N/node across thin scored neck (cooled)
-    ear_neck_fracture_impulse_ns: float = 0.10  # N*s low fracture toughness on thin scored neck
+    ear_neck_break_force_warm_n: float = 44.0  # N/node across solid-HDPE neck bridge (warm 120 C)
+    ear_neck_break_force_cooled_n: float = 60.0  # N/node across solid-HDPE neck bridge (cooled)
+    ear_neck_fracture_impulse_ns: float = 0.50  # N*s fracture toughness across solid-HDPE neck bridge
     ear_neck_break_stretch_m: float = 0.020  # m brittle neck rupture displacement
     ear_slow_speed_mps: float = 0.14  # m/s slow isolated pull -> ductile necking & premature snap
     ear_fast_speed_mps: float = 0.34  # m/s brisk continuous flip -> viscoelastic stiffening carries load into seam
-    ear_slow_neck_mult: float = 0.62  # softening factor at slow pull (~7.1 N ductile necking!)
-    ear_fast_neck_mult: float = 3.00  # rate-hardening factor at fast continuous peel (~34.5 N >> 17.3 N seam!)
+    ear_slow_neck_mult: float = 0.85  # slow-pull softening factor on solid-HDPE neck bridge
+    ear_fast_neck_mult: float = 3.00  # rate-hardening factor at fast continuous peel
+    # Hot blow-molded HDPE flash adhesion modeling ("off" | "nominal" | "heavy")
+    adhesion_level: str = "nominal"
+    seam_sticky_count_neg_y: int = 2
+    seam_sticky_count_pos_y: int = 1
+    seam_sticky_force_mult_warm: float = 1.55  # local incomplete pinch-off weld spot (warm)
+    seam_sticky_force_mult_cooled: float = 1.35  # local thick weld spot (cooled)
+    seam_sticky_impulse_mult: float = 1.80  # sustained ductile peel energy before snap
+    seam_sticky_stretch_mult: float = 1.45  # hot-HDPE stringing elongation
+    tank_tack_dist_attach_m: float = 0.010  # m surface distance that engages wall tack
+    tank_tack_dist_break_m: float = 0.022  # m peel separation that breaks wall tack cleanly
+    tank_tack_force_per_vert_warm_n: float = 0.95  # N/vertex peak tack at 120 C warm (outer skirt rows >= 3)
+    tank_tack_force_per_vert_cooled_n: float = 0.25  # N/vertex mild residual tack when cooled
+    pad_tack_engage_fn_n: float = 120.0  # N clamp load required to engage pad release tack
+    pad_tack_dist_break_m: float = 0.024  # m peel/lateral separation to break pad tack
+    pad_tack_force_warm_n: float = 5.5  # N total tacky sticking load on warm release
+    pad_tack_force_cooled_n: float = 1.5  # N mild sticking load on cooled release
     cooled_stiffness_scale: float = (
         1.40  # warm -> cooled solidified HDPE (layered on top of zoned corrugated shell)
     )
@@ -212,8 +228,19 @@ class EpisodeMetrics:
     total_pos_y: int = 0
     clips_broken: int = 0
     clips_total: int = 0
+    clip_zones_broken: int = 0
+    clip_zones_total: int = 0
     clip_peak_forces_n: dict = field(default_factory=dict)
     clip_break_times_s: dict = field(default_factory=dict)
+    adhesion_level: str = "nominal"
+    sticky_seam_spots: int = 0
+    sticky_seam_broken: int = 0
+    tank_tack_peak_force_n: float = 0.0
+    tank_tack_detach_events: int = 0
+    pad_tack_peak_force_n: float = 0.0
+    pad_release_clean_neg_y: bool = True
+    pad_release_clean_pos_y: bool = True
+    negx_slit_peak_force_n: float = 0.0
     ear_broken_seam: int = 0
     ear_total_seam: int = 0
     ear_neck_broken: int = 0
@@ -752,6 +779,47 @@ class TankDeflashTask:
             if pname and pname in clip_name_to_eq:
                 cinfo["paired_clip_eq_id"] = clip_name_to_eq[pname]
 
+        # Group clips into physical zones (front_apron: 1 stud; neg_x_clip_arm: twin 2-stud pair -> 2 zones, 3 studs)
+        self._clip_zone_eqs: dict[str, list[int]] = {}
+        for eq_id, cinfo in self.clip_eq_meta.items():
+            zname = str(cinfo.get("zone") or cinfo["name"])
+            self._clip_zone_eqs.setdefault(zname, []).append(eq_id)
+
+        # -X pre-slit bridge vertex pairs across col 9 <-> col 10 (rows 1..4) for tension auditing
+        self._negx_slit_pairs: list[tuple[int, int, float]] = []
+        if "neg_y" in self.flex_sides:
+            f_ny = self.flex_sides["neg_y"]
+            nu_ny, nv_ny = int(f_ny["nu"]), int(f_ny["nv"])
+            v_ny = np.asarray(f_ny["vertices_in_tank"], dtype=np.float64).reshape(nv_ny, nu_ny, 3)
+            bids_ny = self.flex_body_ids["neg_y"]
+            if nu_ny > 10 and nv_ny >= 5:
+                for r_i in range(1, min(5, nv_ny)):
+                    b0 = bids_ny[r_i * nu_ny + 9]
+                    b1 = bids_ny[r_i * nu_ny + 10]
+                    d0 = float(np.linalg.norm(v_ny[r_i, 10] - v_ny[r_i, 9]))
+                    self._negx_slit_pairs.append((b0, b1, d0))
+
+        # Adhesion runtime state (tank-wall tack & gripper-pad release tack via momentum-conserving xfrc_applied)
+        self._tcp_body_id: dict[str, int] = {
+            side: int(self.model.site_bodyid[self.tcp_site[side]]) for side in ("L", "R")
+        }
+        self._adhesion_xfrc_bodies: list[int] = []
+        self._adhesion_active: bool = False
+        self._adhesion_substep: int = 0
+        self._episode_randomize: bool = False
+        self._sticky_seam_eqs: set[int] = set()
+        self._tank_tack_active: dict[str, np.ndarray] = {
+            s: np.zeros(self.flex_vert_count[s], dtype=bool) for s in self.flex_sides
+        }
+        self._tank_tack_peak_force_n: float = 0.0
+        self._tank_tack_detach_events: int = 0
+        self._pad_tack_peak_force_n: float = 0.0
+        self._pad_release_clean: dict[str, bool] = {"neg_y": True, "pos_y": True}
+        self._negx_slit_peak_force_n: float = 0.0
+        self._pad_tack_state: dict[tuple[str, str], dict] = {}
+        self._init_pad_tack_state()
+        self._last_clamp_map: dict[tuple[str, str], tuple[bool, float]] | None = None
+
         self.seam_eqs_all = (
             self.seam_eqs["neg_y"] + self.ear_seam_eqs + self.seam_eqs["pos_y"]
         )
@@ -963,8 +1031,13 @@ class TankDeflashTask:
             total_neg_y=len(self.seam_eqs["neg_y"]) + len(self.ear_seam_eqs),
             total_pos_y=len(self.seam_eqs["pos_y"]),
             clips_total=len(self.clip_eq_ids),
+            clip_zones_total=len(self._clip_zone_eqs),
             clip_peak_forces_n={c["name"]: 0.0 for c in self.clip_eq_meta.values()},
             clip_break_times_s={},
+            adhesion_level=str(self.cfg.adhesion_level),
+            sticky_seam_spots=len(self._sticky_seam_eqs),
+            pad_release_clean_neg_y=True,
+            pad_release_clean_pos_y=True,
             ear_total_seam=len(self.ear_seam_eqs),
             ear_neck_total=len(self.ear_neck_eqs),
             ear_premature_break=False,
@@ -1273,6 +1346,277 @@ class TankDeflashTask:
             self.eq_break_stretch[eq] = float(self.cfg.ear_neck_break_stretch_m)
             self.eq_fracture_impulse[eq] = float(self.cfg.ear_neck_fracture_impulse_ns)
 
+        # Inject local incomplete pinch-off sticky seam spots when flash adhesion is enabled
+        self._sticky_seam_eqs = set()
+        adh_lvl = str(self.cfg.adhesion_level).lower()
+        if adh_lvl != "off":
+            lvl_mult = 1.20 if adh_lvl == "heavy" else 1.0
+            f_sticky_mult = (
+                float(self.cfg.seam_sticky_force_mult_cooled)
+                if is_cooled
+                else float(self.cfg.seam_sticky_force_mult_warm)
+            ) * lvl_mult
+            imp_sticky_mult = float(self.cfg.seam_sticky_impulse_mult) * lvl_mult
+            str_sticky_mult = float(self.cfg.seam_sticky_stretch_mult)
+
+            # -Y long flash sticky spots (strictly non-clip seam nodes)
+            neg_eqs = self.seam_eqs.get("neg_y", [])
+            neg_cols = self.seam_col_indices.get("neg_y", list(range(len(neg_eqs))))
+            cand_neg = [
+                (idx, eq)
+                for idx, eq in enumerate(neg_eqs)
+                if eq not in self.clip_eq_meta and 3 <= neg_cols[idx] <= 21
+            ]
+            n_neg = min(int(self.cfg.seam_sticky_count_neg_y), len(cand_neg))
+            if n_neg > 0:
+                if self._episode_randomize:
+                    picks = self.rng.choice(len(cand_neg), size=n_neg, replace=False)
+                    chosen_neg = [cand_neg[int(i)][1] for i in picks]
+                else:
+                    # Deterministic representative sticky spots: front apron mid (col 14) & -X corner (col 10)
+                    pref_cols = [14, 10, 19, 5]
+                    col_to_eq = {neg_cols[idx]: eq for idx, eq in cand_neg}
+                    chosen_neg = [col_to_eq[c] for c in pref_cols if c in col_to_eq][:n_neg]
+                for eq in chosen_neg:
+                    self.eq_break_force[eq] *= f_sticky_mult
+                    self.eq_fracture_impulse[eq] *= imp_sticky_mult
+                    self.eq_break_stretch[eq] *= str_sticky_mult
+                    self._sticky_seam_eqs.add(eq)
+
+            # +Y short flash sticky spots
+            pos_eqs = self.seam_eqs.get("pos_y", [])
+            pos_cols = self.seam_col_indices.get("pos_y", list(range(len(pos_eqs))))
+            cand_pos = [
+                (idx, eq)
+                for idx, eq in enumerate(pos_eqs)
+                if 4 <= pos_cols[idx] <= 16
+            ]
+            n_pos = min(int(self.cfg.seam_sticky_count_pos_y), len(cand_pos))
+            if n_pos > 0:
+                if self._episode_randomize:
+                    picks = self.rng.choice(len(cand_pos), size=n_pos, replace=False)
+                    chosen_pos = [cand_pos[int(i)][1] for i in picks]
+                else:
+                    col_to_eq = {pos_cols[idx]: eq for idx, eq in cand_pos}
+                    chosen_pos = [col_to_eq[c] for c in (10, 14, 6) if c in col_to_eq][:n_pos]
+                for eq in chosen_pos:
+                    self.eq_break_force[eq] *= f_sticky_mult
+                    self.eq_fracture_impulse[eq] *= imp_sticky_mult
+                    self.eq_break_stretch[eq] *= str_sticky_mult
+                    self._sticky_seam_eqs.add(eq)
+
+    def _init_pad_tack_state(self) -> None:
+        self._pad_tack_state = {
+            (arm, side): {
+                "hold_s": 0.0,
+                "verts": [],
+                "local_anchors": [],
+                "release_active": False,
+                "release_open_z": 0.0,
+                "prev_tcp": None,
+                "shake_disp": 0.0,
+                "impulse": 0.0,
+            }
+            for arm in ("L", "R")
+            for side in ("neg_y", "pos_y")
+        }
+
+    def _clear_adhesion_xfrc(self) -> None:
+        if self._adhesion_xfrc_bodies:
+            self.data.xfrc_applied[self._adhesion_xfrc_bodies, :3] = 0.0
+            self._adhesion_xfrc_bodies.clear()
+
+    def _apply_flash_adhesion_forces(
+        self, clamp_map: dict[tuple[str, str], tuple[bool, float]] | None
+    ) -> None:
+        """Apply momentum-conserving hot-HDPE wall tack and gripper-pad release tack forces."""
+        self._clear_adhesion_xfrc()
+        adh_lvl = str(self.cfg.adhesion_level).lower()
+        if adh_lvl == "off" or not self._adhesion_active:
+            return
+
+        dt = float(self.model.opt.timestep)
+        lvl_mult = 1.35 if adh_lvl == "heavy" else 1.0
+        is_cooled = self.episode_thermal_state == "cooled"
+        touched: set[int] = set()
+        self._adhesion_substep += 1
+
+        # 1) Hot flash-to-tank surface tack (outer skirt rows >= 2, hysteretic attach/break)
+        if self._tank_surface_tree is not None and (self._adhesion_substep % 2 == 0):
+            R_tank = self.tank_rotmat()
+            p_tank = self.data.xpos[self.tank_body]
+            v_tank = self.data.qvel[self.tank_dofadr : self.tank_dofadr + 3]
+            f_vert_cap = (
+                float(self.cfg.tank_tack_force_per_vert_cooled_n)
+                if is_cooled
+                else float(self.cfg.tank_tack_force_per_vert_warm_n)
+            ) * lvl_mult
+            d_att = float(self.cfg.tank_tack_dist_attach_m)
+            d_brk = float(self.cfg.tank_tack_dist_break_m)
+            k_tack = 120.0 * lvl_mult
+            c_tack = 1.8
+
+            for side_name, fmeta in self.flex_sides.items():
+                if self._detach_time[side_name] is not None and (
+                    float(self.data.time) - self._detach_time[side_name]
+                ) > 0.50:
+                    self._tank_tack_active[side_name][:] = False
+                    continue
+                nu_s = int(fmeta["nu"])
+                start_vid = 3 * nu_s  # flexible outer skirt rows >= 3 (keep rigid mold hinge free of artificial wall clamp)
+                n_v = self.flex_vert_count[side_name]
+                if start_vid >= n_v:
+                    continue
+                verts_w = self.flex_vertices_world(side_name)[start_vid:]
+                verts_loc = (verts_w - p_tank[None, :]) @ R_tank
+                in_box = (
+                    (verts_loc[:, 0] >= -0.34)
+                    & (verts_loc[:, 0] <= 0.34)
+                    & (verts_loc[:, 1] >= -0.60)
+                    & (verts_loc[:, 1] <= 0.60)
+                    & (verts_loc[:, 2] >= -0.02)
+                    & (verts_loc[:, 2] <= 0.35)
+                )
+                active_arr = self._tank_tack_active[side_name]
+                if not np.any(in_box):
+                    if np.any(active_arr[start_vid:]):
+                        self._tank_tack_detach_events += int(np.sum(active_arr[start_vid:]))
+                        active_arr[start_vid:] = False
+                    continue
+                cand_rel = np.flatnonzero(in_box)
+                dists, nn_idx = self._tank_surface_tree.query(verts_loc[cand_rel])
+                surf_pts_loc = self._tank_surface_tree.data[nn_idx]
+                bids = self.flex_body_ids[side_name]
+                dofadrs = self.flex_dofadrs[side_name]
+                side_force_sum = np.zeros(3, dtype=np.float64)
+                for k_i, rel_i in enumerate(cand_rel):
+                    vid = start_vid + int(rel_i)
+                    d = float(dists[k_i])
+                    was_act = bool(active_arr[vid])
+                    if not was_act:
+                        if d < d_att:
+                            active_arr[vid] = True
+                            was_act = True
+                    elif d >= d_brk:
+                        active_arr[vid] = False
+                        self._tank_tack_detach_events += 1
+                        was_act = False
+                    if not was_act:
+                        continue
+                    diff_loc = surf_pts_loc[k_i] - verts_loc[rel_i]
+                    n_loc = diff_loc / max(float(np.linalg.norm(diff_loc)), 1e-6)
+                    n_w = R_tank @ n_loc  # unit vector from flex vertex toward tank surface
+                    v_v = self.data.qvel[dofadrs[vid] : dofadrs[vid] + 3]
+                    v_sep = float(np.dot(v_v - v_tank, -n_w))
+                    f_mag = min(
+                        f_vert_cap,
+                        k_tack * max(0.0, d - 0.003) + c_tack * max(0.0, v_sep),
+                    )
+                    if f_mag > 1e-3:
+                        f_vec = f_mag * n_w
+                        b_v = bids[vid]
+                        self.data.xfrc_applied[b_v, :3] += f_vec
+                        self.data.xfrc_applied[self.tank_body, :3] -= f_vec
+                        touched.add(b_v)
+                        touched.add(self.tank_body)
+                        side_force_sum += f_vec
+                f_tot_side = float(np.linalg.norm(side_force_sum))
+                if f_tot_side > self._tank_tack_peak_force_n:
+                    self._tank_tack_peak_force_n = f_tot_side
+
+        # 2) Hot flash-to-gripper-pad release tack (engages after sustained high clamp, breaks via shear/shake)
+        if clamp_map is not None:
+            f_pad_cap = (
+                float(self.cfg.pad_tack_force_cooled_n)
+                if is_cooled
+                else float(self.cfg.pad_tack_force_warm_n)
+            ) * lvl_mult
+            d_pad_brk = float(self.cfg.pad_tack_dist_break_m)
+            imp_pad_brk = (0.28 if is_cooled else 0.72) * lvl_mult
+            open_thr = self.finger_open + 0.40 * (self.finger_closed - self.finger_open)
+            for arm in ("L", "R"):
+                p_tcp = self.data.site_xpos[self.tcp_site[arm]]
+                R_tcp = self.data.site_xmat[self.tcp_site[arm]].reshape(3, 3)
+                q_g = float(np.mean(self.data.qpos[self.finger_qadr[arm]]))
+                is_open = q_g <= open_thr
+                b_tcp = self._tcp_body_id[arm]
+                for side_name in ("neg_y", "pos_y"):
+                    st = self._pad_tack_state[(arm, side_name)]
+                    cl, cfn = clamp_map[(arm, side_name)]
+                    if (not is_open) and cl and cfn >= float(self.cfg.pad_tack_engage_fn_n):
+                        st["hold_s"] += dt
+                        st["release_active"] = False
+                        st["shake_disp"] = 0.0
+                        st["impulse"] = 0.0
+                        st["prev_tcp"] = p_tcp.copy()
+                        if st["hold_s"] >= 0.20 and (self._adhesion_substep % 5 == 0 or not st["verts"]):
+                            vw = self.flex_vertices_world(side_name)
+                            dists_t = np.linalg.norm(vw - p_tcp[None, :], axis=1)
+                            near = np.flatnonzero(dists_t < 0.045)
+                            if len(near) > 0:
+                                order = near[np.argsort(dists_t[near])[:6]]
+                                st["verts"] = [int(i) for i in order]
+                                st["local_anchors"] = [
+                                    (R_tcp.T @ (vw[int(i)] - p_tcp)).copy() for i in order
+                                ]
+                    elif is_open and st["hold_s"] >= 0.20 and st["verts"]:
+                        if not st["release_active"]:
+                            st["release_active"] = True
+                            st["release_open_z"] = float(p_tcp[2])
+                            st["prev_tcp"] = p_tcp.copy()
+                            st["shake_disp"] = 0.0
+                            st["impulse"] = 0.0
+                        if st["prev_tcp"] is not None:
+                            dp = p_tcp - st["prev_tcp"]
+                            st["shake_disp"] += float(np.linalg.norm(dp[:2]))
+                            st["prev_tcp"] = p_tcp.copy()
+                        vw = self.flex_vertices_world(side_name)
+                        bids = self.flex_body_ids[side_name]
+                        dofadrs = self.flex_dofadrs[side_name]
+                        f_list = []
+                        dists_a = []
+                        for vid, p_loc in zip(st["verts"], st["local_anchors"]):
+                            p_anc = p_tcp + R_tcp @ p_loc
+                            delta = p_anc - vw[vid]
+                            d_a = float(np.linalg.norm(delta))
+                            dists_a.append(d_a)
+                            v_v = self.data.qvel[dofadrs[vid] : dofadrs[vid] + 3]
+                            f_v = 110.0 * delta - 1.5 * v_v
+                            f_list.append((bids[vid], f_v))
+                        mean_d = float(np.mean(dists_a)) if dists_a else 1.0
+                        f_sum = sum((fv for _, fv in f_list), np.zeros(3, dtype=np.float64))
+                        f_norm = float(np.linalg.norm(f_sum))
+                        scale = min(1.0, f_pad_cap / max(f_norm, 1e-6))
+                        f_eff_norm = f_norm * scale
+                        st["impulse"] += f_eff_norm * dt
+                        if f_eff_norm > self._pad_tack_peak_force_n:
+                            self._pad_tack_peak_force_n = f_eff_norm
+                        # Clean break via separation, deliberate lateral shake, or sustained peel impulse
+                        if (
+                            mean_d >= d_pad_brk
+                            or st["shake_disp"] >= 0.042
+                            or st["impulse"] >= imp_pad_brk
+                        ):
+                            st["hold_s"] = 0.0
+                            st["verts"] = []
+                            st["local_anchors"] = []
+                            st["release_active"] = False
+                        else:
+                            # If gripper lifts >= 10 cm before breaking pad tack, audit as unclean drag release
+                            if float(p_tcp[2]) - float(st["release_open_z"]) >= 0.10:
+                                self._pad_release_clean[side_name] = False
+                            for b_v, fv in f_list:
+                                f_app = fv * scale
+                                self.data.xfrc_applied[b_v, :3] += f_app
+                                self.data.xfrc_applied[b_tcp, :3] -= f_app
+                                touched.add(b_v)
+                                touched.add(b_tcp)
+                    elif not is_open and not cl:
+                        st["hold_s"] = max(0.0, st["hold_s"] - 2.0 * dt)
+
+        if touched:
+            self._adhesion_xfrc_bodies = list(touched)
+
     # ------------------------------------------------------------------ reset
     def reset(
         self,
@@ -1283,6 +1627,8 @@ class TankDeflashTask:
     ) -> EpisodeMetrics:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
+        self._episode_randomize = bool(randomize)
+        self._clear_adhesion_xfrc()
         mujoco.mj_resetData(self.model, self.data)
         use_chute = self.cfg.from_chute if from_chute is None else bool(from_chute)
 
@@ -1384,6 +1730,17 @@ class TankDeflashTask:
         self._wb_soft_top_step = False
         self._wb_tilt_deg_step = 0.0
         self._arm_torque_util_step = 0.0
+        self._adhesion_active = not use_chute
+        self._adhesion_substep = 0
+        for s_k in self._tank_tack_active:
+            self._tank_tack_active[s_k][:] = False
+        self._tank_tack_peak_force_n = 0.0
+        self._tank_tack_detach_events = 0
+        self._pad_tack_peak_force_n = 0.0
+        self._pad_release_clean = {"neg_y": True, "pos_y": True}
+        self._negx_slit_peak_force_n = 0.0
+        self._init_pad_tack_state()
+        self._last_clamp_map: dict[tuple[str, str], tuple[bool, float]] | None = None
         for eq in self.seam_eqs_all + self.ear_neck_eqs:
             self.data.eq_active[eq] = 1
 
@@ -1481,6 +1838,7 @@ class TankDeflashTask:
         self._base_yaw_max = byaw0
         # Reset tabletop tilt tracker after the 56-deg chute descent so max_tank_tilt_deg audits only tabletop handling!
         self.metrics.max_tank_tilt_deg = 0.0
+        self._adhesion_active = True
         # If this episode tests cooled-on-workbench handling, solidify the tank on table arrival
         # (matches real factory: tank exits blow-molder hot down the chute, then cools while queued).
         if getattr(self, "_deferred_cooled_after_chute", False):
@@ -2040,6 +2398,7 @@ class TankDeflashTask:
         lim_R = self._arm_force_lim["R"]
 
         for _ in range(n):
+            self._apply_flash_adhesion_forces(self._last_clamp_map)
             mujoco.mj_step(self.model, self.data)
             (
                 wrenches,
@@ -2054,6 +2413,7 @@ class TankDeflashTask:
                 tilt_deg,
                 clamp_map,
             ) = self._scan_substep_contacts()
+            self._last_clamp_map = clamp_map
             self._update_seam_fracture(clamp_map=clamp_map)
             self._apply_rear_conveyor_transport()
             acc_L += wrenches["L"]
@@ -2472,6 +2832,33 @@ class TankDeflashTask:
             sum(1 for i in self.clip_eq_ids if not self.data.eq_active[i])
         )
         self.metrics.clips_total = len(self.clip_eq_ids)
+        self.metrics.clip_zones_total = len(self._clip_zone_eqs)
+        self.metrics.clip_zones_broken = int(
+            sum(
+                1
+                for eqs in self._clip_zone_eqs.values()
+                if all(not self.data.eq_active[eq] for eq in eqs)
+            )
+        )
+        self.metrics.adhesion_level = str(self.cfg.adhesion_level)
+        self.metrics.sticky_seam_spots = len(self._sticky_seam_eqs)
+        self.metrics.sticky_seam_broken = int(
+            sum(1 for eq in self._sticky_seam_eqs if not self.data.eq_active[eq])
+        )
+        self.metrics.tank_tack_peak_force_n = round(float(self._tank_tack_peak_force_n), 2)
+        self.metrics.tank_tack_detach_events = int(self._tank_tack_detach_events)
+        self.metrics.pad_tack_peak_force_n = round(float(self._pad_tack_peak_force_n), 2)
+        self.metrics.pad_release_clean_neg_y = bool(self._pad_release_clean["neg_y"])
+        self.metrics.pad_release_clean_pos_y = bool(self._pad_release_clean["pos_y"])
+        if self._negx_slit_pairs:
+            # Estimate peak tensile load across the col 9 <-> col 10 -X pre-slit bridge (k_eff ~ 900 N/m/row)
+            slit_f = 0.0
+            for b0, b1, d0 in self._negx_slit_pairs:
+                d_now = float(np.linalg.norm(self.data.xpos[b1] - self.data.xpos[b0]))
+                slit_f += 900.0 * max(0.0, d_now - d0)
+            if slit_f > self._negx_slit_peak_force_n:
+                self._negx_slit_peak_force_n = slit_f
+        self.metrics.negx_slit_peak_force_n = round(float(self._negx_slit_peak_force_n), 2)
         self.metrics.clip_peak_forces_n = {
             k: round(float(v), 2) for k, v in self._clip_peak_forces.items()
         }
@@ -2769,6 +3156,8 @@ class TankDeflashTask:
                 and self.metrics.conveyor_deposited_pos_y
                 and self.metrics.carry_clamped_neg_y
                 and self.metrics.carry_clamped_pos_y
+                and self.metrics.pad_release_clean_neg_y
+                and self.metrics.pad_release_clean_pos_y
             )
             self.metrics.success = bool(peel_ok and safety_ok and conv_ok)
         else:

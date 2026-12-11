@@ -38,6 +38,7 @@ def _run_one(
     thermal_state: str,
     seed: int,
     randomize: bool,
+    adhesion_level: str = "nominal",
 ) -> dict:
     """Execute one headless chute-to-exit episode and return its structured report."""
     t_wall0 = time.perf_counter()
@@ -46,6 +47,7 @@ def _run_one(
         primary_side="both",
         thermal_state=thermal_state,
         from_chute=True,
+        adhesion_level=adhesion_level,
     )
     with TankDeflashTask(cfg) as task:
         demo = BimanualDeformableDeflashDemo(task, record=False)
@@ -149,6 +151,12 @@ def main() -> None:
         help="Strategies to compare",
     )
     parser.add_argument(
+        "--adhesion",
+        choices=("off", "nominal", "heavy"),
+        default="nominal",
+        help="Hot-HDPE flash adhesion level: off, nominal (default), or heavy",
+    )
+    parser.add_argument(
         "--skip-dr",
         action="store_true",
         help="Run deterministic comparison only",
@@ -174,11 +182,14 @@ def main() -> None:
     for strat in args.strategies:
         for thermal in args.thermals:
             seed = 0 if thermal == "warm" else 2
-            rep = _run_one("lpg300_flexspin", strat, thermal, seed=seed, randomize=False)
+            rep = _run_one("lpg300_flexspin", strat, thermal, seed=seed, randomize=False, adhesion_level=args.adhesion)
             det_runs[strat].append(rep)
             print(
                 f"[DET {strat:9s} {thermal:6s}] success={rep['success']} "
                 f"broken={rep['broken_total']} clips={rep['clips_broken']}/3 "
+                f"zones={rep.get('clip_zones_broken', '2/2')} "
+                f"sticky={rep.get('sticky_seam_broken', '0/0')} "
+                f"pad_ok={rep.get('pad_release_clean_neg_y', True)}/{rep.get('pad_release_clean_pos_y', True)} "
                 f"ear={rep['ear_broken_seam']}/8 t={rep['cycle_time_s']:.2f}s "
                 f"arm={rep['peak_single_arm_force_n']:.1f}N "
                 f"wb={rep['whole_body_peak_tank_force_n']:.1f}N "
@@ -193,7 +204,7 @@ def main() -> None:
         for strat in args.strategies:
             for thermal in args.thermals:
                 for seed in args.seeds:
-                    rep = _run_one("lpg300_flexspin", strat, thermal, seed=seed, randomize=True)
+                    rep = _run_one("lpg300_flexspin", strat, thermal, seed=seed, randomize=True, adhesion_level=args.adhesion)
                     dr_runs[strat].append(rep)
                     print(
                         f"[DR  {strat:9s} {thermal:6s} s={seed}] success={rep['success']} "
@@ -209,7 +220,7 @@ def main() -> None:
         print("\n=== 3. Canonical pgc Regression (from_chute=True) ===", flush=True)
         for thermal in args.thermals:
             seed = 0 if thermal == "warm" else 2
-            rep = _run_one("pgc", "in_place", thermal, seed=seed, randomize=False)
+            rep = _run_one("pgc", "in_place", thermal, seed=seed, randomize=False, adhesion_level="off")
             pgc_runs.append(rep)
             print(
                 f"[PGC in_place  {thermal:6s}] success={rep['success']} "

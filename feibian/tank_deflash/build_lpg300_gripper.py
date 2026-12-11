@@ -445,24 +445,56 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
             jaw_l = jaw_l.cut(
                 cq.Workplane("XY").workplane(offset=123.4).center(24.0, y_hole).circle(4.02).extrude(2.6)
             )
-    # Back-side wrench clearance pocket at (X=+24, Y=-9, Z=132.5..148) so M3x16 drops straight in
+    def _y_cyl(x: float, z: float, r: float, y0: float, y1: float) -> cq.Workplane:
+        """Exact cylinder along +Y from y0 to y1 at (x, z) with zero workplane-normal ambiguity."""
+        return cq.Workplane(
+            obj=cq.Solid.makeCylinder(
+                r, abs(y1 - y0), cq.Vector(x, min(y0, y1), z), cq.Vector(0, 1, 0)
+            )
+        )
+
+    # Back-side wrench clearance pocket at (X=+24, Y=-9, Z=132.5..148) so M3x18 drops straight in
     jaw_l = jaw_l.cut(
         cq.Workplane("XY").workplane(offset=132.5).center(24.0, -10.5).rect(6.6, 5.0).extrude(16.0)
     )
-    # 2x M3 bolt holes at distal end (Z=181, X=+/-22) for quick-change PEEK tip
+    # DFM RevA (1): Stepped half-lap recess on -Y outer face (Z=175..184.5, Y=-12.5..-9.2) for PEEK tip
+    jaw_l = jaw_l.cut(
+        cq.Workplane("XY").workplane(offset=175.0).center(0.0, -10.85).rect(71.0, 3.3).extrude(9.5)
+    )
+    # 2x M3-6H tapped pilot holes (Ø2.5 mm, Y=-9.3..-5.8) at X=+/-22, Z=179.5 for quick-change PEEK tip
     for x_tip in (-22.0, 22.0):
+        jaw_l = jaw_l.cut(_y_cyl(x_tip, 179.5, 1.25, -9.3, -5.8))
+    # DFM RevA (2): 1.2 mm recessed locating pocket on +Y inner face for FKM aluminum backer (Y=-5.6..-4.3, Z=139.85..183.65)
+    jaw_l = jaw_l.cut(
+        cq.Workplane("XY")
+        .workplane(offset=139.85)
+        .center(0.0, -4.95)
+        .rect(66.3, 1.30)
+        .extrude(43.8)
+    )
+    # 2x M3-6H tapped pilot holes (Ø2.5 mm, Y=-9.4..-5.5) at X=+/-20, Z=153.0 for FKM quick-change cartridge
+    for x_fkm in (-20.0, 20.0):
+        jaw_l = jaw_l.cut(_y_cyl(x_fkm, 153.0, 1.25, -9.4, -5.5))
+    # DFM RevA (4): 0.8 mm lateral bonding grooves on +/-X edges (Z=138..183, Y=-11.4..-5.4) for lower cheeks
+    for x_sg in (-1.0, +1.0):
         jaw_l = jaw_l.cut(
-            cq.Workplane("XZ").workplane(offset=-13.0).center(x_tip, 181.0).circle(1.65).extrude(10.0)
+            cq.Workplane("XY")
+            .workplane(offset=138.0)
+            .center(x_sg * 34.65, -8.4)
+            .rect(0.9, 6.0)
+            .extrude(45.0)
         )
     parts["lower_jaw_alu"] = jaw_l.val().wrapped
 
     # ------------------------------------------------------------------
-    # 3. Lower Bolt-On PEEK/PTFE Beveled Spatula Tip (Z: 184..197 mm, tapers 8.0 -> 3.5 mm)
+    # 3. Lower Bolt-On PEEK/PTFE Beveled Spatula Tip (Z: 175..197 mm with 9 mm half-lap + 2x M3 CSK)
     # ------------------------------------------------------------------
-    # Profile in YZ plane extruded 70 mm along X (flush with lower blade Y in [-12.4, -4.4])
+    # Profile in YZ plane extruded 70 mm along X (half-lap Y=-12.4..-9.25 on Z=175.1..184.1, full 8->3.5 mm wedge Z=184.1..197)
     peek_pts = [
-        (-12.4, 184.0),
-        (-4.4, 184.0),
+        (-12.4, 175.10),
+        (-9.30, 175.10),
+        (-9.30, 184.10),
+        (-4.4, 184.10),
         (-4.4, 196.2),
         (-5.2, 197.0),
         (-7.9, 197.0),  # 3.5 mm rounded bevel nose
@@ -473,19 +505,48 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
         .polyline(peek_pts)
         .close()
         .extrude(35.0, both=True)  # X: -35..+35 mm
-        .edges("|X")
-        .fillet(0.6)
+        .cut(jaw_l)
     )
+    # 2x M3 clearance (Ø3.4) + countersunk head recess (Ø6.2 x 1.7 mm from Y=-12.4) at X=+/-22, Z=179.5
+    for x_tip in (-22.0, 22.0):
+        peek_tip = peek_tip.cut(_y_cyl(x_tip, 179.5, 1.70, -12.6, -9.0))
+        peek_tip = peek_tip.cut(_y_cyl(x_tip, 179.5, 3.10, -12.6, -10.7))
     parts["lower_peek_tip"] = peek_tip.val().wrapped
 
     # ------------------------------------------------------------------
-    # 4. Quick-Change FKM Wave-Rib Cartridges (Lower & Upper, 66 x 52 mm + 3 staggered R=2.2 ribs)
+    # 4. Quick-Change FKM Wave-Rib Cartridges: Split into CNC 7075 Backing Plates + Vulcanized FKM Rubber
     # ------------------------------------------------------------------
+    def make_fkm_backer(is_upper: bool) -> TopoDS_Shape:
+        y_mid = +5.00 if is_upper else -5.00  # exact Y: [4.42, 5.58] upper / [-5.58, -4.42] lower
+        z_lo = 140.0
+        z_hi = 191.0 if is_upper else 183.5
+        z_h = z_hi - z_lo
+        z_bolt = 162.0 if is_upper else 153.0
+        plate = (
+            cq.Workplane("XY")
+            .workplane(offset=z_lo)
+            .center(0.0, y_mid)
+            .rect(66.0, 1.16)
+            .extrude(z_h)
+            .edges("|Y")
+            .fillet(2.2)
+        )
+        # 2x M3 countersunk mounting holes + 4x Ø4.0 mm rubber-lock anchor holes
+        for x_b in (-20.0, 20.0):
+            plate = plate.cut(_y_cyl(x_b, z_bolt, 1.70, y_mid - 1.2, y_mid + 1.2))
+        for x_l in (-26.0, 26.0):
+            for z_l in (147.0, 175.0):
+                plate = plate.cut(_y_cyl(x_l, z_l, 2.0, y_mid - 1.2, y_mid + 1.2))
+        return plate.val().wrapped
+
+    parts["fkm_backer_lower"] = make_fkm_backer(is_upper=False)
+    parts["fkm_backer_upper"] = make_fkm_backer(is_upper=True)
+
     def make_fkm_cartridge(is_upper: bool) -> TopoDS_Shape:
         sgn = +1.0 if is_upper else -1.0
-        # 1.8 mm vulcanized FKM flat liner: Y in [2.6, 4.4] (upper) or [-4.4, -2.6] (lower), Z: 140..188/191
         y_mid = sgn * 3.5
-        z_len = 51.0 if is_upper else 48.0
+        z_len = 51.0 if is_upper else 43.5
+        z_bolt = 162.0 if is_upper else 153.0
         liner = (
             cq.Workplane("XY")
             .workplane(offset=140.0)
@@ -496,7 +557,6 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
         # 3 staggered rounded wave ribs (R=2.2 mm, axis along X at Y = sgn*2.8 mm -> crests at +/-0.6 mm!)
         z_ribs = (153.0, 171.0, 189.0) if is_upper else (144.0, 162.0, 180.0)
         for zr in z_ribs:
-            # Cap slightly shorter than 66 mm so rounded ends fit cleanly inside 66 mm width
             rib = (
                 cq.Workplane("YZ")
                 .center(sgn * 2.8, zr)
@@ -509,9 +569,13 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
             .workplane(offset=139.5)
             .center(0.0, sgn * 2.2)
             .rect(70.0, 4.4)
-            .extrude(53.0)
+            .extrude(z_len + 1.0)
         )
         liner = liner.intersect(clip_box)
+        # 2x Ø6.4 mm recessed screw-head clearance bores for DIN 7991 M3x6 quick-change screws
+        y0_b, y1_b = (0.0, 4.6) if is_upper else (-4.6, 0.0)
+        for x_b in (-20.0, 20.0):
+            liner = liner.cut(_y_cyl(x_b, z_bolt, 3.20, y0_b, y1_b))
         return liner.val().wrapped
 
     parts["fkm_cartridge_lower"] = make_fkm_cartridge(is_upper=False)
@@ -580,25 +644,59 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
             jaw_u = jaw_u.cut(
                 cq.Workplane("XY").workplane(offset=123.4).center(-24.0, y_hole).circle(4.02).extrude(2.6)
             )
-    # Wrench access slot on +Y face (hidden behind quick-change dovetail palm cartridge) for Y=+9 M3x16 screw
+    # Wrench access slot on +Y face (hidden behind quick-change dovetail palm cartridge) for Y=+9 M3x18 screw
     jaw_u = jaw_u.cut(
         cq.Workplane("XY").workplane(offset=132.5).center(-24.0, 10.2).rect(6.6, 5.0).extrude(16.0)
     )
+    # DFM RevA (2): 1.2 mm recessed locating pocket on -Y inner face for FKM aluminum backer (Y=+4.3..+5.6, Z=139.85..191.15)
+    jaw_u = jaw_u.cut(
+        cq.Workplane("XY")
+        .workplane(offset=139.85)
+        .center(0.0, +4.95)
+        .rect(66.3, 1.30)
+        .extrude(51.3)
+    )
+    # 2x M3-6H tapped pilot holes (Ø2.5 mm, Y=+5.5..+9.2) at X=+/-20, Z=162.0 for FKM quick-change cartridge
+    for x_fkm in (-20.0, 20.0):
+        jaw_u = jaw_u.cut(_y_cyl(x_fkm, 162.0, 1.25, 5.5, 9.2))
+    # DFM RevA (3): 1x M3-6H tapped end-stop lock hole (Ø2.5 mm, Y=+6.0..+9.5) at X=0, Z=145.0 for palm dovetail carrier
+    jaw_u = jaw_u.cut(_y_cyl(0.0, 145.0, 1.25, 6.0, 9.5))
     parts["upper_jaw_alu"] = jaw_u.val().wrapped
 
     # ------------------------------------------------------------------
-    # 6. Quick-Change Crowned Soft-Spin Palm Cartridge + Rounded Nose Bumper (Shore A 45)
-    #    76 x 62 mm (~48 cm^2), Y_closed in [+11.9, +27.5] (crowned dome +3.5 mm), Z: 135..200 mm
-    #    When opened 28 mm (idle_spin_q=-0.028), apex sits at Y=+55.5 mm, FLUSH with housing bumper!
+    # 6a. DFM RevA (3): CNC 7075-T6 Aluminum Dovetail Carrier Insert (vulcanized inside soft_palm_cartridge)
+    #     Eliminates soft-rubber dovetail pullout under 50 N shear + 1x M3 end-stop lock screw at (0, Z=145)!
     # ------------------------------------------------------------------
     tongue_pts = [(-21.7, 12.0), (21.7, 12.0), (24.7, 9.6), (-24.7, 9.6)]
-    tongue = (
+    tongue_alu = (
         cq.Workplane("XY")
         .workplane(offset=140.5)
         .polyline(tongue_pts)
         .close()
         .extrude(51.0)
     )
+    anchor_flange = (
+        cq.Workplane("XY")
+        .workplane(offset=142.0)
+        .center(0.0, 12.975)  # Y: 11.95..14.0 mm embedded inside Shore A 45 palm
+        .rect(54.0, 2.05)
+        .extrude(46.0)
+        .edges("|Y")
+        .fillet(2.5)
+    )
+    palm_insert = tongue_alu.union(anchor_flange)
+    # 6x Ø5.0 mm rubber-lock through-holes + 1x M3 end-stop clearance bore (Ø3.4 mm) at (0, Z=145)
+    for x_h in (-18.0, 0.0, 18.0):
+        for z_h in (154.0, 176.0):
+            palm_insert = palm_insert.cut(_y_cyl(x_h, z_h, 2.5, 9.0, 14.5))
+    palm_insert = palm_insert.cut(_y_cyl(0.0, 145.0, 1.70, 9.0, 14.5))
+    parts["palm_dovetail_insert"] = palm_insert.val().wrapped
+
+    # ------------------------------------------------------------------
+    # 6b. Quick-Change Crowned Soft-Spin Palm Cartridge + Rounded Nose Bumper (Shore A 45 Silicone / EPDM)
+    #     76 x 62 mm (~50.2 cm^2), Y_closed in [+11.9, +27.5] (crowned dome +3.5 mm), Z: 135..200 mm
+    #     Molded around palm_dovetail_insert with recessed Ø6.4 mm access port for M3x6 end-stop lock screw!
+    # ------------------------------------------------------------------
     palm_core = (
         cq.Workplane("XY")
         .workplane(offset=135.0)
@@ -636,31 +734,37 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
     )
     palm_cartridge = (
         palm_core.union(dome_box)
-        .union(tongue)
         .union(nose_cyl)
         .union(nose_cap_l)
         .union(nose_cap_r)
         .union(cheek_u_pos)
         .union(cheek_u_neg)
-        .cut(jaw_u)  # Exact slip-over pocket for upper aluminum skeleton -> 0.000 mm^3 interference
+        .cut(jaw_u)
+        .cut(palm_insert)  # Exact overmold pocket around aluminum dovetail carrier -> 0.000 mm^3 interference
+        .cut(_y_cyl(0.0, 145.0, 3.20, 13.5, 29.0))  # Recessed hex-driver access port for M3x6 end-stop lock screw (head sits 13.5 mm below palm!)
     )
     parts["soft_palm_cartridge"] = palm_cartridge.val().wrapped
 
-    # Lower jaw lateral silicone cheeks (X=+/-35..+/-39, Y: -12.4..-4.4, Z: 135..188)
+    # Lower jaw lateral silicone cheeks (X=+/-35..+/-39, Y: -12.4..-4.4, Z: 135..188) + 0.75 mm locating ribs
     cheek_l_pos = (
         cq.Workplane("XY").workplane(offset=135.0).center(37.0, -8.4).rect(4.0, 8.0).extrude(53.0).edges("|Y").fillet(1.8)
+        .union(
+            cq.Workplane("XY").workplane(offset=138.2).center(34.67, -8.4).rect(0.76, 5.8).extrude(44.6)
+        )
     )
     cheek_l_neg = (
         cq.Workplane("XY").workplane(offset=135.0).center(-37.0, -8.4).rect(4.0, 8.0).extrude(53.0).edges("|Y").fillet(1.8)
+        .union(
+            cq.Workplane("XY").workplane(offset=138.2).center(-34.67, -8.4).rect(0.76, 5.8).extrude(44.6)
+        )
     )
     parts["lower_cheeks_silicone"] = cheek_l_pos.union(cheek_l_neg).val().wrapped
 
     # ------------------------------------------------------------------
     # 7. Housing Form-Fitting Silicone Armor (+Y face of LPG-300-60-01/06 gearbox head -> Y=+55.5 mm!)
-    #    Hugs ONLY the real flat upper gearbox block (Z=82..117.5 mm, Y=+48.0 mm); leaves DM-J4340 motor
-    #    barrel (Z=0..75 mm, Ø60 mm, recessed 25.5 mm behind bumper) 100% open for ambient air cooling!
+    #    Hugs ONLY the real flat upper gearbox block (Z=82..117.5 mm, Y=+48.0 mm) with top-edge capture lip
+    #    (Y=+44..+55.5, Z=117.05..119.0, clear of top rack slots) + 3M 468MP PSA bondline.
     # ------------------------------------------------------------------
-    # Main +Y cushion slab: X in [-39.5, +39.5] (79 mm), Y in [+48.1, +55.5] (7.4 mm), Z in [82.0, 117.5]
     arm_front = (
         cq.Workplane("XY")
         .workplane(offset=82.0)
@@ -670,14 +774,22 @@ def _build_custom_cad_parts_closed_mm() -> dict[str, TopoDS_Shape]:
         .edges()
         .fillet(2.6)
     )
-    # Side corner wrap flanges along +/-X of gearbox head (Y in [+20.0, +52.5], X in [+/-38.2, +/-41.5], Z in [84.0, 116.5])
+    arm_top_lip = (
+        cq.Workplane("XY")
+        .workplane(offset=117.05)
+        .center(0.0, 49.5)
+        .rect(75.0, 11.0)  # Y: 44.0..55.0 (clears rack slots Y<=43.0 by 1.0 mm!)
+        .extrude(2.0)
+        .edges("|Z")
+        .fillet(2.0)
+    )
     arm_side_pos = (
         cq.Workplane("XY").workplane(offset=84.0).center(39.85, 36.25).rect(3.3, 32.5).extrude(32.5).edges().fillet(1.4)
     )
     arm_side_neg = (
         cq.Workplane("XY").workplane(offset=84.0).center(-39.85, 36.25).rect(3.3, 32.5).extrude(32.5).edges().fillet(1.4)
     )
-    parts["housing_bumper"] = arm_front.union(arm_side_pos).union(arm_side_neg).val().wrapped
+    parts["housing_bumper"] = arm_front.union(arm_top_lip).union(arm_side_pos).union(arm_side_neg).val().wrapped
 
     # ------------------------------------------------------------------
     # 8. Top Cover Slot PTFE Dust Wipers (covers the 2 open slots in LPG-300-60-05)
@@ -961,13 +1073,16 @@ def main() -> None:
             custom["thermal_shim_lower"],
             custom["lower_jaw_alu"],
             custom["lower_peek_tip"],
+            custom["fkm_backer_lower"],
             custom["fkm_cartridge_lower"],
             custom["lower_cheeks_silicone"],
         ])
         upper_asm_closed = _compound([
             custom["thermal_shim_upper"],
             custom["upper_jaw_alu"],
+            custom["fkm_backer_upper"],
             custom["fkm_cartridge_upper"],
+            custom["palm_dovetail_insert"],
             custom["soft_palm_cartridge"],
         ])
         fixed_env = _compound([housing_fixed, custom["housing_bumper"]])
@@ -980,12 +1095,26 @@ def main() -> None:
         upper_asm_open = _translate_mm(upper_asm_closed, 0.0, +30.0, 0.0)
         v_lf_open = _check_interference_mm3(lower_asm_open, fixed_env)
         v_uf_open = _check_interference_mm3(upper_asm_open, fixed_env)
+
+        # DFM RevA internal mating pair checks (every insert / lap joint / groove)
+        v_l_tip = _check_interference_mm3(custom["lower_jaw_alu"], custom["lower_peek_tip"])
+        v_l_fkm_b = _check_interference_mm3(custom["lower_jaw_alu"], custom["fkm_backer_lower"])
+        v_u_fkm_b = _check_interference_mm3(custom["upper_jaw_alu"], custom["fkm_backer_upper"])
+        v_u_palm_i = _check_interference_mm3(custom["upper_jaw_alu"], custom["palm_dovetail_insert"])
+        v_palm_ir = _check_interference_mm3(custom["palm_dovetail_insert"], custom["soft_palm_cartridge"])
+        v_l_chk = _check_interference_mm3(custom["lower_jaw_alu"], custom["lower_cheeks_silicone"])
         interference_report = {
             "lower_vs_upper_closed_mm3": round(v_lu_closed, 3),
             "lower_vs_housing_closed_mm3": round(v_lf_closed, 3),
             "upper_vs_housing_closed_mm3": round(v_uf_closed, 3),
             "lower_vs_housing_open_mm3": round(v_lf_open, 3),
             "upper_vs_housing_open_mm3": round(v_uf_open, 3),
+            "lower_alu_vs_peek_tip_mm3": round(v_l_tip, 3),
+            "lower_alu_vs_fkm_backer_mm3": round(v_l_fkm_b, 3),
+            "upper_alu_vs_fkm_backer_mm3": round(v_u_fkm_b, 3),
+            "upper_alu_vs_palm_insert_mm3": round(v_u_palm_i, 3),
+            "palm_insert_vs_soft_palm_mm3": round(v_palm_ir, 3),
+            "lower_alu_vs_cheeks_mm3": round(v_l_chk, 3),
         }
         print("[lpg300] B-Rep interference audit (mm^3):", interference_report)
 
@@ -1002,11 +1131,14 @@ def main() -> None:
         _translate_mm(custom["thermal_shim_lower"], 0.0, -30.0, 0.0),
         _translate_mm(custom["lower_jaw_alu"], 0.0, -30.0, 0.0),
         _translate_mm(custom["lower_peek_tip"], 0.0, -30.0, 0.0),
+        _translate_mm(custom["fkm_backer_lower"], 0.0, -30.0, 0.0),
         _translate_mm(custom["fkm_cartridge_lower"], 0.0, -30.0, 0.0),
         _translate_mm(custom["lower_cheeks_silicone"], 0.0, -30.0, 0.0),
         _translate_mm(custom["thermal_shim_upper"], 0.0, +30.0, 0.0),
         _translate_mm(custom["upper_jaw_alu"], 0.0, +30.0, 0.0),
+        _translate_mm(custom["fkm_backer_upper"], 0.0, +30.0, 0.0),
         _translate_mm(custom["fkm_cartridge_upper"], 0.0, +30.0, 0.0),
+        _translate_mm(custom["palm_dovetail_insert"], 0.0, +30.0, 0.0),
         _translate_mm(custom["soft_palm_cartridge"], 0.0, +30.0, 0.0),
     ])
     asm_step_path = cad_dir / "LPG-300-60_FlexSpin_Assembly.step"
@@ -1047,17 +1179,20 @@ def main() -> None:
     print(f"[lpg300] compiled {out_dir / 'model.xml'} ({m.nbody} bodies, {m.njnt} joints, {m.ngeom} geoms, mass={total_mass:.3f} kg)")
 
     densities = {
-        "thermal_shim_lower": ("PEEK / FR4-G10", 1.32, "CNC 铣削；切断 120°C 导热"),
-        "thermal_shim_upper": ("PEEK / FR4-G10", 1.32, "CNC 铣削；切断 120°C 导热"),
-        "lower_jaw_alu": ("7075-T6 铝合金 (硬质阳极氧化)", 2.81, "CNC 铣削；台阶抗剪肩 + 8 mm 刀背"),
-        "lower_peek_tip": ("PEEK + 15% PTFE", 1.38, "CNC 铣削；3.5 mm 15° 铲嘴，2xM3 快换"),
-        "fkm_cartridge_lower": ("7075 背板 + Shore A 70 FKM 硫化", 1.85, "铝板硫化复模；3 条 R2.2 波纹肋，30 s 快换"),
-        "fkm_cartridge_upper": ("7075 背板 + Shore A 70 FKM 硫化", 1.85, "铝板硫化复模；错位 9 mm 相位，30 s 快换"),
-        "upper_jaw_alu": ("7075-T6 铝合金 (硬质阳极氧化)", 2.81, "CNC 铣削；外侧带燕尾快换槽"),
-        "soft_palm_cartridge": ("铂金硫化低挥发 Shore A 45 硅胶 (或无硅油 EPDM)", 1.15, "铝燕尾块硫化包胶；50.2 cm² 拱面柔掌 + 鼻端防撞"),
-        "lower_cheeks_silicone": ("Shore A 45 铂金硅胶 / EPDM", 1.15, "侧颊防刮护条"),
-        "housing_bumper": ("Shore A 45 铂金硅胶 / EPDM", 1.15, "7 mm 环包壳体 +Y 护甲；0 裸露金属"),
-        "slot_wiper": ("PTFE 聚四氟乙烯 1 mm 唇片", 2.15, "顶盖双槽防尘刮屑封条"),
+        "thermal_shim_lower": ("FR4-G10 环氧玻纤板 (可选 PEEK)", 1.85, "CNC 铣削；底面带齿条凸台定位槽，切断 120°C 导热"),
+        "thermal_shim_upper": ("FR4-G10 环氧玻纤板 (可选 PEEK)", 1.85, "CNC 铣削；底面带齿条凸台定位槽，切断 120°C 导热"),
+        "lower_jaw_alu": ("7075-T6 铝合金 (硬质阳极氧化)", 2.81, "CNC 铣削；带 Ø8 H7 定位套孔、9 mm 铲嘴搭接台阶与 1.2 mm FKM 沉槽"),
+        "lower_peek_tip": ("PEEK + 15% PTFE", 1.38, "CNC 铣削；3.5 mm 15° 铲嘴 + 9 mm 搭接舌 + 2xM3 沉头孔"),
+        "fkm_backer_lower": ("7075-T6 铝合金 (喷砂本色供硫化)", 2.81, "CNC 铣削；1.2 mm 硫化嵌件背板，带 4xØ4 锁胶孔 + 2xM3 沉头孔"),
+        "fkm_backer_upper": ("7075-T6 铝合金 (喷砂本色供硫化)", 2.81, "CNC 铣削；1.2 mm 硫化嵌件背板，带 4xØ4 锁胶孔 + 2xM3 沉头孔"),
+        "fkm_cartridge_lower": ("Shore A 70 FKM 氟橡胶 (与背板硫化一体)", 1.85, "简易铝模热压硫化；3 条 R2.2 波纹肋 + 2xØ6.4 沉孔，30 s 快换"),
+        "fkm_cartridge_upper": ("Shore A 70 FKM 氟橡胶 (与背板硫化一体)", 1.85, "简易铝模热压硫化；错位 9 mm 相位 + 2xØ6.4 沉孔，30 s 快换"),
+        "upper_jaw_alu": ("7075-T6 铝合金 (硬质阳极氧化)", 2.81, "CNC 铣削；外侧带燕尾槽 + M3 防脱螺孔，内侧带 1.2 mm FKM 沉槽"),
+        "palm_dovetail_insert": ("7075-T6 铝合金 (喷砂本色供包胶)", 2.81, "CNC 铣削；燕尾金属芯板，带 6xØ5 锁胶孔 + M3 防脱定位孔"),
+        "soft_palm_cartridge": ("Shore A 45 铂金硅胶 (或无硅油 EPDM)", 1.15, "与燕尾芯板包胶成型；50.2 cm² 拱面柔掌 + 鼻端防撞 + M3 止动孔"),
+        "lower_cheeks_silicone": ("Shore A 45 铂金硅胶 / 无硅油 EPDM", 1.15, "带 0.75 mm 嵌槽定位筋，配 3M 468MP / Loctite 406 贴装"),
+        "housing_bumper": ("Shore A 45 铂金硅胶 / 无硅油 EPDM", 1.15, "7 mm 环包壳体 +Y 护甲 + 顶部防脱挂唇，配 3M 468MP 贴装"),
+        "slot_wiper": ("PTFE 聚四氟乙烯 1 mm 唇片", 2.15, "激光切割/冲切；顶盖双槽防尘刮屑封条，配 3M 468MP 贴装"),
     }
     bom_items = []
     kit_mass_g = 0.0
@@ -1078,9 +1213,11 @@ def main() -> None:
 
     fasteners = [
         {"part_id": "std_dowel_sleeve_d8", "spec": "Ø8.0 g6 × Ø3.5 × 9.0 mm 淬硬钢定位衬套 (HRC 58)", "qty_per_gripper": 4, "note": "嵌入 LPG-300-60-04 已有 Ø8 沉孔，承受全部侧向剪切与滚转力矩"},
-        {"part_id": "std_shcs_m3x18_129", "spec": "DIN 912 M3×18 12.9 级内六角螺钉 + Loctite 243", "qty_per_gripper": 6, "note": "拧紧扭矩 1.8 N·m（将热障垫与新指座锁死至齿条 04）"},
-        {"part_id": "std_cs_m3x8", "spec": "DIN 7991 M3×8 沉头螺钉 (A2-70)", "qty_per_gripper": 10, "note": "快换 PEEK 铲嘴、FKM 波纹肋块与燕尾硅胶掌防松锁紧"},
+        {"part_id": "std_shcs_m3x18_129", "spec": "DIN 912 M3×18 12.9 级内六角螺钉 + Loctite 243", "qty_per_gripper": 6, "note": "拧紧扭矩 1.8 N·m（将隔热垫与新铝指座锁死至齿条 04）"},
+        {"part_id": "std_cs_m3x6", "spec": "DIN 7991 M3×6 沉头螺钉 (A2-70) + Loctite 243", "qty_per_gripper": 6, "note": "0.9 N·m 锁紧快换 PEEK 铲嘴 (2) 与上下 FKM 波纹夹块 (2+2)"},
+        {"part_id": "std_shcs_m3x6_stop", "spec": "DIN 912 M3×6 内六角螺钉 (A2-70) + Loctite 243", "qty_per_gripper": 1, "note": "0.9 N·m 锁紧燕尾柔掌防脱止动孔（沉于硅胶掌面下 13.5 mm）"},
         {"part_id": "std_shcs_m6x16", "spec": "DIN 912 M6×16 12.9 级螺钉", "qty_per_gripper": 4, "note": "ISO 9409-1-50-4-M6 法兰对接 Cruzr S2 sixforce_link"},
+        {"part_id": "std_psa_3m468mp", "spec": "3M 468MP 耐 150°C 亚克力压敏双面胶带 + 硅胶底涂剂", "qty_per_gripper": 1, "note": "贴装壳体防撞护套、下指侧颊定位槽与顶盖 PTFE 防尘片"},
     ]
     bom = {
         "base_unit": "LPG-300-60 (existing in-house DM-J4340 + 2x HIWIN MGNR9 + 4x MGN9C)",

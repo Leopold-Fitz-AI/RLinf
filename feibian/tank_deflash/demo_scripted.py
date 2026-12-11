@@ -34,6 +34,16 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from pose_solver import (  # noqa: E402
+    NOMINAL_PHASE1_POSE,
+    NOMINAL_PHASE3_POSE,
+    PHASE3_PREIMAGE,
+    TankPoseSE2,
+    WorkspaceBounds,
+    plan_funnel_stroke,
+    transform_nominal_base_se2,
+    transform_nominal_point_se2,
+)
 from safe_motion import SafeMotionController  # noqa: E402
 from tank_deflash_task import (  # noqa: E402
     FINGER_CLOSED,
@@ -58,6 +68,7 @@ class BimanualDeformableDeflashDemo:
         self.layout_mode = layout_mode
         self.frames: list[np.ndarray] = []
         self.safe = SafeMotionController(task, on_snap=self._snap)
+        self.bounds = WorkspaceBounds.from_layout(task.layout)
 
         # Front-edge press-hold orientations (matching 工人撕飞边1/2.mp4: 28-deg ergonomic forward-downward
         # palm press onto front shoulder, verified 0.1-0.4 mm IK error across full z=1.05..1.30 m column!)
@@ -2639,68 +2650,6 @@ class BimanualDeformableDeflashDemo:
             txy = t.data.xpos[t.tank_body][:2].copy()
             tz = float(t.layout["table_height"])
             y_exit0 = float(txy[1])
-            if t.episode_thermal_state == "cooled":
-                # Clean tank already deflashed (54/54) & both strips deposited: fast smooth -Y nudge without redundant untwist (~1.2s)
-                def _q5e(s: float) -> float:
-                    return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
-
-                q_l = t.data.qpos[t.arm_qadr["L"]].copy()
-                q_r = t.data.qpos[t.arm_qadr["R"]].copy()
-                self.safe.ramp_gripper("L", -0.008, steps=2, substeps=6)
-                rot_ex = tool_rot((0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
-                p_nudge0 = np.array([min(float(txy[0]) - 0.18, 0.54), float(txy[1]) + 0.48, tz + 0.155], dtype=np.float64)
-                p_pre_e = p_nudge0 + np.array([0.0, 0.0, 0.24], dtype=np.float64)
-                q_pr, _ = self.safe.solve_ik_current_se2("L", p_pre_e, rot_ex, q_l, iters=50, rot_weight=0.25)
-                q_n0, _ = self.safe.solve_ik_current_se2("L", p_nudge0, rot_ex, q_pr, iters=50, rot_weight=0.25)
-                for qt, dm_e in ((q_pr, 0.045), (q_n0, 0.042)):
-                    q0 = q_l.copy()
-                    n_st = max(12, int(np.ceil(float(np.max(np.abs(qt - q0))) / dm_e)))
-                    for k in range(1, n_st + 1):
-                        q_l = q0 + (qt - q0) * _q5e(k / float(n_st))
-                        t.set_arm("L", q_l)
-                        t.set_arm("R", q_r)
-                        t.step(10)
-                        if k % 3 == 0:
-                            self._snap()
-                        if t.whole_body_tank_contacts()[0] > 3.0:
-                            break
-                p_c = t.data.site_xpos[t.tcp_site["L"]].copy()
-                p_c[2] = tz + 0.155
-                for k in range(24):
-                    wb_e, *_ = t.whole_body_tank_contacts()
-                    if float(t.data.xpos[t.tank_body][1]) <= y_exit0 - 0.025 or t._wb_soft_top_step or t._wb_table_fn_step > 0.5:
-                        break
-                    if wb_e > 26.0:
-                        sd = 0.0
-                    elif wb_e >= 2.0:
-                        sd = 0.0028
-                    else:
-                        dh_e = self.safe.min_hand_tank_distance("L")
-                        sd = 0.0060 if dh_e > 0.040 else 0.0018
-                    p_c[1] -= sd
-                    qs_e, _ = self.safe.solve_ik_current_se2("L", p_c, rot_ex, q_l, iters=28, rot_weight=0.25)
-                    q_l = q_l + np.clip(qs_e - q_l, -0.028, 0.028)
-                    t.set_arm("L", q_l)
-                    t.set_arm("R", q_r)
-                    t.step(10)
-                    if k % 3 == 0:
-                        self._snap()
-                p_lift_e = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([-0.04, +0.10, +0.24], dtype=np.float64)
-                q_lf, _ = self.safe.solve_ik_current_se2("L", p_lift_e, rot_ex, q_l, iters=45, rot_weight=0.15)
-                q0 = q_l.copy()
-                n_lf = max(12, int(np.ceil(float(np.max(np.abs(q_lf - q0))) / 0.045)))
-                for k in range(1, n_lf + 1):
-                    q_l = q0 + (q_lf - q0) * _q5e(k / float(n_lf))
-                    t.set_arm("L", q_l)
-                    t.set_arm("R", q_r)
-                    t.step(10)
-                    if k % 3 == 0:
-                        self._snap()
-                for k in range(2):
-                    t.step()
-                    if k % 2 == 0:
-                        self._snap()
-                return {"final_exit_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist()}
             bx_e = float(np.clip(float(txy[0]) - 0.88, -0.22, -0.04))
             by_e = float(np.clip(float(txy[1]) + 0.16, -0.26, 0.14))
             self.safe._lpg300_sidewall_stroke(
@@ -3231,10 +3180,23 @@ class BimanualDeformableDeflashDemo:
         # Dead-center flat horizontal rim: p_loc = [+0.02, +0.16] inside [-0.10, +0.14] x [+0.06, +0.18]
         pos_loc_off = (-0.04, +0.04)
         p_pr0 = self._press_target_world("pos_y", 0.0, loc_off=pos_loc_off)
-        bite_col = 10
-        yaw_w = float(np.deg2rad(+12.0))
-        bx_w = float(np.clip(float(p_pr0[0]) - 0.78, -0.14, -0.02))
-        by_w = float(np.clip(float(p_pr0[1]) + 0.14, -0.20, 0.14))
+        in_place_first_pre = int(t.metrics.broken_neg_y) == 0
+        bite_col = 9 if (in_place_first_pre and thermal_state == "warm") else 10
+        if in_place_first_pre:
+            yaw_w = float(np.deg2rad(+12.0))
+            bx_w = float(np.clip(float(p_pr0[0]) - 0.78, -0.14, -0.02))
+            by_w = float(np.clip(float(p_pr0[1]) + 0.14, -0.20, 0.14))
+        else:
+            # Keep proven +12 deg facing across the full angled Phase 3 window [48, 74] deg
+            # (turning > +12 deg swings R press arm away from tank and sweeps L elbow into table).
+            tk_yaw_d = float(np.rad2deg(t.tank_yaw()))
+            if 48.0 <= tk_yaw_d <= 74.0:
+                yaw_w_d = 12.0
+            else:
+                yaw_w_d = float(np.clip(12.0 + (tk_yaw_d - 59.3) * 0.35, -8.0, 12.0))
+            yaw_w = float(np.deg2rad(yaw_w_d))
+            bx_w = float(np.clip(float(p_pr0[0]) - 0.78, -0.16, -0.02))
+            by_w = float(np.clip(float(p_pr0[1]) + 0.14, -0.46, 0.14))
 
         # 1. Pre-lift R high in open -X corridor (x=-0.22) so R glides OVER the tank (z=1.48m -> top=0, wb=0!)
         self.safe.ramp_gripper("R", -0.006, steps=2, substeps=6)
@@ -3339,7 +3301,7 @@ class BimanualDeformableDeflashDemo:
         z_l /= max(float(np.linalg.norm(z_l)), 1e-6)
         rot_l = tool_rot(z_l, (0.0, 0.0, 1.0))
         in_place_first = int(t.metrics.broken_neg_y) == 0
-        w_p3 = 0.42
+        w_p3 = 0.54 if (not in_place_first and thermal_state == "cooled" and str(t.cfg.adhesion_level).lower() != "off") else 0.42
         p_lb_real = w_p3 * p3 + (1.0 - w_p3) * p6
         dz_lb = 0.020
         p_lb = p_lb_real + np.array([0.0, 0.0, dz_lb], dtype=np.float64)
@@ -3366,6 +3328,26 @@ class BimanualDeformableDeflashDemo:
             max_fn=295.0,
             q_arm=q_l, press_cb=_press_r, record_every=3,
         )
+        if (not in_place_first) and fn_clamp < 140.0:
+            # One-shot deeper re-seat when wall tack or shifted tank pose moves pos_y lip slightly inward/downward
+            self.safe.ramp_gripper("L", float(t.finger_open), steps=3, substeps=6)
+            vg_rb = t.flex_vertices_world("pos_y").reshape(nv, nu, 3)
+            p3_rb, p6_rb = vg_rb[3, bite_col], vg_rb[6, bite_col]
+            p_rb = (0.45 * p3_rb + 0.55 * p6_rb) + z_l * 0.022 + np.array([0.0, 0.0, 0.004], dtype=np.float64)
+            q_rb, _ = self.safe.solve_ik_current_se2("L", p_rb, rot_l, q_l, iters=70, rot_weight=0.25)
+            q0_rb = q_l.copy()
+            for k_rb in range(1, 11):
+                q_l = q0_rb + (q_rb - q0_rb) * _q5(k_rb / 10.0)
+                _press_r()
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+            qg_l, dok_0, fn_clamp, v_j1, v_j2 = self.safe.close_gripper_force_capped(
+                "L", "pos_y",
+                target_fn=255.0,
+                max_fn=295.0,
+                q_arm=q_l, press_cb=_press_r, record_every=3,
+            )
         broken_before = int(t.metrics.broken_pos_y)
 
         # 3. Peel ALL 21/21 pos_y nodes cleanly: OUT-UP -> NORTH-WEST -> HIGH
@@ -3377,36 +3359,63 @@ class BimanualDeformableDeflashDemo:
             np.array([bx_w + 0.32, by_w + 0.16, 1.46]),
             np.array([bx_w + 0.32, by_w + 0.46, 1.48]),
         )
+        in_place_first = int(t.metrics.broken_neg_y) == 0
+        use_antistick_p3 = (not in_place_first) and (str(t.cfg.adhesion_level).lower() != "off")
+        prev_brk_p3 = int(t.metrics.broken_pos_y)
+        stall_p3 = 0
+        p3_sticky_latched = False
         for wp in peel_wps:
             if int(t.metrics.broken_pos_y) >= int(t.metrics.total_pos_y):
                 break
             p0w = t.data.site_xpos[t.tcp_site["L"]].copy()
             u = 0.0
-            for k_p in range(95):
-                if int(t.metrics.broken_pos_y) >= int(t.metrics.total_pos_y):
+            for k_p in range(110 if use_antistick_p3 else 95):
+                cur_brk_p3 = int(t.metrics.broken_pos_y)
+                if cur_brk_p3 >= int(t.metrics.total_pos_y):
                     break
                 _, _, f_rf, f_ri = self._ext_wrist_forces("L")
-                f_m = max(f_rf, 0.90 * f_ri)
+                f_m = max(f_rf, f_ri if p3_sticky_latched else 0.90 * f_ri)
                 du = 1.0 / 16.0
                 tilt_guard = 1.40 if (in_place_first and thermal_state == "cooled") else 1.70
+                if cur_brk_p3 > prev_brk_p3:
+                    prev_brk_p3 = cur_brk_p3
+                    stall_p3 = 0
+                elif use_antistick_p3 and f_m >= 50.0 and t._wb_tilt_deg_step <= tilt_guard:
+                    stall_p3 += 1
+                    if thermal_state == "cooled" and stall_p3 >= 8:
+                        # Latch firm grip & 61.5 N peel headroom once cooled sticky spot engages,
+                        # so grip never relaxes back to 240 N / 58 N right after col 10 snaps.
+                        p3_sticky_latched = True
+                else:
+                    stall_p3 = max(0, stall_p3 - 1)
+                fz_p3 = ((59.5 if cur_brk_p3 >= 16 else 63.5) if p3_sticky_latched else 58.0) if use_antistick_p3 else 63.0
+                v_hi_p3 = (0.55 if cur_brk_p3 >= 16 else 0.68) if p3_sticky_latched else 0.85
                 if t._wb_tilt_deg_step > tilt_guard:
                     vs = -0.22 if (in_place_first and thermal_state == "cooled") else -0.18
                 elif f_m <= 30.0:
-                    vs = 0.85
-                elif f_m <= 63.0:
-                    vs = 0.85 * (63.0 - f_m) / 33.0
+                    vs = v_hi_p3
+                elif f_m <= fz_p3:
+                    vs = v_hi_p3 * (fz_p3 - f_m) / max(fz_p3 - 30.0, 1.0)
                 else:
-                    vs = max(-0.22, -0.04 * (f_m - 63.0))
+                    vs = max(-0.28, -0.070 * (f_m - fz_p3)) if p3_sticky_latched else max(-0.22, -0.045 * (f_m - fz_p3))
                 u = float(np.clip(u + vs * du, 0.0, 1.0))
+                p_cmd_p3 = (p0w + (wp - p0w) * u).copy()
+                osc_margin = 6.5 if p3_sticky_latched else 3.0
+                if use_antistick_p3 and stall_p3 >= 12 and f_m < fz_p3 - osc_margin and t._wb_tilt_deg_step <= 1.45:
+                    osc = (stall_p3 - 12) * 0.45
+                    p_cmd_p3[2] = min(1.54, float(p_cmd_p3[2]) + min(0.036, 0.003 * (stall_p3 - 11)))
+                    p_cmd_p3[0] += 0.014 * float(np.sin(osc))
+                    p_cmd_p3[1] += 0.014 * float(np.cos(osc))
                 qls, _ = self.safe.solve_ik_current_se2(
-                    "L", p0w + (wp - p0w) * u, rot_l, q_l, iters=28, rot_weight=0.10
+                    "L", p_cmd_p3, rot_l, q_l, iters=28, rot_weight=0.10
                 )
-                q_l = q_l + np.clip(qls - q_l, -0.045, 0.045)
+                dm_p3 = (0.022 if cur_brk_p3 >= 16 else 0.027) if p3_sticky_latched else (0.032 if (use_antistick_p3 and f_m > 42.0) else 0.045)
+                q_l = q_l + np.clip(qls - q_l, -dm_p3, dm_p3)
                 _press_r()
                 qg_l = self._reg_grip_v2(
                     "L", "pos_y", qg_l,
-                    lo=240.0,
-                    hi=290.0,
+                    lo=266.0 if p3_sticky_latched else 240.0,
+                    hi=306.0 if p3_sticky_latched else 290.0,
                 )
                 t.set_arm("L", q_l)
                 t.set_gripper("L", qg_l, slam_guard=False)
@@ -3415,15 +3424,45 @@ class BimanualDeformableDeflashDemo:
                     self._snap()
                 if u >= 0.999:
                     break
+        # Residual sticky-seam guard for +Y (south_nav adhesion mode only, force-capped)
+        if use_antistick_p3 and int(t.metrics.broken_pos_y) < int(t.metrics.total_pos_y) and t.flash_clamp_detail("L", "pos_y")[1] >= 10.0:
+            p_res0 = t.data.site_xpos[t.tcp_site["L"]].copy()
+            u_res = 0.0
+            for k_res in range(55):
+                if int(t.metrics.broken_pos_y) >= int(t.metrics.total_pos_y) or t.flash_clamp_detail("L", "pos_y")[1] < 10.0:
+                    break
+                _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                f_m = max(f_rf, 0.90 * f_ri)
+                vs_r = 0.45 if f_m <= 34.0 else (0.45 * (58.0 - f_m) / 24.0 if f_m <= 58.0 else max(-0.25, -0.05 * (f_m - 58.0)))
+                if t._wb_tilt_deg_step > 1.50:
+                    vs_r = -0.25
+                u_res = float(np.clip(u_res + vs_r / 24.0, 0.0, 1.0))
+                p_tgt_r = p_res0 + np.array([
+                    -0.06 * u_res + (0.014 * float(np.sin(k_res * 0.45)) if f_m < 54.0 else 0.0),
+                    0.08 * u_res + (0.012 * float(np.cos(k_res * 0.45)) if f_m < 54.0 else 0.0),
+                    min(0.06 * u_res, max(0.0, 1.54 - float(p_res0[2]))),
+                ])
+                qls, _ = self.safe.solve_ik_current_se2("L", p_tgt_r, rot_l, q_l, iters=28, rot_weight=0.05)
+                q_l = q_l + np.clip(qls - q_l, -0.028, 0.028)
+                _press_r()
+                qg_l = self._reg_grip_v2("L", "pos_y", qg_l, lo=250.0, hi=295.0)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k_res % 3 == 0:
+                    self._snap()
         _, fn_after_peel, _, _ = t.flash_clamp_detail("L", "pos_y")
 
         # Post-peel carry: keep jaws firmly closed (never loosen on brief inertial bumps!)
-        in_place_first = int(t.metrics.broken_neg_y) == 0
 
         def _cb_l() -> None:
             nonlocal qg_l
             if in_place_first and thermal_state == "warm":
-                qg_l = float(min(float(t.finger_closed), qg_l + 0.0008))
+                _, fn_c, _, _ = t.flash_clamp_detail("L", "pos_y")
+                if fn_c < 290.0:
+                    qg_l = float(min(float(t.finger_closed), qg_l + 0.0005))
+                elif fn_c > 345.0:
+                    qg_l = float(max(-0.0012, qg_l - 0.0003))
             else:
                 qg_l = self._reg_grip_v2(
                     "L",
@@ -3451,17 +3490,21 @@ class BimanualDeformableDeflashDemo:
                 dtype=np.float64,
             )
             q_l_hi0, _ = self.safe.solve_ik_current_se2("L", p_l_hi0, None, q_l, iters=65, rot_weight=0.0)
-        elif (in_place_first and thermal_state == "warm") or float(tl_cur_p[2]) >= 1.24:
-            # Already clamped clear after pos_y peel: freeze q_l to avoid lift jerk & slip!
+        elif float(tl_cur_p[2]) >= 1.24:
+            # Already clamped high after pos_y peel: freeze q_l to avoid unreachable z>1.55 IK slam & slip!
             q_l_hi0 = q_l.copy()
         else:
-            # Lift L gently STRAIGHT UP (+16 cm Z, ZERO westward jerk!) while keeping base stationary and jaw level!
+            # Lift L UP (+16 cm Z) and -5 cm WEST when finishing deep west near tank corner so detached tail clears cleanly (det == 0).
             rot_l_keep = t.data.site_xmat[t.tcp_site["L"]].reshape(3, 3).copy()
+            dx_clear_p3 = -0.05 if (p3_sticky_latched and float(tl_cur_p[0]) < 0.28) else 0.0
             p_l_hi0 = np.array(
-                [float(tl_cur_p[0]), float(tl_cur_p[1]), max(float(tl_cur_p[2]) + 0.16, 1.34)],
+                [float(tl_cur_p[0]) + dx_clear_p3, float(tl_cur_p[1]), max(float(tl_cur_p[2]) + 0.16, 1.34)],
                 dtype=np.float64,
             )
-            q_l_hi0, _ = self.safe.solve_ik_current_se2("L", p_l_hi0, rot_l_keep, q_l, iters=65, rot_weight=0.25)
+            q_l_hi0, _ = self.safe.solve_ik_current_se2(
+                "L", p_l_hi0, None if dx_clear_p3 < 0.0 else rot_l_keep, q_l, iters=65,
+                rot_weight=0.0 if dx_clear_p3 < 0.0 else 0.25,
+            )
         qr0, ql0 = q_r.copy(), q_l.copy()
         ns_ru = max(
             12 if (thermal_state == "warm" and not in_place_first) else 16,
@@ -3472,18 +3515,43 @@ class BimanualDeformableDeflashDemo:
                 )
             ),
         )
-        for k in range(1, ns_ru + 1):
-            w = _q5(k / float(ns_ru))
-            if thermal_state == "warm" and not in_place_first:
-                t.set_base_se2(bxc - 0.16 * w, byc, bwc)
-            q_r = qr0 + (q_rup - qr0) * w
-            q_l = ql0 + (q_l_hi0 - ql0) * w
-            t.set_arm("R", q_r)
-            t.set_arm("L", q_l)
-            _cb_l()
-            t.step(10)
-            if k % 3 == 0:
-                self._snap()
+        if use_antistick_p3 and thermal_state == "cooled" and float(tl_cur_p[2]) < 1.24:
+            # Exact nominal speed when f_m <= 54 N (det == 0 preserved on nominal cooled); throttles only on heavy snag.
+            u_ru = 0.0
+            for k in range(1, ns_ru * 3 + 1):
+                _, _, f_rf_ru, f_ri_ru = self._ext_wrist_forces("L")
+                f_m_ru = max(f_rf_ru, f_ri_ru)
+                if f_m_ru <= 54.0:
+                    du_ru = 1.0 / float(ns_ru)
+                elif f_m_ru <= 64.0:
+                    du_ru = (1.0 / float(ns_ru)) * (64.0 - f_m_ru) / 10.0
+                else:
+                    du_ru = -0.15 / float(ns_ru)
+                u_ru = float(np.clip(u_ru + du_ru, 0.0, 1.0))
+                w = _q5(u_ru)
+                q_r = qr0 + (q_rup - qr0) * w
+                q_l = ql0 + (q_l_hi0 - ql0) * w
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                _cb_l()
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+                if u_ru >= 0.999:
+                    break
+        else:
+            for k in range(1, ns_ru + 1):
+                w = _q5(k / float(ns_ru))
+                if thermal_state == "warm" and not in_place_first:
+                    t.set_base_se2(bxc - 0.16 * w, byc, bwc)
+                q_r = qr0 + (q_rup - qr0) * w
+                q_l = ql0 + (q_l_hi0 - ql0) * w
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                _cb_l()
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
         t.set_active_front_press(None, None)
 
         bxc, byc = t.base_xy()
@@ -3506,13 +3574,20 @@ class BimanualDeformableDeflashDemo:
         y_drop = float(t.layout.get("left_conveyor", {}).get("safe_base_y_max", 0.16))
         self.safe.nav_se2_segment(
             -0.14, y_drop, float(np.pi / 2.0),
-            speed_mps=0.55 if (in_place_first and thermal_state == "warm") else (0.85 if thermal_state == "warm" else 1.55),
-            yaw_rps=0.55 if (in_place_first and thermal_state == "warm") else (1.05 if thermal_state == "warm" else 2.2),
-            max_acc_mps2=0.45 if (in_place_first and thermal_state == "warm") else (0.95 if thermal_state == "warm" else 2.6),
+            speed_mps=0.45 if (in_place_first and thermal_state == "warm") else (0.85 if (thermal_state == "warm" or p3_sticky_latched) else 1.55),
+            yaw_rps=0.35 if (in_place_first and thermal_state == "warm") else (0.95 if p3_sticky_latched else (1.05 if thermal_state == "warm" else 2.2)),
+            max_acc_mps2=0.28 if (in_place_first and thermal_state == "warm") else (0.90 if p3_sticky_latched else (0.95 if thermal_state == "warm" else 2.6)),
             hold_arm_q=hold_q, on_step_fn=_cb_l, record_every=3,
         )
         _, fn_b, _, _ = t.flash_clamp_detail("L", "pos_y")
-        p_belt = np.array([-0.10 if thermal_state == "cooled" else 0.04, 0.94, 1.12 if thermal_state == "cooled" else 1.20], dtype=np.float64)
+        p_belt = np.array(
+            [
+                0.04 if (in_place_first or thermal_state != "cooled") else -0.10,
+                1.08 if (in_place_first and thermal_state == "cooled") else 0.94,
+                1.20 if (in_place_first or thermal_state != "cooled") else 1.12,
+            ],
+            dtype=np.float64,
+        )
         q_dr, _ = self.safe.solve_ik_current_se2("L", p_belt, None, q_l, iters=70, rot_weight=0.0)
         qd0 = q_l.copy()
         n_dr = max(9 if thermal_state == "cooled" else 12, int(np.ceil(float(np.max(np.abs(q_dr - qd0))) / (0.068 if thermal_state == "cooled" else 0.052))))
@@ -3528,6 +3603,30 @@ class BimanualDeformableDeflashDemo:
         _, fn_d, _, _ = t.flash_clamp_detail("L", "pos_y")
         carry_clamped_ok = bool(t.mark_conveyor_release_clamp("L", "pos_y"))
         self.safe.ramp_gripper("L", float(t.finger_open), steps=3 if thermal_state == "cooled" else 4, substeps=6 if thermal_state == "cooled" else 8)
+        if use_antistick_p3:
+            # Gentle pure-+Y/-Y shear above belt breaks pad tack cleanly without sweeping flash off belt sides
+            for _ in range(3):
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(8)
+            p_open_p3 = t.data.site_xpos[t.tcp_site["L"]].copy()
+            for off_sh in (
+                np.array([0.0, +0.025, +0.010]),
+                np.array([0.0, -0.022, +0.018]),
+            ):
+                q_sh, _ = self.safe.solve_ik_current_se2("L", p_open_p3 + off_sh, None, q_l, iters=45, rot_weight=0.0)
+                q_sh0 = q_l.copy()
+                for k_s in range(1, 9):
+                    q_l = q_sh0 + (q_sh - q_sh0) * _q5(k_s / 8.0)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                    t.step(8)
+                    if k_s % 3 == 0:
+                        self._snap()
+            for _ in range(4):
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(8)
         q_dmp = q_l.copy()
         q_dmp[6] = float(np.clip(q_l[6] - 1.25, -1.96, 1.96))
         n_dmp = 8 if thermal_state == "cooled" else 10
@@ -4408,7 +4507,7 @@ class BimanualDeformableDeflashDemo:
         }
 
     def _peel_neg_y_v2_south_lpg300(self, thermal_state: str = "warm") -> dict:
-        """Locked zero-violation south_nav Phase 1: Ear (8/8) -> H1 (col 22 + Clip 1) -> H2 (col 13 + Clips 3&2) -> drop."""
+        """Single-station 1-grasp 3-beat right-side + ear peel -> H2 (col 13/12 + Clips 3&2) -> conveyor drop."""
         t = self.task
         nu = int(t.flex_sides["neg_y"]["nu"])
         nv = int(t.flex_sides["neg_y"]["nv"])
@@ -4416,195 +4515,36 @@ class BimanualDeformableDeflashDemo:
         def _q5(s: float) -> float:
             return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
 
-        # --- Stage 1a: Ear-first (8/8) from south station (1.04, -1.18, +92 deg) ---
-        bx0, by0, yaw0 = 1.04, -1.18, float(np.deg2rad(92.0))
-        self.safe.nav_se2_segment(bx0, by0, yaw0, speed_mps=1.45, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3)
-        for _ in range(3):
-            t.set_base_se2(bx0, by0, yaw0)
-            t.step(8)
-
-        rot_p0 = self._rot_press_at(float(np.deg2rad(78.0)))
-        self.safe.ramp_gripper("L", 0.0, steps=2, substeps=6)
-        self.safe.ramp_gripper("R", -0.026, steps=2, substeps=6)
-        t.set_active_front_press("L", "neg_y")
-        p_tgt0 = self._press_target_world("neg_y", yaw0, loc_off=(+0.18, -0.04))
-        p_hi0 = p_tgt0 + np.array([0.0, 0.0, 0.22])
-        p_pre0 = p_tgt0 + np.array([0.0, 0.0, 0.065])
-        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
-        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
-        q_r_hi, _ = self.safe.solve_ik_current_se2("R", np.array([1.28, -0.78, 1.30]), None, q_r, iters=60, rot_weight=0.0)
-        q_lh, _ = self.safe.solve_ik_current_se2("L", p_hi0, rot_p0, t.ergo_seed["L"], iters=90, rot_weight=0.06)
-        q_lp, _ = self.safe.solve_ik_current_se2("L", p_pre0, rot_p0, q_lh, iters=90, rot_weight=0.06)
-        for qt_l, qt_r, dm in ((q_lh, q_r_hi, 0.085), (q_lp, q_r_hi, 0.065)):
-            ql0, qr0 = q_l.copy(), q_r.copy()
-            ns = max(8, int(np.ceil(max(float(np.max(np.abs(qt_l - ql0))), float(np.max(np.abs(qt_r - qr0)))) / dm)))
-            for k in range(1, ns + 1):
-                u = (k / float(ns)) ** 2 * (3.0 - 2.0 * (k / float(ns)))
-                q_l = ql0 + (qt_l - ql0) * u
-                q_r = qr0 + (qt_r - qr0) * u
-                t.set_arm("L", q_l)
-                t.set_arm("R", q_r)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-        for _ in range(3):
-            t.set_arm("L", q_l)
-            t.set_arm("R", q_r)
-            t.step(8)
-        p_h = t.data.site_xpos[t.tcp_site["L"]].copy()
-        for _ in range(95):
-            _, fn, _ = t.tank_press_contact("L")
-            wb, *_ = t.whole_body_tank_contacts()
-            if fn >= 34.0 or wb >= 37.0:
-                break
-            dh = self.safe.min_hand_tank_distance("L")
-            dz = 0.0009 if fn > 1.0 else (0.0032 if dh > 0.024 else 0.0010)
-            p_h[2] = max(float(p_h[2]) - dz, float(p_tgt0[2]) - 0.03)
-            q_s, _ = self.safe.solve_ik_current_se2("L", p_h, rot_p0, q_l, iters=30, rot_weight=0.06)
-            q_l = q_l + np.clip(q_s - q_l, -0.028, 0.028)
-            t.set_arm("L", q_l)
-            t.set_arm("R", q_r)
-            t.step(8)
-        p_h_anchor = p_h[:2].copy()
-        press_hi_ref = [39.0, 31.0]
-
-        def _press_l0() -> None:
-            nonlocal p_h, q_l
-            p_h[0], p_h[1] = float(p_h_anchor[0]), float(p_h_anchor[1])
-            _, fnl, _ = t.tank_press_contact("L")
-            wb_n, *_ = t.whole_body_tank_contacts()
-            ptop = float(t._last_press_top_fn)
-            fhi, flo = press_hi_ref
-            if fnl > fhi or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
-                p_h[2] += 0.0110
-            elif fnl > fhi - 2.5 or ptop > fhi - 1.5:
-                p_h[2] += 0.0040
-            elif fnl < flo and wb_n < flo + 5.0 and ptop < flo + 1.5:
-                p_h[2] -= 0.0020
-            q_s, _ = self.safe.solve_ik_current_se2("L", p_h, rot_p0, q_l, iters=25, rot_weight=0.06)
-            q_l = q_l + np.clip(q_s - q_l, -0.060, 0.060)
-            t.set_arm("L", q_l)
-
-        ve = t.ear_vertices_world().reshape(int(t.ear_meta["nv"]), int(t.ear_meta["nu"]), 3)
-        p0e = 0.5 * (ve[0, 1] + ve[0, 2])
-        p6e = 0.5 * (ve[6, 1] + ve[6, 2])
-        lip_e = p6e - p0e
-        lip_e[2] = 0.0
-        lip_e /= max(float(np.linalg.norm(lip_e)), 1e-6)
-        dir_e = ve[0, -1] - ve[0, 0]
-        dir_e[2] = 0.0
-        dir_e /= max(float(np.linalg.norm(dir_e)), 1e-6)
-        z_ent = np.array([-0.58, 0.50, -0.64], dtype=np.float64)
-        z_ent /= float(np.linalg.norm(z_ent))
-        rot_e = tool_rot(z_ent, (0.0, 0.0, 1.0))
-        p_eb = 0.15 * ve[3, 1] + 0.85 * ve[5, 1] + dir_e * 0.018 + np.array([0.0, 0.0, 0.011])
-        p_ep = p_eb - z_ent * 0.095 + dir_e * 0.043 + np.array([0.0, 0.0, 0.014])
-        p_eh = p_ep + np.array([0.0, 0.0, 0.18])
-        q_eh, _ = self.safe.solve_ik_current_se2("R", p_eh, rot_e, t.ergo_seed["R"], iters=80, rot_weight=0.35)
-        q_ep, _ = self.safe.solve_ik_current_se2("R", p_ep, rot_e, q_eh, iters=80, rot_weight=0.35)
-        q_eb, _ = self.safe.solve_ik_current_se2("R", p_eb, rot_e, q_ep, iters=80, rot_weight=0.35)
-        for qt, dm in ((q_eh, 0.085), (q_ep, 0.065), (q_eb, 0.040)):
-            qs = q_r.copy()
-            ns = max(7, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
-            for k in range(1, ns + 1):
-                u = (k / float(ns)) ** 2 * (3.0 - 2.0 * (k / float(ns)))
-                q_r = qs + (qt - qs) * u
-                _press_l0()
-                t.set_arm("R", q_r)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-        qge, _, _, _, _ = self.safe.close_gripper_force_capped(
-            "R", "neg_y", target_fn=260.0, max_fn=295.0, q_arm=q_r, press_cb=_press_l0, record_every=3
+        # --- Stage 1a/1b unified: Single-station 1-grasp 3-beat peel (main col 23..16 + ear 8/8 + Clip 1) ---
+        # Anchor directly to live col 23 lip (exact match on nominal; keeps bx1 clear of table_south_stop_r on s=3,5).
+        p_tk1 = TankPoseSE2.from_task(t)
+        table_z = float(t.layout["table_height"])
+        vn_pre = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+        p_lip_pre = 0.5 * (vn_pre[5, 23] + vn_pre[6, 23])
+        dx_lip = float(p_lip_pre[0]) - 1.325
+        dy_lip = float(p_lip_pre[1]) - (-0.600)
+        is_exact_nom_p1 = (
+            abs(p_tk1.x - NOMINAL_PHASE1_POSE.x) < 0.015
+            and abs(p_tk1.y - NOMINAL_PHASE1_POSE.y) < 0.015
+            and abs(p_tk1.yaw_deg - NOMINAL_PHASE1_POSE.yaw_deg) < 1.5
         )
-        press_hi_ref[0], press_hi_ref[1] = 41.5, 36.5
-        for _ in range(8):
-            _press_l0()
-            qge = self._reg_grip_v2("R", "neg_y", qge, lo=245.0, hi=295.0)
-            t.set_arm("R", q_r)
-            t.set_gripper("R", qge, slam_guard=False)
-            t.step(8)
-            if t.tank_press_contact("L")[1] >= 39.0:
-                break
-        tr0 = t.data.site_xpos[t.tcp_site["R"]].copy()
-        ear_wps = (
-            tr0 + lip_e * 0.03 + dir_e * 0.20 + np.array([0.0, 0.0, 0.24]),
-            tr0 + lip_e * 0.05 + dir_e * 0.44 + np.array([0.0, 0.0, 0.36]),
-            tr0 + lip_e * 0.05 + dir_e * 0.64 + np.array([0.0, 0.0, 0.46]),
-            tr0 + lip_e * 0.02 + dir_e * 0.74 + np.array([0.0, 0.0, 0.54]),
+        in_golden_p1 = (
+            abs(p_tk1.x - NOMINAL_PHASE1_POSE.x) < 0.06
+            and abs(p_tk1.y - NOMINAL_PHASE1_POSE.y) < 0.04
+            and abs(p_tk1.yaw_deg - NOMINAL_PHASE1_POSE.yaw_deg) < 9.0
         )
-        for wp in ear_wps:
-            if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs):
-                break
-            ps = t.data.site_xpos[t.tcp_site["R"]].copy()
-            u = 0.0
-            for k_e in range(55):
-                if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs):
-                    break
-                _, _, f_rf, f_ri = self._ext_wrist_forces("R")
-                du = 1.0 / 14.0
-                if f_ri > 67.0 or f_rf > 65.5 or t._wb_tilt_deg_step > 1.7:
-                    u = max(0.0, u - 0.18 * du)
-                elif f_ri > 60.0:
-                    u = min(1.0, u + 0.55 * du)
-                else:
-                    u = min(1.0, u + du)
-                q_s, _ = self.safe.solve_ik_current_se2("R", ps + (wp - ps) * u, rot_e, q_r, iters=28, rot_weight=0.14)
-                q_r = q_r + np.clip(q_s - q_r, -0.082, 0.082)
-                _press_l0()
-                qge = self._reg_grip_v2("R", "neg_y", qge, lo=245.0, hi=295.0)
-                t.set_arm("R", q_r)
-                t.set_gripper("R", qge, slam_guard=False)
-                t.step(8)
-                if k_e % 3 == 0:
-                    self._snap()
-                if u >= 0.999:
-                    break
-        self.safe.ramp_gripper("R", -0.024, steps=2, substeps=6)
-        p_clr = t.data.site_xpos[t.tcp_site["R"]].copy() - z_ent * 0.08 + np.array([0.0, 0.0, 0.10])
-        q_ce, _ = self.safe.solve_ik_current_se2("R", p_clr, rot_e, q_r, iters=45, rot_weight=0.15)
-        qs = q_r.copy()
-        for k in range(1, 8):
-            u = (k / 7.0) ** 2 * (3.0 - 2.0 * (k / 7.0))
-            q_r = qs + (q_ce - qs) * u
-            _press_l0()
-            t.set_arm("R", q_r)
-            t.set_gripper("R", -0.024, slam_guard=False)
-            t.step(8)
-            if k % 3 == 0:
-                self._snap()
-        ear_info = {
-            "ear_broken": int(t.metrics.ear_broken_seam),
-            "ear_total": len(t.ear_seam_eqs),
-            "ear_premature_break": bool(t.metrics.ear_premature_break),
-        }
-
-        # --- Stage 1b: H1 free-tip peel (col 22 -> 16 + Clip 1) from (1.28, -1.16, +126 deg) ---
-        q_l0 = t.data.qpos[t.arm_qadr["L"]].copy()
-        q_r0 = t.data.qpos[t.arm_qadr["R"]].copy()
-        p_hl0 = t.data.site_xpos[t.tcp_site["L"]].copy()
-        self._lift_press_arm_v2("L", p_hl0, q_l0, float(t.base_yaw()), hold_other=("R", q_r0))
-        self._lift_tuck_high_v2()
-        # Tuck R safely west (x <= 1.30) before driving east so wrist/elbow stay clear of cantilevered east PLC
-        bxc_h1, byc_h1 = t.base_xy()
-        bwc_h1 = float(t.base_yaw())
-        cc_h1, sc_h1 = float(np.cos(bwc_h1)), float(np.sin(bwc_h1))
-        ql_tk = t.data.qpos[t.arm_qadr["L"]].copy()
-        qr_tk = t.data.qpos[t.arm_qadr["R"]].copy()
-        p_r_in = np.array(
-            [min(bxc_h1 + cc_h1 * 0.34 + sc_h1 * 0.24, 1.30), byc_h1 + sc_h1 * 0.34 - cc_h1 * 0.24, 1.44],
-            dtype=np.float64,
-        )
-        qr_in, _ = self.safe.solve_ik_current_se2("R", p_r_in, None, qr_tk, iters=60, rot_weight=0.0)
-        ns_tk = max(7, int(np.ceil(float(np.max(np.abs(qr_in - qr_tk))) / 0.085)))
-        for k_tk in range(1, ns_tk + 1):
-            t.set_arm("L", ql_tk)
-            t.set_arm("R", qr_tk + (qr_in - qr_tk) * _q5(k_tk / float(ns_tk)))
-            t.step(10)
-            if k_tk % 3 == 0:
-                self._snap()
-
-        bx1, by1, yaw1 = 1.26, -1.16, float(np.deg2rad(126.0))
+        if is_exact_nom_p1:
+            bx1 = float(np.clip(1.22 + 0.5 * dx_lip, 0.85, 1.28))
+            by1 = float(np.clip(-1.16 + min(0.0, dy_lip), -1.22, -1.16))
+            yaw1 = float(np.deg2rad(118.0))
+        elif in_golden_p1:
+            bx1 = 1.22
+            by1 = -1.16
+            yaw1 = float(np.deg2rad(118.0))
+        else:
+            bx1 = float(np.clip(1.22 + 0.5 * dx_lip, 0.85, 1.28))
+            by1 = float(np.clip(-1.16 + dy_lip, -1.65, -1.14))
+            yaw1 = float(np.deg2rad(np.clip(118.0 + 0.4 * (p_tk1.yaw_deg - NOMINAL_PHASE1_POSE.yaw_deg), 104.0, 124.0)))
         self.safe.nav_se2_segment(bx1, by1, yaw1, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3)
         for _ in range(2):
             t.set_base_se2(bx1, by1, yaw1)
@@ -4613,33 +4553,33 @@ class BimanualDeformableDeflashDemo:
         self.safe.ramp_gripper("L", 0.0, steps=2, substeps=6)
         self.safe.ramp_gripper("R", float(t.finger_open), steps=2, substeps=6)
         t.set_active_front_press("L", "neg_y")
-        rot_pl = self._rot_press_at(float(np.deg2rad(106.0)))
-        p_tgt1 = self._press_target_world("neg_y", yaw1, loc_off=(0.04, -0.04))
+        rot_pl = self._rot_press_at(float(np.deg2rad(100.0)))
+        # Press front-right shoulder (+0.30, -0.02) for maximum anti-tipping torque during upward ear peel.
+        p_tgt1 = self._press_target_world("neg_y", yaw1, loc_off=(0.30, -0.02))
         p_hi1 = p_tgt1 + np.array([0.0, 0.0, 0.24])
         p_pre1 = p_tgt1 + np.array([0.0, 0.0, 0.085])
         q_l = t.data.qpos[t.arm_qadr["L"]].copy()
         q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        q_r_hi, _ = self.safe.solve_ik_current_se2("R", np.array([min(bx1 + 0.12, 1.38), by1 + 0.34, 1.38]), None, q_r, iters=60, rot_weight=0.0)
         q_lh, _ = self.safe.solve_ik_current_se2("L", p_hi1, rot_pl, t.ergo_seed["L"], iters=90, rot_weight=0.08)
         q_lp, _ = self.safe.solve_ik_current_se2("L", p_pre1, rot_pl, q_lh, iters=90, rot_weight=0.08)
-        for qt, dm in ((q_lh, 0.080), (q_lp, 0.065)):
-            qs = q_l.copy()
-            ns = max(9, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+        for qt_l, qt_r, dm in ((q_lh, q_r_hi, 0.080), (q_lp, q_r_hi, 0.065)):
+            ql0, qr0 = q_l.copy(), q_r.copy()
+            ns = max(9, int(np.ceil(max(float(np.max(np.abs(qt_l - ql0))), float(np.max(np.abs(qt_r - qr0)))) / dm)))
             for k in range(1, ns + 1):
-                q_l = qs + (qt - qs) * _q5(k / float(ns))
+                u = _q5(k / float(ns))
+                q_l = ql0 + (qt_l - ql0) * u
+                q_r = qr0 + (qt_r - qr0) * u
                 t.set_arm("L", q_l)
                 t.set_arm("R", q_r)
                 t.step(10)
                 if k % 3 == 0:
                     self._snap()
-        for _ in range(3):
-            t.set_arm("L", q_l)
-            t.set_arm("R", q_r)
-            t.step(8)
         p_h = t.data.site_xpos[t.tcp_site["L"]].copy()
         for _ in range(110):
             _, fn, _ = t.tank_press_contact("L")
             wb, *_ = t.whole_body_tank_contacts()
-            if fn >= 35.0 or wb >= 38.0:
+            if fn >= 38.0 or wb >= 41.0:
                 break
             dh = self.safe.min_hand_tank_distance("L")
             dz = 0.0009 if fn > 1.0 else (0.0032 if dh > 0.024 else 0.0010)
@@ -4651,145 +4591,170 @@ class BimanualDeformableDeflashDemo:
             t.step(8)
         p_h_anchor = p_h[:2].copy()
 
-        def _press_l1(fhi: float = 40.0, flo: float = 34.0) -> None:
+        def _press_l1(fhi: float = 43.5, flo: float = 38.5) -> None:
             nonlocal p_h, q_l
             p_h[0], p_h[1] = float(p_h_anchor[0]), float(p_h_anchor[1])
             _, fnl, _ = t.tank_press_contact("L")
             wb_n, *_ = t.whole_body_tank_contacts()
             ptop = float(t._last_press_top_fn)
-            if fnl > fhi or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
-                p_h[2] += 0.0110
-            elif fnl > fhi - 2.5 or ptop > fhi - 1.5:
+            if fnl > fhi + 1.0 or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
+                p_h[2] += 0.0115
+            elif fnl > fhi - 1.5 or ptop > fhi - 1.5:
                 p_h[2] += 0.0040
-            elif fnl < flo and wb_n < flo + 5.0 and ptop < flo + 1.5:
-                p_h[2] -= 0.0020
+            elif fnl < flo and wb_n < flo + 4.5 and ptop < flo + 1.5:
+                p_h[2] -= 0.0025
             q_s, _ = self.safe.solve_ik_current_se2("L", p_h, rot_pl, q_l, iters=25, rot_weight=0.08)
             q_l = q_l + np.clip(q_s - q_l, -0.060, 0.060)
             t.set_arm("L", q_l)
 
+        # High-wrist entry onto main col 23; auto-flattens spatula height only when tank landed north of nominal.
         vn0 = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
-        col_h1 = 21
-        if thermal_state == "warm":
-            # Horizontal slide onto live col 21 edge -> tbl==0, zero PLC contact, 283 N clamp
-            z_r = np.array([-0.95, -0.30, -0.08], dtype=np.float64)
-            z_r /= float(np.linalg.norm(z_r))
-            rot_r = tool_rot(z_r, (0.0, -0.18, 1.0))
-            z_cmd = 0.9060
-            r6_0, r5_0 = vn0[6, col_h1], vn0[5, col_h1]
-            p_rb0 = np.array([float(r5_0[0]) - 0.085, float(r5_0[1]), z_cmd], dtype=np.float64)
-            p_mid0 = np.array([min(float(r6_0[0]) + 0.10, 1.48), float(r6_0[1]) - 0.015, z_cmd + 0.020], dtype=np.float64)
-            p_rp = np.array([min(float(p_mid0[0]) + 0.02, 1.48), float(p_mid0[1]) - 0.02, 1.08], dtype=np.float64)
-            p_rh = np.array([min(float(p_rp[0]) - 0.04, 1.42), float(p_rp[1]) - 0.06, 1.18], dtype=np.float64)
-        else:
-            # Sheet-parallel horizontal slide along col 21 (0.115 m depth, z=0.900) -> steady 314 N (11,28) clamp, tbl==0
-            z_r = np.array([-0.98, +0.10, -0.06], dtype=np.float64)
-            z_r /= float(np.linalg.norm(z_r))
-            rot_r = tool_rot(z_r, (0.0, -0.15, 1.0))
-            z_cmd = 0.9000
-            r6_0, r5_0 = vn0[6, col_h1], vn0[5, col_h1]
-            p_rb0 = np.array([float(r5_0[0]) + z_r[0] * 0.115, float(r5_0[1]) + z_r[1] * 0.115, z_cmd], dtype=np.float64)
-            p_mid0 = np.array([float(r6_0[0]) - z_r[0] * 0.09, float(r6_0[1]) - z_r[1] * 0.09, z_cmd + 0.022], dtype=np.float64)
-            p_rp = np.array([min(float(p_mid0[0]) + 0.02, 1.52), float(p_mid0[1]) - 0.02, 1.08], dtype=np.float64)
-            p_rh = np.array([min(float(p_rp[0]) - 0.04, 1.44), float(p_rp[1]) - 0.06, 1.18], dtype=np.float64)
+        col_h1 = 23
+        p_in = 0.5 * (vn0[3, col_h1] + vn0[4, col_h1])
+        p_lip = 0.5 * (vn0[5, col_h1] + vn0[6, col_h1])
+        out = p_lip - p_in
+        out[2] = 0.0
+        out /= max(float(np.linalg.norm(out)), 1e-6)
+        over_tbl_r = p_tk1.y > -0.22
+        z_pitch_r = -0.36 if over_tbl_r else -0.55
+        z_r = np.array([-out[0] * (0.88 if over_tbl_r else 0.82), -out[1] * (0.88 if over_tbl_r else 0.82) + 0.14, z_pitch_r], dtype=np.float64)
+        z_r /= float(np.linalg.norm(z_r))
+        rot_r = tool_rot(z_r, (0.0, 0.0, 1.0))
+
+        p_rb0 = 0.40 * p_in + 0.60 * p_lip + np.array([0.0, 0.0, 0.014 if over_tbl_r else 0.008])
+        p_mid0 = p_lip + out * 0.105 + np.array([0.0, 0.0, 0.055 if over_tbl_r else 0.045])
+        if over_tbl_r:
+            p_rb0[2] = max(float(p_rb0[2]), table_z + 0.028)
+            p_mid0[2] = max(float(p_mid0[2]), table_z + 0.058)
+        p_rp = np.array([min(float(p_mid0[0]) + 0.01, 1.48), float(p_mid0[1]) - 0.02, 1.14], dtype=np.float64)
+        p_rh = np.array([min(float(p_rp[0]) - 0.04, 1.42), float(p_rp[1]) - 0.06, 1.28], dtype=np.float64)
+
         q_rb0, _ = self.safe.solve_ik_current_se2("R", p_rb0, rot_r, t.ergo_seed["R"], iters=100, rot_weight=0.35)
-        q_mid0, _ = self.safe.solve_ik_current_se2("R", p_mid0, rot_r, q_rb0, iters=90, rot_weight=0.35)
+        q_mid0, _ = self.safe.solve_ik_current_se2("R", p_mid0, rot_r, q_rb0, iters=90, rot_weight=0.30)
         q_rp, _ = self.safe.solve_ik_current_se2("R", p_rp, rot_r, q_mid0, iters=90, rot_weight=0.15)
         q_rh, _ = self.safe.solve_ik_current_se2("R", p_rh, None, t.ergo_seed["R"], iters=90, rot_weight=0.0)
-        p_h1_hi, p_h1_lo = (38.5, 32.5) if thermal_state == "warm" else (29.0, 23.0)
-        for qt, dm, min_n in ((q_rh, 0.045, 14), (q_rp, 0.048, 12), (q_mid0, 0.040, 12), (q_rb0, 0.030, 16)):
+        for qt, dm, min_n in ((q_rh, 0.060, 10), (q_rp, 0.050, 10), (q_mid0, 0.042, 10), (q_rb0, 0.030, 14)):
             qs = q_r.copy()
             ns = max(min_n, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
             for k in range(1, ns + 1):
                 q_r = qs + (qt - qs) * _q5(k / float(ns))
-                _press_l1(p_h1_hi, p_h1_lo)
+                _press_l1(41.0, 35.0)
                 t.set_arm("R", q_r)
                 t.set_gripper("R", float(t.finger_open), slam_guard=False)
                 t.step(10)
                 if k % 3 == 0:
                     self._snap()
 
+        qg_lo = 280.0 if thermal_state == "warm" else 300.0
+        qg_hi = 315.0 if thermal_state == "warm" else 330.0
         qg_r, dok_h1, fn_h1, n1_h1, n2_h1 = self.safe.close_gripper_force_capped(
             "R", "neg_y",
-            target_fn=275.0 if thermal_state == "warm" else 295.0,
-            max_fn=305.0 if thermal_state == "warm" else 324.0,
-            q_arm=q_r, press_cb=lambda: _press_l1(p_h1_hi, p_h1_lo), record_every=3,
+            target_fn=285.0 if thermal_state == "warm" else 310.0,
+            max_fn=qg_hi,
+            q_arm=q_r, press_cb=lambda: _press_l1(41.0, 35.0), record_every=3,
         )
-        if thermal_state != "warm":
-            for k_s in range(5):
-                _press_l1(40.0, 34.0)
-                qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=290.0, hi=324.0)
+        if fn_h1 < 40.0:
+            # One-shot live-vertex re-seat only on a genuine missed R bite
+            self.safe.ramp_gripper("R", float(t.finger_open), steps=3, substeps=6)
+            vn_rb = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+            p_rb_r = 0.50 * vn_rb[4, col_h1] + 0.50 * vn_rb[5, col_h1] + z_r * 0.018
+            if over_tbl_r:
+                p_rb_r[2] = max(float(p_rb_r[2]), table_z + 0.025)
+            q_rbr, _ = self.safe.solve_ik_current_se2("R", p_rb_r, rot_r, q_r, iters=70, rot_weight=0.25)
+            qr0_rb = q_r.copy()
+            for k_rb in range(1, 11):
+                q_r = qr0_rb + (q_rbr - qr0_rb) * _q5(k_rb / 10.0)
+                _press_l1(41.0, 35.0)
                 t.set_arm("R", q_r)
-                t.set_gripper("R", qg_r, slam_guard=False)
+                t.set_gripper("R", float(t.finger_open), slam_guard=False)
                 t.step(10)
-                if k_s % 3 == 0:
-                    self._snap()
-            tr0 = p_rb0.copy()
-        else:
-            tr0 = t.data.site_xpos[t.tcp_site["R"]].copy()
-        if thermal_state == "warm":
-            wps_h1 = (
-                (tr0 + np.array([-0.14, -0.14, +0.34]), bx1 - 0.04, by1 - 0.02, yaw1, 20),
-                (tr0 + np.array([-0.28, -0.16, +0.52]), bx1 - 0.10, by1 - 0.04, yaw1, 20),
-                (tr0 + np.array([-0.48, -0.16, +0.58]), bx1 - 0.16, by1 - 0.04, float(np.deg2rad(118.0)), 20),
+            qg_r, dok_h1, fn_h1, n1_h1, n2_h1 = self.safe.close_gripper_force_capped(
+                "R", "neg_y",
+                target_fn=285.0 if thermal_state == "warm" else 310.0,
+                max_fn=qg_hi,
+                q_arm=q_r, press_cb=lambda: _press_l1(41.0, 35.0), record_every=3,
             )
-            f_zero_h1 = 67.5
-            dm_h1 = 0.042
-            for wp, bxt, byt, bwt, n_nom in wps_h1:
-                rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                if not rem or (max(rem) <= 15 and int(t.metrics.clips_broken) >= 1):
-                    break
-                p0 = t.data.site_xpos[t.tcp_site["R"]].copy()
-                bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
-                u = 0.0
-                for k_w in range(180):
-                    rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                    if not rem or (max(rem) <= 15 and int(t.metrics.clips_broken) >= 1):
-                        break
-                    _, _, f_rf, f_ri = self._ext_wrist_forces("R")
-                    f_meas = max(f_rf, 0.92 * f_ri)
-                    du = 1.0 / float(n_nom)
-                    if t._wb_tilt_deg_step > 1.8:
-                        v_scale = -0.18
-                    elif f_meas <= 32.0:
-                        v_scale = 0.45
-                    elif f_meas <= f_zero_h1:
-                        v_scale = 0.45 * (f_zero_h1 - f_meas) / (f_zero_h1 - 32.0)
-                    else:
-                        v_scale = max(-0.20, -0.040 * (f_meas - f_zero_h1))
-                    u = float(np.clip(u + v_scale * du, 0.0, 1.0))
-                    t.set_base_se2(bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u)
-                    qrs, _ = self.safe.solve_ik_current_se2("R", p0 + (wp - p0) * u, rot_r, q_r, iters=28, rot_weight=0.10)
-                    q_r = q_r + np.clip(qrs - q_r, -dm_h1, dm_h1)
-                    _press_l1(38.5, 32.5)
-                    qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=250.0, hi=295.0)
-                    t.set_arm("R", q_r)
-                    t.set_gripper("R", qg_r, slam_guard=False)
-                    t.step(10)
-                    if k_w % 3 == 0:
-                        self._snap()
-                    if t.flash_clamp_detail("R", "neg_y")[1] < 10.0 or u >= 0.999:
-                        break
-                if t.flash_clamp_detail("R", "neg_y")[1] < 10.0:
-                    break
-        else:
-            # Cooled H1: peel col 20..18 up-south-west, then open-air -Z dip south of table (y=-1.08, z=0.52) to pop 58 N Clip 1 with zero tilt
-            wp0 = tr0 + np.array([-0.10, -0.14, +0.26])
+
+        # Beat 1: downward-south micro-crack along tank-local vector to break corner gusset before lifting.
+        R_tank = t.data.xmat[t.tank_body].reshape(3, 3).copy()
+        d_tank = np.array([+0.31, -0.62, -0.72], dtype=np.float64)
+        d_tank /= float(np.linalg.norm(d_tank))
+        d_w = R_tank @ d_tank
+        d_w /= float(np.linalg.norm(d_w))
+        z_hi = np.array([-out[0] * 0.72, -out[1] * 0.72 + 0.14, -0.68], dtype=np.float64)
+        z_hi /= float(np.linalg.norm(z_hi))
+        rot_hi = tool_rot(z_hi, (0.0, 0.0, 1.0))
+        lead = 0.04
+        for k_b1 in range(60):
+            cur_tcp = t.data.site_xpos[t.tcp_site["R"]].copy()
+            main_brk = sum(1 for eq in t.seam_eqs["neg_y"] if not t.data.eq_active[eq])
+            if main_brk >= 5 or float(cur_tcp[2]) <= 0.865:
+                break
+            _, _, f_rf, f_ri = self._ext_wrist_forces("R")
+            f_m = max(f_rf, 0.92 * f_ri)
+            lead = max(0.02, lead - 0.015) if f_m > 66.0 else min(0.24, lead + 0.012)
+            p_cmd = cur_tcp + d_w * lead
+            qrs, _ = self.safe.solve_ik_current_se2("R", p_cmd, rot_hi, q_r, iters=28, rot_weight=0.22)
+            q_r = q_r + np.clip(qrs - q_r, -0.032, 0.032)
+            _press_l1(44.5, 39.5)
+            qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=qg_lo, hi=qg_hi)
+            t.set_arm("R", q_r)
+            t.set_gripper("R", qg_r, slam_guard=False)
+            t.step(10)
+            if k_b1 % 3 == 0:
+                self._snap()
+
+        # Beat 2: up-northwest fold-back along ear seam (zero net yaw torque keeps tank seated at ~20-23 deg).
+        tr1 = t.data.site_xpos[t.tcp_site["R"]].copy()
+        ve = t.ear_vertices_world().reshape(int(t.ear_meta["nv"]), int(t.ear_meta["nu"]), 3)
+        dir_e = ve[0, -1] - ve[0, 0]
+        dir_e[2] = 0.0
+        dir_e /= max(float(np.linalg.norm(dir_e)), 1e-6)
+        lip_e = 0.5 * (ve[6, 1] + ve[6, 2]) - 0.5 * (ve[0, 1] + ve[0, 2])
+        lip_e[2] = 0.0
+        lip_e /= max(float(np.linalg.norm(lip_e)), 1e-6)
+        beat2_wps = (
+            (tr1 - lip_e * 0.072 + dir_e * 0.120 + np.array([0.0, 0.0, +0.28]), bx1, by1, yaw1, 14),
+            (tr1 - lip_e * 0.144 + dir_e * 0.255 + np.array([0.0, 0.0, +0.46]), bx1 - 0.04, by1, float(np.deg2rad(114.0)), 16),
+            (tr1 - lip_e * 0.216 + dir_e * 0.360 + np.array([0.0, 0.0, +0.54]), bx1 - 0.08, by1 - 0.02, float(np.deg2rad(110.0)), 18),
+        )
+        f_zero2 = 64.0 if thermal_state == "warm" else 67.0
+        z_relief = 0.0
+        for wp, bxt, byt, bwt, n_nom in beat2_wps:
+            if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs):
+                break
+            p0 = t.data.site_xpos[t.tcp_site["R"]].copy()
             bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
-            bxt, byt, bwt = bx1 - 0.06, by1 - 0.04, yaw1
             u = 0.0
-            for k_w in range(140):
-                rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                if not rem or max(rem) <= 17:
+            for k_w in range(180):
+                if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs):
                     break
                 _, _, f_rf, f_ri = self._ext_wrist_forces("R")
                 f_m = max(f_rf, 0.92 * f_ri)
-                vs = -0.18 if t._wb_tilt_deg_step > 2.1 else (0.42 if f_m <= 32.0 else (0.42 * (69.0 - f_m) / 37.0 if f_m <= 69.0 else max(-0.20, -0.04 * (f_m - 69.0))))
-                u = float(np.clip(u + vs / 22.0, 0.0, 1.0))
+                tilt_now = float(t._wb_tilt_deg_step)
+                if tilt_now > 1.25:
+                    z_relief = max(-0.28, z_relief - 0.028 * (tilt_now - 1.05))
+                    vs = 0.05
+                elif tilt_now > 0.95:
+                    z_relief = max(-0.28, z_relief - 0.008)
+                    vs = 0.25 if f_m <= f_zero2 else 0.0
+                else:
+                    z_relief = min(0.0, z_relief + 0.008)
+                    vs = 0.52 if f_m <= 36.0 else (
+                        0.52 * (f_zero2 - f_m) / max(f_zero2 - 36.0, 1.0)
+                        if f_m <= f_zero2 else max(-0.20, -0.04 * (f_m - f_zero2))
+                    )
+                u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
                 t.set_base_se2(bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u)
-                qrs, _ = self.safe.solve_ik_current_se2("R", tr0 + (wp0 - tr0) * u, rot_r, q_r, iters=28, rot_weight=0.12)
-                q_r = q_r + np.clip(qrs - q_r, -0.032, 0.032)
-                _press_l1(41.5, 35.5)
-                qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=290.0, hi=324.0)
+                p_cmd = (p0 + (wp - p0) * u).copy()
+                cur_tcp = t.data.site_xpos[t.tcp_site["R"]]
+                p_cmd[2] = max(0.89, float(p_cmd[2]) + z_relief)
+                if tilt_now > 1.45:
+                    p_cmd[2] = min(float(p_cmd[2]), float(cur_tcp[2]) - 0.015)
+                qrs, _ = self.safe.solve_ik_current_se2("R", p_cmd, None, q_r, iters=28, rot_weight=0.0)
+                q_r = q_r + np.clip(qrs - q_r, -0.036, 0.036)
+                _press_l1(43.5, 38.5)
+                qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=qg_lo, hi=qg_hi)
                 t.set_arm("R", q_r)
                 t.set_gripper("R", qg_r, slam_guard=False)
                 t.step(10)
@@ -4797,145 +4762,172 @@ class BimanualDeformableDeflashDemo:
                     self._snap()
                 if t.flash_clamp_detail("R", "neg_y")[1] < 10.0 or u >= 0.999:
                     break
-            c17 = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)[0, 17]
-            for wp, bxt, byt, bwt, n_nom, fz, mt in (
-                (np.array([float(c17[0]) + 0.04, -1.04, 1.38]), 1.12, -1.36, float(np.deg2rad(114.0)), 20, 66.0, 120),
-                (np.array([float(c17[0]) - 0.24, -1.06, 1.50]), 0.92, -1.38, float(np.deg2rad(102.0)), 24, 68.0, 150),
-                (np.array([float(c17[0]) - 0.42, -1.08, 1.52]), 0.78, -1.38, float(np.deg2rad(96.0)), 22, 68.0, 140),
-            ):
-                if int(t.metrics.clips_broken) >= 1 or t.flash_clamp_detail("R", "neg_y")[1] < 10.0:
-                    break
-                p0 = t.data.site_xpos[t.tcp_site["R"]].copy()
-                bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
-                u = 0.0
-                for k_w in range(mt):
-                    if int(t.metrics.clips_broken) >= 1:
-                        break
-                    _, _, f_rf, f_ri = self._ext_wrist_forces("R")
-                    f_m = max(f_rf, 0.92 * f_ri)
-                    vs = -0.18 if t._wb_tilt_deg_step > 2.4 else (0.36 if f_m <= 28.0 else (0.36 * (fz - f_m) / max(fz - 28.0, 1.0) if f_m <= fz else max(-0.22, -0.045 * (f_m - fz))))
-                    u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
-                    t.set_base_se2(bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u)
-                    qrs, _ = self.safe.solve_ik_current_se2("R", p0 + (wp - p0) * u, None, q_r, iters=28, rot_weight=0.0)
-                    q_r = q_r + np.clip(qrs - q_r, -0.024, 0.024)
-                    _press_l1(40.0, 34.0)
-                    qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=290.0, hi=324.0)
-                    t.set_arm("R", q_r)
-                    t.set_gripper("R", qg_r, slam_guard=False)
-                    t.step(10)
-                    if k_w % 3 == 0:
-                        self._snap()
-                    if t.flash_clamp_detail("R", "neg_y")[1] < 10.0 or u >= 0.999:
-                        break
 
-        # Disengage R cleanly, lift L press, tuck BOTH arms high before H2 nav
-        if thermal_state == "warm":
-            p_rel = t.data.site_xpos[t.tcp_site["R"]].copy() + np.array([0.04, 0.02, -0.03])
-            q_rel, _ = self.safe.solve_ik_current_se2("R", p_rel, None, q_r, iters=30, rot_weight=0.0)
-            qs_rel = q_r.copy()
-            for k in range(1, 11):
-                q_r = qs_rel + (q_rel - qs_rel) * _q5(min(1.0, k / 5.0))
-                _press_l1(37.0, 31.5)
-                t.set_arm("R", q_r)
-                t.set_gripper("R", float(t.finger_open), slam_guard=False)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-            p_cur_r = t.data.site_xpos[t.tcp_site["R"]].copy()
-            p_r_clr = np.array([float(p_cur_r[0]), min(float(p_cur_r[1]) - 0.14, -0.96), min(float(p_cur_r[2]) + 0.12, 1.48)])
-            q_r_clr, _ = self.safe.solve_ik_current_se2("R", p_r_clr, None, q_r, iters=50, rot_weight=0.0)
-            qs_r = q_r.copy()
-            for k in range(1, 13):
-                q_r = qs_r + (q_r_clr - qs_r) * _q5(k / 12.0)
-                _press_l1(37.0, 31.5)
-                t.set_arm("R", q_r)
-                t.set_gripper("R", float(t.finger_open), slam_guard=False)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-            self._lift_press_arm_v2("L", p_h, q_l, float(t.base_yaw()), hold_other=("R", q_r))
-            self._lift_tuck_high_v2()
+        # Beat 3: SE(2)-invariant west-south open-air sweep to finish ear (8/8), right wing (col <= 15), and Clip 1.
+        tr2 = t.data.site_xpos[t.tcp_site["R"]].copy()
+        is_nom_b3 = in_golden_p1
+        if is_nom_b3:
+            beat3_wps = (
+                (np.array([tr2[0] - 0.14, max(float(tr2[1]) - 0.24, -0.86), max(float(tr2[2]), 1.24)]), bx1 - 0.06, by1 - 0.08, float(np.deg2rad(110.0)), 26),
+                (np.array([tr2[0] - 0.34, -1.04, 1.18]), bx1 - 0.16, by1 - 0.20, float(np.deg2rad(104.0)), 28),
+                (np.array([bx1 - 0.24, -1.10, 0.66]), bx1 - 0.26, by1 - 0.26, float(np.deg2rad(98.0)), 28),
+                (np.array([bx1 - 0.40, -1.10, 0.58]), bx1 - 0.34, by1 - 0.26, float(np.deg2rad(94.0)), 28),
+            )
         else:
-            # Release sheet tension (-3 cm toward seam) BEFORE opening R so spring recoil doesn't snap an extra unclamped bead!
-            p_rel_c = t.data.site_xpos[t.tcp_site["R"]].copy() + np.array([0.03, 0.04, -0.04])
-            q_rel_c, _ = self.safe.solve_ik_current_se2("R", p_rel_c, None, q_r, iters=30, rot_weight=0.0)
-            qs_rel_c = q_r.copy()
-            for k_r in range(1, 7):
-                q_r = qs_rel_c + (q_rel_c - qs_rel_c) * _q5(k_r / 6.0)
-                t.set_arm("L", q_l)
+            dy_tk1 = p_tk1.y - NOMINAL_PHASE1_POSE.y
+            b3_y1 = max(float(tr2[1]) - 0.24, -0.86 + dy_tk1)
+            b3_y2 = float(np.clip(-1.04 + dy_tk1, -1.42, -0.96))
+            b3_y3 = float(np.clip(-1.10 + dy_tk1, -1.48, -0.98))
+            b3_z3 = max(0.66, table_z + 0.08) if b3_y3 > -0.90 else 0.66
+            b3_z4 = max(0.58, table_z + 0.08) if b3_y3 > -0.90 else 0.58
+            beat3_wps = (
+                (np.array([tr2[0] - 0.14, b3_y1, max(float(tr2[2]), 1.24)]), max(0.42, bx1 - 0.06), max(-1.65, by1 - 0.08), float(yaw1 - np.deg2rad(8.0)), 26),
+                (np.array([tr2[0] - 0.34, b3_y2, 1.18]), max(0.42, bx1 - 0.16), max(-1.65, by1 - 0.20), float(yaw1 - np.deg2rad(14.0)), 28),
+                (np.array([bx1 - 0.24, b3_y3, b3_z3]), max(0.42, bx1 - 0.26), max(-1.65, by1 - 0.26), float(yaw1 - np.deg2rad(20.0)), 28),
+                (np.array([bx1 - 0.40, b3_y3, b3_z4]), max(0.42, bx1 - 0.34), max(-1.65, by1 - 0.26), float(yaw1 - np.deg2rad(24.0)), 28),
+            )
+        f_zero3 = 64.5 if thermal_state == "warm" else 63.5
+        b3_stop_col = 13 if str(t.cfg.adhesion_level).lower() != "off" else 14
+        for wp, bxt, byt, bwt, n_nom in beat3_wps:
+            rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+            if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs) and (not rem or (max(rem) <= b3_stop_col and int(t.metrics.clips_broken) >= 1)):
+                break
+            p0 = t.data.site_xpos[t.tcp_site["R"]].copy()
+            bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
+            u = 0.0
+            for k_w in range(180):
+                rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs) and (not rem or (max(rem) <= b3_stop_col and int(t.metrics.clips_broken) >= 1)):
+                    break
+                _, _, f_rf, f_ri = self._ext_wrist_forces("R")
+                f_m = max(f_rf, 0.92 * f_ri)
+                if t._wb_tilt_deg_step > 1.55:
+                    vs = -0.30
+                elif f_m <= 30.0:
+                    vs = 0.45
+                elif f_m <= f_zero3:
+                    vs = 0.45 * (f_zero3 - f_m) / max(f_zero3 - 30.0, 1.0)
+                else:
+                    vs = max(-0.25, -0.05 * (f_m - f_zero3))
+                u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
+                t.set_base_se2(bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u)
+                qrs, _ = self.safe.solve_ik_current_se2("R", p0 + (wp - p0) * u, None, q_r, iters=28, rot_weight=0.0)
+                q_r = q_r + np.clip(qrs - q_r, -0.024, 0.024)
+                _press_l1(43.5, 38.5)
+                qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=qg_lo, hi=qg_hi)
                 t.set_arm("R", q_r)
                 t.set_gripper("R", qg_r, slam_guard=False)
                 t.step(10)
-            for k_o in range(8):
-                t.set_arm("L", q_l)
+                if k_w % 3 == 0:
+                    self._snap()
+                if t.flash_clamp_detail("R", "neg_y")[1] < 10.0 or u >= 0.999:
+                    break
+
+        # Disengage R cleanly: tiny inward-down slacken (stays well above tank top), open, lift straight +Z, then lift L and tuck.
+        p_cur_r = t.data.site_xpos[t.tcp_site["R"]].copy()
+        R_tcp_r = t.data.site_xmat[t.tcp_site["R"]].reshape(3, 3).copy()
+        p_rel = p_cur_r + np.array([-0.02, 0.0, -0.02], dtype=np.float64)
+        p_rel[2] = max(float(p_rel[2]), 1.15)
+        q_rel, _ = self.safe.solve_ik_current_se2("R", p_rel, R_tcp_r, q_r, iters=35, rot_weight=0.20)
+        qs_rel = q_r.copy()
+        for k_r in range(1, 7):
+            q_r = qs_rel + (q_rel - qs_rel) * _q5(k_r / 6.0)
+            _press_l1(40.0, 34.0)
+            t.set_arm("R", q_r)
+            t.set_gripper("R", qg_r, slam_guard=False)
+            t.step(10)
+        for k_o in range(10):
+            _press_l1(38.0, 32.0)
+            t.set_arm("R", q_r)
+            w_o = min(1.0, (k_o + 1) / 5.0)
+            qg_o = float(qg_r) + (float(t.finger_open) - float(qg_r)) * w_o
+            t.set_gripper("R", qg_o, slam_guard=False)
+            t.step(10)
+            if k_o % 3 == 0:
+                self._snap()
+        p_open_r = t.data.site_xpos[t.tcp_site["R"]].copy()
+        R_open_r = t.data.site_xmat[t.tcp_site["R"]].reshape(3, 3).copy()
+        z_open_r = R_open_r[:, 2]
+        if str(t.cfg.adhesion_level).lower() != "off":
+            # Slide open R jaw outward along -z_open_r before lifting +Z so warm pad tack releases cleanly
+            p_r_slide = p_open_r - z_open_r * 0.055
+            q_rs, _ = self.safe.solve_ik_current_se2("R", p_r_slide, R_open_r, q_r, iters=35, rot_weight=0.15)
+            q_rs0 = q_r.copy()
+            for k_rs in range(1, 6):
+                q_r = q_rs0 + (q_rs - q_rs0) * _q5(k_rs / 5.0)
+                _press_l1(38.0, 32.0)
                 t.set_arm("R", q_r)
                 t.set_gripper("R", float(t.finger_open), slam_guard=False)
-                t.step(10)
-                if k_o % 3 == 0:
-                    self._snap()
-            p_r_up0 = t.data.site_xpos[t.tcp_site["R"]].copy() + np.array([0.04, -0.06, 0.14])
-            q_r_up0, _ = self.safe.solve_ik_current_se2("R", p_r_up0, None, q_r, iters=45, rot_weight=0.0)
-            qr_u0 = q_r.copy()
-            for k_u in range(1, 9):
-                q_r = qr_u0 + (q_r_up0 - qr_u0) * _q5(k_u / 8.0)
-                t.set_arm("L", q_l)
-                t.set_arm("R", q_r)
-                t.set_gripper("R", float(t.finger_open), slam_guard=False)
-                t.step(10)
-                if k_u % 3 == 0:
-                    self._snap()
-            p_l_now = t.data.site_xpos[t.tcp_site["L"]].copy()
-            self._lift_press_arm_v2("L", p_l_now, q_l, float(t.base_yaw()), hold_other=("R", q_r))
-            q_l = t.data.qpos[t.arm_qadr["L"]].copy()
-            # Back mobile base straight SOUTH first with q_r frozen -> pulls open R cleanly out of hanging flash (ZERO torso collision / ZERO snag!)
-            b_bk = t.base_xy()
-            bw_bk = float(t.base_yaw())
+                t.step(8)
+        p_r_up = p_open_r - z_open_r * 0.06 + np.array([0.0, 0.0, 0.24], dtype=np.float64)
+        p_r_up[0] = min(float(p_r_up[0]), 1.38)
+        p_r_up[2] = float(np.clip(p_r_up[2], 1.32, 1.50))
+        q_r_up, _ = self.safe.solve_ik_current_se2("R", p_r_up, R_open_r, q_r, iters=55, rot_weight=0.15)
+        qr_u0 = q_r.copy()
+        ns_ru = max(12, int(np.ceil(float(np.max(np.abs(q_r_up - qr_u0))) / 0.042)))
+        for k_u in range(1, ns_ru + 1):
+            q_r = qr_u0 + (q_r_up - qr_u0) * _q5(k_u / float(ns_ru))
+            _press_l1(38.0, 32.0)
+            t.set_arm("R", q_r)
+            t.set_gripper("R", float(t.finger_open), slam_guard=False)
+            t.step(10)
+            if k_u % 3 == 0:
+                self._snap()
+        p_l_now = t.data.site_xpos[t.tcp_site["L"]].copy()
+        self._lift_press_arm_v2("L", p_l_now, q_l, float(t.base_yaw()), hold_other=("R", q_r))
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        b_bk = t.base_xy()
+        bw_bk = float(t.base_yaw())
+        if float(b_bk[1]) > -1.36:
             self.safe.nav_se2_segment(
-                float(b_bk[0]), float(b_bk[1]) - 0.24, bw_bk,
-                speed_mps=0.80 if thermal_state == "cooled" else 0.75,
-                yaw_rps=1.3 if thermal_state == "cooled" else 1.2,
-                max_acc_mps2=1.8 if thermal_state == "cooled" else 1.5,
+                float(b_bk[0]), -1.42, bw_bk,
+                speed_mps=0.85, yaw_rps=1.3, max_acc_mps2=1.8,
                 hold_arm_q={"L": q_l, "R": q_r}, record_every=3,
             )
-            p_cur_r = t.data.site_xpos[t.tcp_site["R"]].copy()
-            p_r_clr = np.array([min(float(p_cur_r[0]) + 0.08, 1.38), float(p_cur_r[1]), 1.36])
-            q_r_clr, _ = self.safe.solve_ik_current_se2("R", p_r_clr, None, q_r, iters=55, rot_weight=0.0)
-            qs_r = q_r.copy()
-            ns_clr = max(14, int(np.ceil(float(np.max(np.abs(q_r_clr - qs_r))) / (0.045 if thermal_state == "cooled" else 0.042))))
-            for k in range(1, ns_clr + 1):
-                q_r = qs_r + (q_r_clr - qs_r) * _q5(k / float(ns_clr))
-                t.set_arm("L", q_l)
-                t.set_arm("R", q_r)
-                t.set_gripper("R", float(t.finger_open), slam_guard=False)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-            table_z = float(t.layout["table_height"])
-            bxc, byc = t.base_xy()
-            bwc = float(t.base_yaw())
-            cc, sc = float(np.cos(bwc)), float(np.sin(bwc))
-            ql_s = t.data.qpos[t.arm_qadr["L"]].copy()
-            qr_s = t.data.qpos[t.arm_qadr["R"]].copy()
-            p_hi_l = np.array([min(bxc + cc * 0.36 - sc * 0.42, 1.38), byc + sc * 0.36 + cc * 0.42, max(table_z + 0.64, 1.46)])
-            p_hi_r = np.array([min(bxc + cc * 0.36 + sc * 0.42, 1.38), byc + sc * 0.36 - cc * 0.42, max(table_z + 0.64, 1.46)])
-            ql_t, _ = self.safe.solve_ik_current_se2("L", p_hi_l, None, ql_s, iters=60, rot_weight=0.0)
-            qr_t, _ = self.safe.solve_ik_current_se2("R", p_hi_r, None, qr_s, iters=60, rot_weight=0.0)
-            ns_tk = max(16, int(np.ceil(max(float(np.max(np.abs(ql_t - ql_s))), float(np.max(np.abs(qr_t - qr_s)))) / 0.045)))
-            for k in range(1, ns_tk + 1):
-                w = _q5(k / float(ns_tk))
-                t.set_arm("L", ql_s + (ql_t - ql_s) * w)
-                t.set_arm("R", qr_s + (qr_t - qr_s) * w)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
+        table_z = float(t.layout["table_height"])
+        bxc, byc = t.base_xy()
+        bwc = float(t.base_yaw())
+        cc, sc = float(np.cos(bwc)), float(np.sin(bwc))
+        ql_s = t.data.qpos[t.arm_qadr["L"]].copy()
+        qr_s = t.data.qpos[t.arm_qadr["R"]].copy()
+        p_hi_l = np.array([min(bxc + cc * 0.36 - sc * 0.42, 1.38), byc + sc * 0.36 + cc * 0.42, max(table_z + 0.64, 1.46)])
+        p_hi_r = np.array([min(bxc + cc * 0.36 + sc * 0.42, 1.38), byc + sc * 0.36 - cc * 0.42, max(table_z + 0.64, 1.46)])
+        ql_t, _ = self.safe.solve_ik_current_se2("L", p_hi_l, None, ql_s, iters=60, rot_weight=0.0)
+        qr_t, _ = self.safe.solve_ik_current_se2("R", p_hi_r, None, qr_s, iters=60, rot_weight=0.0)
+        ns_tk = max(14, int(np.ceil(max(float(np.max(np.abs(ql_t - ql_s))), float(np.max(np.abs(qr_t - qr_s)))) / 0.050)))
+        for k in range(1, ns_tk + 1):
+            w = _q5(k / float(ns_tk))
+            t.set_arm("L", ql_s + (ql_t - ql_s) * w)
+            t.set_arm("R", qr_s + (qr_t - qr_s) * w)
+            t.step(10)
+            if k % 3 == 0:
+                self._snap()
 
-        # --- Stage 1c: H2 right-to-left unzip (col 13/12 -> 0 + Clips 3 & 2) + L left-conveyor drop ---
-        if thermal_state == "cooled":
-            bx2, by2, yaw2 = 1.06, -1.36, float(np.deg2rad(112.0))
-            self.safe.nav_se2_segment(bx2, by2, yaw2, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3)
+        # --- Stage 1c: H2 right-to-left unzip (live crack-tip col_h2 -> 0 + Clips 3 & 2) + L left-conveyor drop ---
+        rem_h2_pre = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+        vn_h2_pre = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+        if rem_h2_pre and str(t.cfg.adhesion_level).lower() != "off":
+            col_h2_pre = min(12, max(rem_h2_pre)) if (thermal_state == "cooled" and max(rem_h2_pre) >= 12) else max(11, min(13, max(rem_h2_pre)))
         else:
-            bx2, by2, yaw2 = 1.10, -1.34, float(np.deg2rad(115.0))
-            self.safe.nav_se2_segment(bx2, by2, yaw2, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3)
+            col_h2_pre = max(7, min(13, max(rem_h2_pre))) if rem_h2_pre else 12
+        p_tk2 = TankPoseSE2.from_task(t)
+        is_nom_land = (
+            abs(p_tk1.x - NOMINAL_PHASE1_POSE.x) < 0.06
+            and abs(p_tk1.y - NOMINAL_PHASE1_POSE.y) < 0.04
+            and abs(p_tk1.yaw_deg - NOMINAL_PHASE1_POSE.yaw_deg) < 9.0
+        )
+        if is_nom_land:
+            bx2 = float(np.clip(float(vn_h2_pre[5, col_h2_pre, 0]) + 0.25, 0.86, 1.14))
+            by2 = -1.36 if thermal_state == "cooled" else -1.34
+            yaw2 = float(np.deg2rad(112.0 if thermal_state == "cooled" else 115.0))
+        else:
+            # Anchor H2 translation to LIVE post-Beat-3 tank pose p_tk2 (not stale p_tk1).
+            dx_tk = p_tk2.x - 0.845
+            dy_tk = p_tk2.y - (-0.240)
+            bx2 = float(np.clip(float(vn_h2_pre[5, col_h2_pre, 0]) + 0.25, max(0.48, 0.86 + dx_tk), min(1.32, 1.14 + dx_tk)))
+            by2 = float(np.clip((-1.36 if thermal_state == "cooled" else -1.34) + dy_tk, -1.65, -1.14))
+            yaw2 = float(np.deg2rad(112.0 if thermal_state == "cooled" else 115.0))
+        self.safe.nav_se2_segment(bx2, by2, yaw2, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3)
         for _ in range(2):
             t.set_base_se2(bx2, by2, yaw2)
             t.step(8)
@@ -4944,7 +4936,8 @@ class BimanualDeformableDeflashDemo:
         self.safe.ramp_gripper("L", float(t.finger_open), steps=2, substeps=6)
         t.set_active_front_press("R", "neg_y")
         rot_pr2 = self._rot_press_at(yaw2)
-        p_tgt2 = self._press_target_world("neg_y", yaw2, loc_off=(0.14, 0.02))
+        h2_press_off = (0.10, 0.02)
+        p_tgt2 = self._press_target_world("neg_y", yaw2, loc_off=h2_press_off)
         p_hi2 = p_tgt2 + np.array([0.0, 0.0, 0.24])
         p_pre2 = p_tgt2 + np.array([0.0, 0.0, 0.085])
         q_l = t.data.qpos[t.arm_qadr["L"]].copy()
@@ -4971,7 +4964,7 @@ class BimanualDeformableDeflashDemo:
         for _ in range(110):
             _, fn, _ = t.tank_press_contact("R")
             wb, *_ = t.whole_body_tank_contacts()
-            if fn >= 34.0 or wb >= 37.0:
+            if fn >= 29.0 or wb >= 31.0:
                 break
             dh = self.safe.min_hand_tank_distance("R")
             dz = 0.0009 if fn > 1.0 else (0.0032 if dh > 0.024 else 0.0010)
@@ -4985,233 +4978,283 @@ class BimanualDeformableDeflashDemo:
 
         def _press_r2(fhi: float = 36.0, flo: float = 30.0) -> None:
             nonlocal p_h, q_r
-            p_h[0], p_h[1] = float(p_h_anchor[0]), float(p_h_anchor[1])
+            p_live = self._press_target_world("neg_y", float(t.base_yaw()), loc_off=h2_press_off)
+            p_h[0] += 0.35 * (float(p_live[0]) - float(p_h[0]))
+            p_h[1] += 0.35 * (float(p_live[1]) - float(p_h[1]))
             _, fnr, _ = t.tank_press_contact("R")
             wb_n, *_ = t.whole_body_tank_contacts()
             ptop = float(t._last_press_top_fn)
             if fnr > fhi or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
-                p_h[2] += 0.0110
+                p_h[2] += 0.0140
             elif fnr > fhi - 2.5 or ptop > fhi - 1.5:
-                p_h[2] += 0.0040
+                p_h[2] += 0.0050
             elif fnr < flo and wb_n < flo + 5.0 and ptop < flo + 1.5:
                 p_h[2] -= 0.0020
+            p_h[2] = max(float(p_h[2]), float(t.layout["table_height"]) + 0.24)
             q_s, _ = self.safe.solve_ik_current_se2(
                 "R", p_h, self._rot_press_at(float(t.base_yaw())), q_r, iters=25, rot_weight=0.08
             )
             q_r = q_r + np.clip(q_s - q_r, -0.055, 0.055)
             t.set_arm("R", q_r)
 
-        if thermal_state == "cooled":
-            # Stage 1c-A (cooled): upward-pitched lip-threading bite on hanging col 12 -> unzip front_apron (cols 9..15)
-            vn = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
-            col_h2 = 12
-            p3, p4, p5, p6 = vn[3, col_h2], vn[4, col_h2], vn[5, col_h2], vn[6, col_h2]
-            in_xy = np.array([p3[0] - p6[0], p3[1] - p6[1], 0.0], dtype=np.float64)
-            in_xy /= max(float(np.linalg.norm(in_xy)), 1e-6)
-            z_l = np.array([in_xy[0] * 0.94, in_xy[1] * 0.94, +0.34], dtype=np.float64)
-            z_l /= float(np.linalg.norm(z_l))
-            rot_l = tool_rot(z_l, (0.0, 0.0, 1.0))
-            p_lb = 0.40 * p4 + 0.60 * p5
-            p_lb[1] = min(float(p_lb[1]), -0.858)
-            p_lp = p6 - z_l * 0.095 - np.array([0.0, 0.0, 0.008])
-            p_lh = np.array([float(p_lp[0]) - 0.04, float(p_lp[1]) - 0.06, 1.06], dtype=np.float64)
-            q_lb, _ = self.safe.solve_ik_current_se2("L", p_lb, rot_l, t.ergo_seed["L"], iters=100, rot_weight=0.35)
-            q_lp, _ = self.safe.solve_ik_current_se2("L", p_lp, rot_l, q_lb, iters=90, rot_weight=0.30)
-            q_lh, _ = self.safe.solve_ik_current_se2("L", p_lh, rot_l, q_lp, iters=90, rot_weight=0.15)
-            for qt, dm, min_n in ((q_lh, 0.036, 14), (q_lp, 0.032, 14), (q_lb, 0.024, 16)):
-                qs = q_l.copy()
-                ns = max(min_n, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
-                for k in range(1, ns + 1):
-                    q_l = qs + (qt - qs) * _q5(k / float(ns))
-                    _press_r2(34.0, 28.0)
-                    t.set_arm("L", q_l)
-                    t.set_gripper("L", float(t.finger_open), slam_guard=False)
-                    t.step(10)
-                    if k % 3 == 0:
-                        self._snap()
-            qg_l, _, _, _, _ = self.safe.close_gripper_force_capped(
-                "L", "neg_y", target_fn=298.0, max_fn=324.0, q_arm=q_l,
-                press_cb=lambda: _press_r2(34.0, 28.0), record_every=3,
-            )
-            q_l = t.data.qpos[t.arm_qadr["L"]].copy()
-            q_r = t.data.qpos[t.arm_qadr["R"]].copy()
-            p_h = t.data.site_xpos[t.tcp_site["R"]].copy()
-            p_h_anchor = p_h[:2].copy()
-            rot_pull = tool_rot((+0.25, +0.96, -0.10), (0.0, 0.0, 1.0))
-            for wpos, bxt, byt, bwtd, n_nom, fz, tg, dm, rw, mt in (
-                (np.array([0.66, -1.04, 1.16]), 0.84, -1.38, 94.0, 18, 54.0, 1.75, 0.018, 0.14, 130),
-                (np.array([0.44, -1.06, 1.38]), 0.66, -1.42, 88.0, 18, 67.0, 2.20, 0.020, 0.10, 140),
-                (np.array([0.20, -1.02, 1.54]), 0.44, -1.40, 80.0, 18, 69.0, 2.40, 0.020, 0.04, 160),
-                (np.array([0.04, -0.78, 1.56]), 0.24, -1.24, 65.0, 18, 69.0, 2.40, 0.020, 0.00, 140),
-                (np.array([-0.06, -0.22, 1.56]), 0.04, -0.78, 35.0, 18, 68.0, 2.40, 0.020, 0.00, 140),
-            ):
-                rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                if not rem_a or t.flash_clamp_detail("L", "neg_y")[1] < 10.0:
-                    break
-                p0 = t.data.site_xpos[t.tcp_site["L"]].copy()
-                bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
-                u = 0.0
-                for step_i in range(mt):
-                    rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                    if not rem_a:
-                        break
-                    _, _, f_rf, f_ri = self._ext_wrist_forces("L")
-                    f_m = max(f_rf, 0.92 * f_ri)
-                    vs = (
-                        -0.18
-                        if t._wb_tilt_deg_step > tg
-                        else (
-                            0.42
-                            if f_m <= 34.0
-                            else (
-                                0.42 * (fz - f_m) / max(fz - 34.0, 1.0)
-                                if f_m <= fz
-                                else max(-0.20, -0.045 * (f_m - fz))
-                            )
-                        )
-                    )
-                    u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
-                    t.set_base_se2(
-                        bxs + (bxt - bxs) * u,
-                        bys + (byt - bys) * u,
-                        bws + (float(np.deg2rad(bwtd)) - bws) * u,
-                    )
-                    qls, _ = self.safe.solve_ik_current_se2(
-                        "L", p0 + (wpos - p0) * u, rot_pull if rw > 0 else None, q_l, iters=28, rot_weight=rw
-                    )
-                    q_l = q_l + np.clip(qls - q_l, -dm, dm)
-                    _press_r2(38.0, 32.0)
-                    qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=300.0, hi=325.0)
-                    t.set_arm("L", q_l)
-                    t.set_gripper("L", qg_l, slam_guard=False)
-                    t.step(10)
-                    if step_i % 3 == 0:
-                        self._snap()
-                    if t.flash_clamp_detail("L", "neg_y")[1] < 10.0 or u >= 0.999:
-                        break
+        rem_h2 = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+        vn = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+        # Adaptive sheet-parallel bite: upward-threaded in free air, table-safe shallow spatula when resting on table_top.
+        if rem_h2 and str(t.cfg.adhesion_level).lower() != "off":
+            col_h2 = min(12, max(rem_h2)) if (thermal_state == "cooled" and max(rem_h2) >= 12) else max(11, min(13, max(rem_h2)))
         else:
-            vn = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
-            col_h2 = 13
-            p3, p6 = vn[3, col_h2], vn[6, col_h2]
-            in_xy = np.array([p3[0] - p6[0], p3[1] - p6[1], 0.0], dtype=np.float64)
-            in_xy /= max(float(np.linalg.norm(in_xy)), 1e-6)
-            z_l = np.array([in_xy[0] * 0.98, in_xy[1] * 0.98, -0.18], dtype=np.float64)
+            col_h2 = max(7, min(13, max(rem_h2))) if rem_h2 else 12
+        p4, p5, p6 = vn[4, col_h2], vn[5, col_h2], vn[6, col_h2]
+        t_sheet = p4 - p6
+        t_sheet /= max(float(np.linalg.norm(t_sheet)), 1e-6)
+        over_tbl_l = (p_tk1.y > -0.22) and (float(p6[1]) > self.bounds.table_y_min - 0.02)
+        if over_tbl_l:
+            z_l = np.array([float(t_sheet[0]), float(t_sheet[1]), float(np.clip(t_sheet[2], 0.04, 0.22))], dtype=np.float64)
+            z_l /= max(float(np.linalg.norm(z_l)), 1e-6)
+            rot_l = tool_rot(z_l, (0.0, 0.0, 1.0))
+            p_lb = 0.25 * p4 + 0.75 * p5 - z_l * 0.012
+            p_lb[2] = max(float(p_lb[2]), table_z + 0.028)
+            p_lp = p6 - z_l * 0.090
+            p_lp[2] = max(float(p_lp[2]), table_z + 0.040)
+            p_lh = np.array([float(p_lp[0]) - 0.02, min(float(p_lp[1]) - 0.06, -0.92), max(1.08, table_z + 0.24)], dtype=np.float64)
+        else:
+            z_l = np.array([float(t_sheet[0]), float(t_sheet[1]), float(np.clip(t_sheet[2], 0.26, 0.62))], dtype=np.float64)
             z_l /= float(np.linalg.norm(z_l))
             rot_l = tool_rot(z_l, (0.0, 0.0, 1.0))
-            p_lb = 0.55 * p3 + 0.45 * p6
-            y_cap_h2 = -0.895
-            p_lb[1] = min(float(p_lb[1]), y_cap_h2)
-            p_lb[2] = float(np.clip(0.55 * p3[2] + 0.45 * p6[2] + 0.022, 0.912, 0.942))
-            p_lp = p6 - z_l * 0.095 + np.array([0.0, 0.0, 0.030])
-            p_lh = np.array([float(p_lp[0]) - 0.06, float(p_lp[1]) - 0.04, 1.13], dtype=np.float64)
-            q_lb, _ = self.safe.solve_ik_current_se2("L", p_lb, rot_l, t.ergo_seed["L"], iters=100, rot_weight=0.35)
-            q_lp, _ = self.safe.solve_ik_current_se2("L", p_lp, rot_l, q_lb, iters=90, rot_weight=0.30)
-            q_lh, _ = self.safe.solve_ik_current_se2("L", p_lh, rot_l, q_lp, iters=90, rot_weight=0.15)
-            for qt, dm, min_n in ((q_lh, 0.050, 12), (q_lp, 0.045, 12), (q_lb, 0.036, 14)):
-                qs = q_l.copy()
-                ns = max(min_n, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
-                for k in range(1, ns + 1):
-                    q_l = qs + (qt - qs) * _q5(k / float(ns))
-                    _press_r2(34.0, 28.0)
-                    t.set_arm("L", q_l)
-                    t.set_gripper("L", float(t.finger_open), slam_guard=False)
-                    t.step(10)
-                    if k % 3 == 0:
-                        self._snap()
-            for tr_k in range(12):
-                if self.safe.min_hand_tank_distance("L") < 0.032:
-                    break
-                vn_t = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
-                p_t = 0.55 * vn_t[3, col_h2] + 0.45 * vn_t[6, col_h2]
-                p_t[1] = min(float(p_t[1]), y_cap_h2)
-                z_tgt = float(np.clip(0.55 * vn_t[3, col_h2][2] + 0.45 * vn_t[6, col_h2][2] + 0.004, 0.896, 0.926))
-                p_t[2] = z_tgt
-                tcp_c = t.data.site_xpos[t.tcp_site["L"]]
-                if tr_k >= 4 and float(np.linalg.norm(p_t - tcp_c)) < 0.012:
-                    break
-                p_cmd = p_t + np.clip(0.85 * (p_t - tcp_c), -0.035, 0.035)
-                p_cmd[1] = min(float(p_cmd[1]), y_cap_h2 + 0.005)
-                p_cmd[2] = float(np.clip(z_tgt + 1.15 * (z_tgt - tcp_c[2]), 0.900, 0.955))
-                q_s, _ = self.safe.solve_ik_current_se2("L", p_cmd, rot_l, q_l, iters=35, rot_weight=0.25)
-                q_l = q_l + np.clip(q_s - q_l, -0.028, 0.028)
+            p_lb = 0.25 * p4 + 0.75 * p5 - z_l * 0.015
+            p_lp = p6 - z_l * 0.085
+            p_lh = np.array([float(p_lp[0]) - 0.02, min(float(p_lp[1]) - 0.06, -0.96), 1.08], dtype=np.float64)
+        q_lb, _ = self.safe.solve_ik_current_se2("L", p_lb, rot_l, t.ergo_seed["L"], iters=100, rot_weight=0.35)
+        q_lp, _ = self.safe.solve_ik_current_se2("L", p_lp, rot_l, q_lb, iters=90, rot_weight=0.30)
+        q_lh, _ = self.safe.solve_ik_current_se2("L", p_lh, rot_l, q_lp, iters=90, rot_weight=0.15)
+        for qt, dm, min_n in ((q_lh, 0.042, 12), (q_lp, 0.036, 12), (q_lb, 0.026, 14)):
+            qs = q_l.copy()
+            ns = max(min_n, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+            for k in range(1, ns + 1):
+                q_l = qs + (qt - qs) * _q5(k / float(ns))
                 _press_r2(34.0, 28.0)
                 t.set_arm("L", q_l)
                 t.set_gripper("L", float(t.finger_open), slam_guard=False)
                 t.step(10)
-                if tr_k % 3 == 0:
+                if k % 3 == 0:
                     self._snap()
-
-            qg_l, _, _, _, _ = self.safe.close_gripper_force_capped(
+        qg_l, _, fn_h2, _, _ = self.safe.close_gripper_force_capped(
+            "L", "neg_y",
+            target_fn=298.0 if thermal_state == "cooled" else 280.0,
+            max_fn=324.0 if thermal_state == "cooled" else 308.0,
+            q_arm=q_l,
+            press_cb=lambda: _press_r2(34.0, 28.0),
+            record_every=3,
+        )
+        if fn_h2 < 40.0:
+            # One-shot live-vertex re-seat only on a genuine missed L bite
+            self.safe.ramp_gripper("L", float(t.finger_open), steps=3, substeps=6)
+            vn_rb2 = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+            p_rb2 = 0.35 * vn_rb2[4, col_h2] + 0.65 * vn_rb2[5, col_h2] + z_l * 0.015
+            if over_tbl_l:
+                p_rb2[2] = max(float(p_rb2[2]), table_z + 0.024)
+            q_rb2, _ = self.safe.solve_ik_current_se2("L", p_rb2, rot_l, q_l, iters=70, rot_weight=0.25)
+            ql0_rb = q_l.copy()
+            for k_rb in range(1, 11):
+                q_l = ql0_rb + (q_rb2 - ql0_rb) * _q5(k_rb / 10.0)
+                _press_r2(34.0, 28.0)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+            qg_l, _, fn_h2, _, _ = self.safe.close_gripper_force_capped(
                 "L", "neg_y",
-                target_fn=275.0,
-                max_fn=305.0,
-                q_arm=q_l, press_cb=lambda: _press_r2(34.0, 28.0), record_every=3,
+                target_fn=298.0 if thermal_state == "cooled" else 280.0,
+                max_fn=324.0 if thermal_state == "cooled" else 308.0,
+                q_arm=q_l,
+                press_cb=lambda: _press_r2(34.0, 28.0),
+                record_every=3,
             )
-            q_l = t.data.qpos[t.arm_qadr["L"]].copy()
-            q_r = t.data.qpos[t.arm_qadr["R"]].copy()
-            p_h = t.data.site_xpos[t.tcp_site["R"]].copy()
-            p_h_anchor = p_h[:2].copy()
-            rot_use = tool_rot((+0.15, +0.98, -0.04), (0.0, 0.0, 1.0))
-            for wpos, bxt, byt, bwtd, n_nom, fz, dm, rw, mt in (
-                (np.array([0.66, -0.96, 1.38]), 0.80, -1.32, 92.0, 22, 65.5, 0.036, 0.28, 180),
-                (np.array([0.34, -0.96, 1.40]), 0.58, -1.34, 88.0, 24, 62.0, 0.030, 0.28, 150),
-                (np.array([0.16, -0.82, 1.42]), 0.42, -1.30, 82.0, 22, 58.0, 0.026, 0.28, 130),
-            ):
-                rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                if not rem or t.flash_clamp_detail("L", "neg_y")[1] < 10.0:
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        p_h = t.data.site_xpos[t.tcp_site["R"]].copy()
+        p_h_anchor = p_h[:2].copy()
+        # SE(2)-invariant H2 peel anchored to landing offset p_tk1 (bit-for-bit exact on nominal landings!).
+        p0_h2 = t.data.site_xpos[t.tcp_site["L"]].copy()
+        fz_h2 = 66.0 if thermal_state == "warm" else 67.5
+        if is_nom_land:
+            h2_wps = (
+                (np.array([float(p0_h2[0]) - 0.04, -0.98, 1.46]), bx2 - 0.10, -1.38, 102.0, 18, fz_h2, 0.026, 150),
+                (np.array([0.44, -1.00, 1.50]), 0.64, -1.40, 88.0, 18, fz_h2 + 0.5, 0.024, 150),
+                (np.array([0.14, -0.86, 1.52]), 0.36, -1.30, 76.0, 18, fz_h2 + 0.5, 0.024, 150),
+                (np.array([-0.04, -0.40, 1.54]), 0.12, -0.90, 48.0, 18, fz_h2, 0.024, 150),
+            )
+        else:
+            # Pure (dx, dy) translation from live p_tk2 toward fixed west/conveyor corridor (never rotate corridor lever arm!).
+            dx_tk = p_tk2.x - 0.845
+            dy_tk = p_tk2.y - (-0.240)
+            h2_wps = (
+                (np.array([float(p0_h2[0]) - 0.04, float(np.clip(-0.98 + dy_tk, -1.45, -0.84)), 1.46]), max(0.10, bx2 - 0.10), float(np.clip(-1.38 + dy_tk, -1.65, -1.16)), 102.0, 18, fz_h2, 0.026, 150),
+                (np.array([float(np.clip(0.44 + dx_tk, 0.10, 1.20)), float(np.clip(-1.00 + dy_tk, -1.50, -0.84)), 1.50]), float(np.clip(0.64 + dx_tk, 0.10, 1.30)), float(np.clip(-1.40 + dy_tk, -1.65, -1.16)), 88.0, 18, fz_h2 + 0.5, 0.024, 150),
+                (np.array([float(np.clip(0.14 + dx_tk, -0.15, 1.00)), float(np.clip(-0.86 + dy_tk, -1.40, -0.70)), 1.52]), float(np.clip(0.36 + dx_tk, -0.05, 1.10)), float(np.clip(-1.30 + dy_tk, -1.65, -1.10)), 76.0, 18, fz_h2 + 0.5, 0.024, 150),
+                (np.array([-0.04, float(np.clip(-0.40 + 0.5 * dy_tk, -0.90, -0.25)), 1.54]), 0.12, float(np.clip(-0.90 + 0.5 * dy_tk, -1.30, -0.75)), 48.0, 18, fz_h2, 0.024, 150),
+            )
+        z_rel_h2 = 0.0
+        use_antistick_h2 = str(t.cfg.adhesion_level).lower() != "off"
+        prev_rem_h2 = sum(1 for eq in t.seam_eqs["neg_y"] if t.data.eq_active[eq])
+        stall_h2 = 0
+        for wpos, bxt, byt, bwtd, n_nom, fz, dm, mt in h2_wps:
+            rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+            if not rem_a or t.flash_clamp_detail("L", "neg_y")[1] < 10.0:
+                break
+            p0 = t.data.site_xpos[t.tcp_site["L"]].copy()
+            bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
+            u = 0.0
+            for step_i in range(mt):
+                rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                if not rem_a:
                     break
-                p0 = t.data.site_xpos[t.tcp_site["L"]].copy()
-                bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
-                u = 0.0
-                for step_i in range(mt):
-                    rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-                    if not rem:
+                _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                f_m = max(f_rf, 0.92 * f_ri)
+                tilt_now = float(t._wb_tilt_deg_step)
+                if len(rem_a) < prev_rem_h2:
+                    prev_rem_h2 = len(rem_a)
+                    stall_h2 = 0
+                elif use_antistick_h2 and f_m >= 0.80 * fz and tilt_now <= 1.45:
+                    stall_h2 += 1
+                else:
+                    stall_h2 = max(0, stall_h2 - 1)
+                if tilt_now > 1.50:
+                    z_rel_h2 = max(-0.10, z_rel_h2 - 0.018 * (tilt_now - 1.30))
+                    vs = -0.22
+                elif tilt_now > 1.25:
+                    z_rel_h2 = max(-0.10, z_rel_h2 - 0.008)
+                    vs = 0.14 if f_m <= fz else -0.10
+                else:
+                    z_rel_h2 = min(0.0, z_rel_h2 + 0.008)
+                    vs = (
+                        0.45
+                        if f_m <= 34.0
+                        else (
+                            0.45 * (fz - f_m) / max(fz - 34.0, 1.0)
+                            if f_m <= fz
+                            else max(-0.20, -0.045 * (f_m - fz))
+                        )
+                    )
+                u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
+                t.set_base_se2(
+                    bxs + (bxt - bxs) * u,
+                    bys + (byt - bys) * u,
+                    bws + (float(np.deg2rad(bwtd)) - bws) * u,
+                )
+                p_cmd = (p0 + (wpos - p0) * u).copy()
+                p_cmd[2] = float(p_cmd[2]) + z_rel_h2
+                if use_antistick_h2 and stall_h2 >= 12 and f_m < fz - 4.0 and tilt_now <= 1.35:
+                    osc_h2 = (stall_h2 - 12) * 0.45
+                    p_cmd[2] = min(1.54, float(p_cmd[2]) + min(0.032, 0.003 * (stall_h2 - 11)))
+                    p_cmd[0] += 0.014 * float(np.sin(osc_h2))
+                    p_cmd[1] += 0.010 * float(np.cos(osc_h2))
+                qls, _ = self.safe.solve_ik_current_se2("L", p_cmd, None, q_l, iters=28, rot_weight=0.0)
+                dm_h2 = min(dm, 0.018) if (use_antistick_h2 and f_m > fz - 6.0) else dm
+                q_l = q_l + np.clip(qls - q_l, -dm_h2, dm_h2)
+                _press_r2(39.0, 34.0)
+                if thermal_state == "cooled":
+                    qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=295.0, hi=325.0)
+                else:
+                    qg_l = self.safe.reg_gripper_force_v2("L", "neg_y", qg_l, lo=285.0, hi=325.0, hard_hi=355.0)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if step_i % 3 == 0:
+                    self._snap()
+                if t.flash_clamp_detail("L", "neg_y")[1] < 10.0 or u >= 0.999:
+                    break
+
+        # Residual sticky-seam guard for -Y H2 (force-capped so any remaining tail finishes safely <= 72 N)
+        if use_antistick_h2:
+            rem_res = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+            if rem_res and t.flash_clamp_detail("L", "neg_y")[1] >= 10.0:
+                p_res_h2 = t.data.site_xpos[t.tcp_site["L"]].copy()
+                u_res = 0.0
+                fz_res = fz_h2 - 2.0
+                for k_res in range(90):
+                    rem_res = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                    if not rem_res or t.flash_clamp_detail("L", "neg_y")[1] < 10.0:
                         break
                     _, _, f_rf, f_ri = self._ext_wrist_forces("L")
-                    f_meas = max(f_rf, 0.92 * f_ri)
-                    if t._wb_tilt_deg_step > 1.8:
-                        v_scale = -0.18
-                    elif f_meas <= 32.0:
-                        v_scale = 0.45
-                    elif f_meas <= fz:
-                        v_scale = 0.45 * (fz - f_meas) / max(fz - 32.0, 1.0)
+                    f_m = max(f_rf, 0.92 * f_ri)
+                    tilt_now = float(t._wb_tilt_deg_step)
+                    vs_r = 0.42 if f_m <= 34.0 else (0.42 * (fz_res - f_m) / max(fz_res - 34.0, 1.0) if f_m <= fz_res else max(-0.24, -0.05 * (f_m - fz_res)))
+                    if tilt_now > 1.45:
+                        vs_r = -0.24
+                    u_res = float(np.clip(u_res + vs_r / 28.0, 0.0, 1.0))
+                    p_tgt_r = p_res_h2 + np.array([
+                        -0.08 * u_res + (0.014 * float(np.sin(k_res * 0.45)) if f_m < fz_res - 4.0 else 0.0),
+                        -0.06 * u_res + (0.010 * float(np.cos(k_res * 0.45)) if f_m < fz_res - 4.0 else 0.0),
+                        min(0.14 * u_res, max(0.0, 1.54 - float(p_res_h2[2]))),
+                    ])
+                    qls, _ = self.safe.solve_ik_current_se2("L", p_tgt_r, None, q_l, iters=28, rot_weight=0.0)
+                    q_l = q_l + np.clip(qls - q_l, -0.018, 0.018)
+                    _press_r2(39.0, 34.0)
+                    if thermal_state == "cooled":
+                        qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=295.0, hi=325.0)
                     else:
-                        v_scale = max(-0.20, -0.045 * (f_meas - fz))
-                    u = float(np.clip(u + v_scale / float(n_nom), 0.0, 1.0))
-                    t.set_base_se2(
-                        bxs + (bxt - bxs) * u,
-                        bys + (byt - bys) * u,
-                        bws + (float(np.deg2rad(bwtd)) - bws) * u,
-                    )
-                    qls, _ = self.safe.solve_ik_current_se2(
-                        "L", p0 + (wpos - p0) * u, rot_use, q_l, iters=28, rot_weight=rw
-                    )
-                    q_l = q_l + np.clip(qls - q_l, -dm, dm)
-                    _press_r2(34.0, 28.0)
-                    qg_l = self.safe.reg_gripper_force_v2(
-                        "L", "neg_y", qg_l, lo=285.0, hi=325.0, hard_hi=355.0
-                    )
+                        qg_l = self.safe.reg_gripper_force_v2("L", "neg_y", qg_l, lo=285.0, hi=325.0, hard_hi=355.0)
                     t.set_arm("L", q_l)
                     t.set_gripper("L", qg_l, slam_guard=False)
                     t.step(10)
-                    if step_i % 3 == 0:
+                    if k_res % 3 == 0:
                         self._snap()
-                    if t.flash_clamp_detail("L", "neg_y")[1] < 10.0 or u >= 0.999:
-                        break
 
         # Lift R press, tuck high, carry L clamped to left conveyor, dump, tuck BEFORE turning +90 -> 0 deg
         def _reg_carry_l(qg: float) -> float:
             if thermal_state == "cooled":
                 return self._reg_grip_v2("L", "neg_y", qg, lo=285.0, hi=320.0)
             return self.safe.reg_gripper_force_v2(
-                "L", "neg_y", qg, lo=315.0, hi=365.0, hard_hi=390.0
+                "L", "neg_y", qg, lo=275.0, hi=315.0, hard_hi=345.0
             )
+
+        # Pull clamped L south-west into open air while R still braces tank so detached flash clears tank cleanly.
+        tl_pre = t.data.site_xpos[t.tcp_site["L"]].copy()
+        if (float(tl_pre[1]) > -1.00 or float(tl_pre[2]) < 1.44) and t.flash_clamp_detail("L", "neg_y")[1] >= 10.0:
+            p_l_south = np.array([min(float(tl_pre[0]) - 0.04, 0.36), min(float(tl_pre[1]), -1.04), max(float(tl_pre[2]), 1.46)], dtype=np.float64)
+            q_l_south, _ = self.safe.solve_ik_current_se2("L", p_l_south, None, q_l, iters=60, rot_weight=0.0)
+            ql_s0 = q_l.copy()
+            ns_ls = max(12, int(np.ceil(float(np.max(np.abs(q_l_south - ql_s0))) / 0.036)))
+            if use_antistick_h2 and col_h2 >= 12 and thermal_state == "cooled":
+                # Force-throttled open-air lift for col 12 cooled peel: exact speed <= 44 N, smooth brake 44..56 N
+                # so wall-tacked tail detaches <= 73 N without disturbing nominal cooled (col 11, det == 0).
+                u_ls = 0.0
+                for k in range(1, ns_ls * 4 + 1):
+                    _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                    f_m_ls = max(f_rf, 0.92 * f_ri)
+                    if f_m_ls <= 44.0:
+                        du_ls = 1.0 / float(ns_ls)
+                    elif f_m_ls <= 56.0:
+                        du_ls = (1.0 / float(ns_ls)) * (56.0 - f_m_ls) / 12.0
+                    else:
+                        du_ls = -0.25 / float(ns_ls)
+                    u_ls = float(np.clip(u_ls + du_ls, 0.0, 1.0))
+                    q_l = ql_s0 + (q_l_south - ql_s0) * _q5(u_ls)
+                    _press_r2(36.0, 30.0)
+                    qg_l = _reg_carry_l(qg_l)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", qg_l, slam_guard=False)
+                    t.step(10)
+                    if k % 3 == 0:
+                        self._snap()
+                    if u_ls >= 0.999:
+                        break
+            else:
+                for k in range(1, ns_ls + 1):
+                    q_l = ql_s0 + (q_l_south - ql_s0) * _q5(k / float(ns_ls))
+                    _press_r2(36.0, 30.0)
+                    qg_l = _reg_carry_l(qg_l)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", qg_l, slam_guard=False)
+                    t.step(10)
+                    if k % 3 == 0:
+                        self._snap()
 
         pr_now = t.data.site_xpos[t.tcp_site["R"]].copy()
         rot_r_cur = self._rot_press_at(float(t.base_yaw()))
-        q_r_up, _ = self.safe.solve_ik_current_se2("R", pr_now + np.array([0.0, 0.0, 0.24 if thermal_state == "cooled" else 0.16]), rot_r_cur, q_r, iters=55, rot_weight=0.06 if thermal_state == "cooled" else 0.05)
+        q_r_up, _ = self.safe.solve_ik_current_se2("R", pr_now + np.array([0.0, 0.0, 0.22]), rot_r_cur, q_r, iters=55, rot_weight=0.06)
         qr0 = q_r.copy()
-        ns_ru = max(9 if thermal_state == "cooled" else 12, int(np.ceil(float(np.max(np.abs(q_r_up - qr0))) / (0.062 if thermal_state == "cooled" else 0.045))))
+        ns_ru = max(9, int(np.ceil(float(np.max(np.abs(q_r_up - qr0))) / 0.055)))
         for k in range(1, ns_ru + 1):
             q_r = qr0 + (q_r_up - qr0) * _q5(k / float(ns_ru))
             qg_l = _reg_carry_l(qg_l)
@@ -5226,17 +5269,12 @@ class BimanualDeformableDeflashDemo:
         bxc, byc = t.base_xy()
         bwc = float(t.base_yaw())
         cc, sc = float(np.cos(bwc)), float(np.sin(bwc))
-        p_r_hi = np.array([bxc + cc * 0.24 + sc * 0.30, byc + sc * 0.24 - cc * 0.30, 1.48 if thermal_state == "cooled" else 1.50], dtype=np.float64)
+        p_r_hi = np.array([bxc + cc * 0.24 + sc * 0.30, byc + sc * 0.24 - cc * 0.30, 1.48], dtype=np.float64)
         q_r_hi, _ = self.safe.solve_ik_current_se2("R", p_r_hi, rot_r_cur, q_r, iters=65, rot_weight=0.06)
-        tl_cur = t.data.site_xpos[t.tcp_site["L"]].copy()
-        if thermal_state == "cooled":
-            # Keep L clamped in its high west post-peel posture (z=1.56) while tucking R high
-            q_l_car = q_l.copy()
-        else:
-            # Keep L clamped in its clean level peel posture (zjz ~ -0.03) while tucking R high
-            q_l_car = q_l.copy()
+        # Keep L steady in its high open-air post-peel posture while tucking R high (no wrist jerk).
+        q_l_car = q_l.copy()
         qr_s, ql_s = q_r.copy(), q_l.copy()
-        ns_c = max(10 if thermal_state == "cooled" else 12, int(np.ceil(max(float(np.max(np.abs(q_r_hi - qr_s))), float(np.max(np.abs(q_l_car - ql_s)))) / (0.055 if thermal_state == "cooled" else 0.045))))
+        ns_c = max(10, int(np.ceil(float(np.max(np.abs(q_r_hi - qr_s))) / 0.052)))
         for k in range(1, ns_c + 1):
             w = _q5(k / float(ns_c))
             q_r = qr_s + (q_r_hi - qr_s) * w
@@ -5257,75 +5295,32 @@ class BimanualDeformableDeflashDemo:
             t.set_gripper("L", qg_l, slam_guard=False)
 
         y_drop = float(t.layout.get("left_conveyor", {}).get("safe_base_y_max", 0.16))
-        yaw_n = float(np.deg2rad(90.0))
-        rem_pre_nav = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
-        if thermal_state == "cooled":
-            # Back straight WEST clear of tank BEFORE turning north (prevents shoulder/strip snagging tank!)
-            self.safe.nav_se2_segment(
-                -0.24, float(t.base_xy()[1]), float(t.base_yaw()),
-                speed_mps=1.55, yaw_rps=2.00, max_acc_mps2=2.60,
-                hold_arm_q=hold_q, on_step_fn=_nav_cb, record_every=3,
-            )
-            self.safe.nav_se2_segment(
-                -0.02, y_drop, float(np.deg2rad(72.0)),
-                speed_mps=1.75, yaw_rps=2.20, max_acc_mps2=2.90,
-                hold_arm_q=hold_q, on_step_fn=_nav_cb, record_every=3,
-            )
-            # Reachable dead-center drop over left_conveyor (x in [-0.25, +0.29], dist=0.77m <= 0.82m arm reach!)
-            p_belt = np.array([0.10, 0.92, 1.08], dtype=np.float64)
-            q_drop, _ = self.safe.solve_ik_current_se2("L", p_belt, None, q_l, iters=75, rot_weight=0.0)
+        # Back straight WEST clear of tank BEFORE turning north, then drive to left conveyor drop station.
+        self.safe.nav_se2_segment(
+            -0.24, float(t.base_xy()[1]), float(t.base_yaw()),
+            speed_mps=1.20, yaw_rps=1.60, max_acc_mps2=1.60,
+            hold_arm_q=hold_q, on_step_fn=_nav_cb, record_every=3,
+        )
+        self.safe.nav_se2_segment(
+            -0.14 if use_antistick_h2 else -0.02,
+            y_drop,
+            float(np.deg2rad(92.0 if use_antistick_h2 else 78.0)),
+            speed_mps=1.35, yaw_rps=1.80, max_acc_mps2=1.80,
+            hold_arm_q=hold_q, on_step_fn=_nav_cb, record_every=3,
+        )
+        # 2-stage IK-checked reach over belt center (keeps whole flash + ear centered in [-0.25,+0.29]).
+        p_stage1_h2 = np.array([-0.02, 0.72, 1.32], dtype=np.float64) if use_antistick_h2 else np.array([0.04, 0.72, 1.32], dtype=np.float64)
+        p_drop_h2 = np.array([-0.04, 0.94, 1.06], dtype=np.float64) if use_antistick_h2 else np.array([0.08, 0.94, 1.04], dtype=np.float64)
+        for p_stage, dm_st in ((p_stage1_h2, 0.048), (p_drop_h2, 0.044)):
+            q_st, err_st = self.safe.solve_ik_current_se2("L", p_stage, None, q_l, iters=90, rot_weight=0.0)
+            if err_st > 0.04:
+                q_alt, err_alt = self.safe.solve_ik_current_se2("L", p_stage, None, t.ergo_seed["L"], iters=90, rot_weight=0.0)
+                if err_alt < err_st:
+                    q_st = q_alt
             qd0 = q_l.copy()
-            n_dr = max(11, int(np.ceil(float(np.max(np.abs(q_drop - qd0))) / 0.055)))
+            n_dr = max(11, int(np.ceil(float(np.max(np.abs(q_st - qd0))) / dm_st)))
             for k in range(1, n_dr + 1):
-                q_l = qd0 + (q_drop - qd0) * _q5(k / float(n_dr))
-                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=290.0, hi=322.0)
-                t.set_arm("L", q_l)
-                t.set_arm("R", q_r)
-                t.set_gripper("L", qg_l, slam_guard=False)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-            _, fn_d, _, _ = t.flash_clamp_detail("L", "neg_y")
-            carry_ok = bool(t.mark_conveyor_release_clamp("L", "neg_y"))
-            self.safe.ramp_gripper("L", float(t.finger_open), steps=3, substeps=6)
-            p_up_rel = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([0.00, -0.06, 0.26])
-            q_up_rel, _ = self.safe.solve_ik_current_se2("L", p_up_rel, None, q_l, iters=55, rot_weight=0.0)
-            q_rel0 = t.data.qpos[t.arm_qadr["L"]].copy()
-            n_ur = max(14, int(np.ceil(float(np.max(np.abs(q_up_rel - q_rel0))) / 0.036)))
-            for k in range(1, n_ur + 1):
-                t.set_arm("L", q_rel0 + (q_up_rel - q_rel0) * _q5(k / float(n_ur)))
-                t.set_gripper("L", float(t.finger_open), slam_guard=False)
-                t.step(10)
-                if k % 3 == 0:
-                    self._snap()
-            for k in range(4):
-                t.step()
-                if k % 2 == 0:
-                    self._snap()
-        else:
-            self.safe.nav_se2_segment(
-                -0.20, float(t.base_xy()[1]), float(t.base_yaw()),
-                speed_mps=0.85,
-                yaw_rps=1.20,
-                max_acc_mps2=0.95,
-                hold_arm_q=hold_q, on_step_fn=_nav_cb, record_every=3,
-            )
-            self.safe.nav_se2_segment(
-                -0.02,
-                y_drop,
-                float(np.deg2rad(78.0)),
-                speed_mps=0.95,
-                yaw_rps=1.40,
-                max_acc_mps2=1.00,
-                hold_arm_q=hold_q, on_step_fn=_nav_cb, record_every=3,
-            )
-            # Reachable dead-center drop (dist=0.77m <= 0.82m arm reach -> arm<=71N, carry=True, neg_x inside belt!)
-            p_belt = np.array([0.10, 0.92, 1.08], dtype=np.float64)
-            q_drop, _ = self.safe.solve_ik_current_se2("L", p_belt, None, q_l, iters=65, rot_weight=0.0)
-            qd0 = q_l.copy()
-            n_dr = max(12, int(np.ceil(float(np.max(np.abs(q_drop - qd0))) / 0.052)))
-            for k in range(1, n_dr + 1):
-                q_l = qd0 + (q_drop - qd0) * _q5(k / float(n_dr))
+                q_l = qd0 + (q_st - qd0) * _q5(k / float(n_dr))
                 qg_l = _reg_carry_l(qg_l)
                 t.set_arm("L", q_l)
                 t.set_arm("R", q_r)
@@ -5333,25 +5328,71 @@ class BimanualDeformableDeflashDemo:
                 t.step(10)
                 if k % 3 == 0:
                     self._snap()
-
-            _, fn_d, _, _ = t.flash_clamp_detail("L", "neg_y")
-            carry_ok = bool(t.mark_conveyor_release_clamp("L", "neg_y"))
-            self.safe.ramp_gripper("L", float(t.finger_open), steps=4, substeps=8)
-            p_up_rel = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([0.00, -0.06, 0.26])
-            q_up_rel, _ = self.safe.solve_ik_current_se2("L", p_up_rel, None, q_l, iters=55, rot_weight=0.0)
-            q_rel0 = t.data.qpos[t.arm_qadr["L"]].copy()
-            for k in range(1, 10):
-                t.set_arm("L", q_rel0 + (q_up_rel - q_rel0) * _q5(k / 9.0))
+        _, fn_d, _, _ = t.flash_clamp_detail("L", "neg_y")
+        carry_ok = bool(t.mark_conveyor_release_clamp("L", "neg_y"))
+        self.safe.ramp_gripper("L", float(t.finger_open), steps=4, substeps=8)
+        if use_antistick_h2:
+            # Gentle pure-+Y/-Y shear breaks pad tack, then roll wrist + pull -Y out so open jaw never scoops flash up
+            for _ in range(3):
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(8)
+            p_open_h2 = t.data.site_xpos[t.tcp_site["L"]].copy()
+            for off_sh in (
+                np.array([0.0, +0.025, +0.010]),
+                np.array([0.0, -0.022, +0.018]),
+            ):
+                q_sh, _ = self.safe.solve_ik_current_se2("L", p_open_h2 + off_sh, None, q_l, iters=45, rot_weight=0.0)
+                q_sh0 = q_l.copy()
+                for k_s in range(1, 9):
+                    q_l = q_sh0 + (q_sh - q_sh0) * _q5(k_s / 8.0)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                    t.step(8)
+                    if k_s % 3 == 0:
+                        self._snap()
+            # Wrist roll dump (same proven mechanism as pos_y) + backward -Y exit clear of hanging skirt before +Z lift
+            q_dmp_h2 = q_l.copy()
+            q_dmp_h2[6] = float(np.clip(q_l[6] - 1.25, -1.96, 1.96))
+            q_d0 = q_l.copy()
+            for k_d in range(1, 11):
+                q_l = q_d0 + (q_dmp_h2 - q_d0) * _q5(k_d / 10.0)
+                t.set_arm("L", q_l)
                 t.set_gripper("L", float(t.finger_open), slam_guard=False)
                 t.step(10)
-                if k % 3 == 0:
+                if k_d % 3 == 0:
                     self._snap()
-            for k in range(16):
-                t.step()
-                if k % 2 == 0:
+            p_back_h2 = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([0.0, -0.14, 0.04])
+            q_bk_h2, _ = self.safe.solve_ik_current_se2("L", p_back_h2, None, q_l, iters=55, rot_weight=0.0)
+            q_b0 = q_l.copy()
+            for k_b in range(1, 11):
+                q_l = q_b0 + (q_bk_h2 - q_b0) * _q5(k_b / 10.0)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k_b % 3 == 0:
                     self._snap()
-                if t.metrics.conveyor_deposited_neg_y and t.metrics.conveyor_travel_neg_y_m >= 0.215 and k >= 6:
-                    break
+        # Let released flash drop onto belt before lifting L so open jaws never fling it off the conveyor.
+        for _ in range(5):
+            t.set_arm("L", q_l)
+            t.set_gripper("L", float(t.finger_open), slam_guard=False)
+            t.step(8)
+        p_up_rel = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([0.00, -0.06, 0.26])
+        q_up_rel, _ = self.safe.solve_ik_current_se2("L", p_up_rel, None, q_l, iters=55, rot_weight=0.0)
+        q_rel0 = t.data.qpos[t.arm_qadr["L"]].copy()
+        n_ur = max(14, int(np.ceil(float(np.max(np.abs(q_up_rel - q_rel0))) / 0.036)))
+        for k in range(1, n_ur + 1):
+            t.set_arm("L", q_rel0 + (q_up_rel - q_rel0) * _q5(k / float(n_ur)))
+            t.set_gripper("L", float(t.finger_open), slam_guard=False)
+            t.step(10)
+            if k % 3 == 0:
+                self._snap()
+        for k in range(36):
+            t.step()
+            if k % 2 == 0:
+                self._snap()
+            if t.metrics.conveyor_deposited_neg_y and t.metrics.conveyor_travel_neg_y_m >= 0.215 and k >= 6:
+                break
 
         # High-tuck BOTH arms in CURRENT base frame BEFORE turning +90 -> 0 deg
         bxt, byt = t.base_xy()
@@ -5387,6 +5428,15 @@ class BimanualDeformableDeflashDemo:
             max_acc_mps2=3.4 if thermal_state == "cooled" else 3.8,
             hold_arm_q={"L": ql_pk, "R": qr_pk}, record_every=3,
         )
+        if use_antistick_h2:
+            self.safe.untwist_arms_to_home(arms=("R",), dm=0.10, record_every=3)
+        ear_info = {
+            "ear_broken": int(t.metrics.ear_broken_seam),
+            "ear_total": len(t.ear_seam_eqs),
+            "ear_neck_broken": int(t.metrics.ear_neck_broken),
+            "ear_neck_total": int(t.metrics.ear_neck_total),
+            "ear_premature_break": bool(t.metrics.ear_premature_break),
+        }
         return {
             "side": "neg_y",
             "station": "south_-Y_v2",
@@ -5596,6 +5646,1293 @@ class BimanualDeformableDeflashDemo:
         self.safe.park_arms_high_ready(record_every=3)
         return strokes
 
+    @staticmethod
+    def _rot_press_l(bw: float) -> np.ndarray:
+        """L-arm press orientation with flipped Y-up to avoid L_wrist_yaw wrap limit."""
+        c, s = float(np.cos(bw)), float(np.sin(bw))
+        return np.array(
+            [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+        ) @ tool_rot((0.86, 0.0, -0.51), (0.0, -1.0, 0.0))
+
+    def _peel_neg_y_v2_west_lpg300(self, thermal_state: str = "warm") -> dict:
+        """West-station LPG-300 neg_y peel: 3a Ear (8/8) -> 3b H1 (Clip 1) -> 3c H2 + North Conveyor Drop."""
+        t = self.task
+        safe = self.safe
+        th = str(thermal_state)
+        nu = int(t.flex_sides["neg_y"]["nu"])
+        nv = int(t.flex_sides["neg_y"]["nv"])
+        ez = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        def _q5(s: float) -> float:
+            return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+
+        # =====================================================================
+        # Stage 3a: Ear seam unzip (8/8) with tank-frame vertical plunge
+        # =====================================================================
+        t.data.qacc_warmstart[:] = 0.0
+        mujoco.mj_forward(t.model, t.data)
+        yaw0 = float(np.deg2rad(12.0))
+        p_tgt0 = self._press_target_world("neg_y", yaw0, loc_off=(+0.18, -0.04))
+        bx0 = +0.04 if float(p_tgt0[0]) <= 0.748 else float(np.clip(float(p_tgt0[0]) - 0.688, +0.04, +0.08))
+        by0 = float(np.clip(float(p_tgt0[1]) - 0.25, -0.58, +0.04))
+        safe.nav_se2_segment(
+            bx0, by0, yaw0, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3
+        )
+        for _ in range(3):
+            t.set_base_se2(bx0, by0, yaw0)
+            t.step(8)
+
+        rot_p0 = self._rot_press_l(yaw0)
+        safe.ramp_gripper("L", 0.0, steps=2, substeps=6)
+        safe.ramp_gripper("R", -0.026, steps=2, substeps=6)
+        t.set_active_front_press("L", "neg_y")
+        p_tgt0 = self._press_target_world("neg_y", yaw0, loc_off=(+0.18, -0.04))
+        p_hi0 = p_tgt0 + np.array([0.0, 0.0, 0.22])
+        p_pre0 = p_tgt0 + np.array([0.0, 0.0, 0.065])
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        c0, s0 = float(np.cos(yaw0)), float(np.sin(yaw0))
+        p_r_ready = np.array(
+            [bx0 + c0 * 0.34 + s0 * 0.34, by0 + s0 * 0.34 - c0 * 0.34, 1.32], dtype=np.float64
+        )
+        q_r_hi, _ = safe.solve_ik_current_se2("R", p_r_ready, None, q_r, iters=60, rot_weight=0.0)
+        q_lh, _ = safe.solve_ik_current_se2(
+            "L", p_hi0, rot_p0, t.ergo_seed["L"], iters=90, rot_weight=0.06
+        )
+        q_lp, _ = safe.solve_ik_current_se2("L", p_pre0, rot_p0, q_lh, iters=90, rot_weight=0.06)
+        for qt_l, qt_r, dm in ((q_lh, q_r_hi, 0.060), (q_lp, q_r_hi, 0.055)):
+            ql0, qr0 = q_l.copy(), q_r.copy()
+            ns = max(
+                8,
+                int(
+                    np.ceil(
+                        max(float(np.max(np.abs(qt_l - ql0))), float(np.max(np.abs(qt_r - qr0))))
+                        / dm
+                    )
+                ),
+            )
+            for k in range(1, ns + 1):
+                u = _q5(k / float(ns))
+                q_l = ql0 + (qt_l - ql0) * u
+                q_r = qr0 + (qt_r - qr0) * u
+                t.set_arm("L", q_l)
+                t.set_arm("R", q_r)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+        p_h = t.data.site_xpos[t.tcp_site["L"]].copy()
+        for k in range(95):
+            _, fn, _ = t.tank_press_contact("L")
+            wb, *_ = t.whole_body_tank_contacts()
+            if fn >= 35.0 or wb >= 38.0:
+                break
+            dh = safe.min_hand_tank_distance("L")
+            dz = 0.0009 if fn > 1.0 else (0.0032 if dh > 0.024 else 0.0010)
+            p_h[2] = max(float(p_h[2]) - dz, float(p_tgt0[2]) - 0.03)
+            q_s, _ = safe.solve_ik_current_se2("L", p_h, rot_p0, q_l, iters=30, rot_weight=0.06)
+            q_l = q_l + np.clip(q_s - q_l, -0.028, 0.028)
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.step(8)
+            if k % 4 == 0:
+                self._snap()
+        p_h_anchor = p_h[:2].copy()
+
+        def _press_l0(fhi: float = 40.5, flo: float = 35.5) -> None:
+            nonlocal p_h, q_l
+            p_h[0], p_h[1] = float(p_h_anchor[0]), float(p_h_anchor[1])
+            _, fnl, _ = t.tank_press_contact("L")
+            wb_n, *_ = t.whole_body_tank_contacts()
+            ptop = float(t._last_press_top_fn)
+            if fnl > fhi or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
+                p_h[2] += 0.0110
+            elif fnl > fhi - 2.5 or ptop > fhi - 1.5:
+                p_h[2] += 0.0040
+            elif fnl < flo and wb_n < flo + 5.0 and ptop < flo + 1.5:
+                p_h[2] -= 0.0020
+            q_s, _ = safe.solve_ik_current_se2("L", p_h, rot_p0, q_l, iters=25, rot_weight=0.06)
+            q_l = q_l + np.clip(q_s - q_l, -0.060, 0.060)
+            t.set_arm("L", q_l)
+
+        R_tk = t.tank_rotmat()
+        tk_pos = t.data.xpos[t.tank_body].copy()
+        z_ent = R_tk @ np.array([-0.275, 0.683, -0.677], dtype=np.float64)
+        z_ent /= float(np.linalg.norm(z_ent))
+        rot_e = tool_rot(z_ent, (0.0, 0.0, 1.0))
+        eb_loc = (
+            np.array([0.270, -0.376, 0.080], dtype=np.float64)
+            if th == "warm"
+            else np.array([0.267, -0.378, 0.080], dtype=np.float64)
+        )
+        ep_loc = eb_loc + np.array([0.026, -0.008, 0.060], dtype=np.float64)
+        p_eb = tk_pos + R_tk @ eb_loc
+        p_ep = tk_pos + R_tk @ ep_loc
+        p_eh = p_ep + np.array([0.0, 0.0, 0.18])
+        q_eh, _ = safe.solve_ik_current_se2(
+            "R", p_eh, rot_e, t.ergo_seed["R"], iters=80, rot_weight=0.35
+        )
+        q_ep, _ = safe.solve_ik_current_se2("R", p_ep, rot_e, q_eh, iters=80, rot_weight=0.35)
+        q_eb, _ = safe.solve_ik_current_se2("R", p_eb, rot_e, q_ep, iters=80, rot_weight=0.35)
+        for qt, dm in ((q_eh, 0.065), (q_ep, 0.050), (q_eb, 0.036)):
+            qs = q_r.copy()
+            ns = max(8, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+            for k in range(1, ns + 1):
+                q_r = qs + (qt - qs) * _q5(k / float(ns))
+                _press_l0(39.0, 31.0)
+                t.set_arm("R", q_r)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+        qge, *_ = safe.close_gripper_force_capped(
+            "R",
+            "neg_y",
+            target_fn=275.0 if th == "warm" else 295.0,
+            max_fn=308.0 if th == "warm" else 324.0,
+            q_arm=q_r,
+            press_cb=lambda: _press_l0(39.0, 31.0),
+            record_every=3,
+        )
+        for _ in range(8):
+            _press_l0(40.5, 35.5)
+            qge = self._reg_grip_v2(
+                "R",
+                "neg_y",
+                qge,
+                lo=270.0 if th == "warm" else 290.0,
+                hi=312.0 if th == "warm" else 325.0,
+            )
+            t.set_arm("R", q_r)
+            t.set_gripper("R", qge, slam_guard=False)
+            t.step(8)
+            if t.tank_press_contact("L")[1] >= 38.0:
+                break
+
+        R_now = t.tank_rotmat()
+        tk_now = t.data.xpos[t.tank_body].copy()
+        ear_wps = (
+            tk_now + R_now @ np.array([0.285, -0.335, 0.165], dtype=np.float64),
+            tk_now + R_now @ np.array([0.295, -0.275, 0.225], dtype=np.float64),
+            tk_now + R_now @ np.array([0.305, -0.210, 0.295], dtype=np.float64),
+            tk_now + R_now @ np.array([0.315, -0.145, 0.375], dtype=np.float64),
+            tk_now + R_now @ np.array([0.320, -0.090, 0.465], dtype=np.float64),
+        )
+        g_lo, g_hi = (265.0, 312.0) if th == "warm" else (290.0, 325.0)
+        dq_ear = 0.075 if th == "warm" else 0.082
+        for wp in ear_wps:
+            if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs):
+                break
+            ps = t.data.site_xpos[t.tcp_site["R"]].copy()
+            u = 0.0
+            for si in range(70):
+                if int(t.metrics.ear_broken_seam) >= len(t.ear_seam_eqs):
+                    break
+                _, _, f_rf, f_ri = self._ext_wrist_forces("R")
+                du = 1.0 / 14.0
+                if f_ri > 67.5 or f_rf > 66.0 or t._wb_tilt_deg_step > 1.75:
+                    u = max(0.0, u - 0.18 * du)
+                elif f_ri > 60.0:
+                    u = min(1.0, u + 0.50 * du)
+                else:
+                    u = min(1.0, u + du)
+                q_s, _ = safe.solve_ik_current_se2(
+                    "R", ps + (wp - ps) * u, rot_e, q_r, iters=28, rot_weight=0.14
+                )
+                q_r = q_r + np.clip(q_s - q_r, -dq_ear, dq_ear)
+                _press_l0(40.5, 35.5)
+                qge = self._reg_grip_v2("R", "neg_y", qge, lo=g_lo, hi=g_hi)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", qge, slam_guard=False)
+                t.step(8)
+                if si % 3 == 0:
+                    self._snap()
+                if u >= 0.999 or t.flash_clamp_detail("R", "neg_y")[1] < 8.0:
+                    break
+
+        if th == "warm":
+            safe.ramp_gripper("R", -0.024, steps=2, substeps=6)
+            p_clr = t.data.site_xpos[t.tcp_site["R"]].copy() - z_ent * 0.08 + np.array([0.0, 0.0, 0.10])
+            q_ce, _ = safe.solve_ik_current_se2("R", p_clr, rot_e, q_r, iters=45, rot_weight=0.15)
+            qs = q_r.copy()
+            for k in range(1, 8):
+                q_r = qs + (q_ce - qs) * _q5(k / 7.0)
+                _press_l0(40.5, 35.5)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", -0.024, slam_guard=False)
+                t.step(8)
+                if k % 3 == 0:
+                    self._snap()
+        else:
+            safe.ramp_gripper("R", -0.024, steps=4, substeps=8)
+            p_clr = t.data.site_xpos[t.tcp_site["R"]].copy() - z_ent * 0.08 + np.array([0.0, 0.0, 0.10])
+            q_ce, _ = safe.solve_ik_current_se2("R", p_clr, rot_e, q_r, iters=45, rot_weight=0.12)
+            qs = q_r.copy()
+            for k in range(1, 16):
+                q_r = qs + (q_ce - qs) * _q5(k / 15.0)
+                _press_l0(40.5, 35.5)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", -0.024, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+        self._lift_press_arm_v2(
+            "L",
+            t.data.site_xpos[t.tcp_site["L"]].copy(),
+            t.data.qpos[t.arm_qadr["L"]].copy(),
+            float(t.base_yaw()),
+            hold_other=("R", q_r),
+        )
+        self._lift_tuck_high_v2()
+
+        # =====================================================================
+        # Stage 3b: H1 peel (col 21 -> 15/16 + Clip 1)
+        # =====================================================================
+        t.data.qacc_warmstart[:] = 0.0
+        mujoco.mj_forward(t.model, t.data)
+        R = t.tank_rotmat()[:2, :2]
+        ux, uy = R[:, 0].copy(), R[:, 1].copy()
+        yaw1 = float(
+            np.clip(np.arctan2(uy[1], uy[0]) + np.deg2rad(12.0), np.deg2rad(-4.0), np.deg2rad(16.0))
+        )
+        p_tgt1 = self._press_target_world("neg_y", yaw1, loc_off=(0.04, -0.04))
+        bx1 = float(np.clip(float(p_tgt1[0]) - 0.68, -0.22, +0.06))
+        by1 = float(np.clip(float(p_tgt1[1]) - 0.25, -0.58, +0.04))
+        safe.nav_se2_segment(
+            bx1, by1, yaw1, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3
+        )
+        for _ in range(2):
+            t.set_base_se2(bx1, by1, yaw1)
+            t.step(8)
+
+        safe.ramp_gripper("L", 0.0, steps=2, substeps=6)
+        safe.ramp_gripper("R", float(t.finger_open), steps=2, substeps=6)
+
+        t.set_active_front_press("L", "neg_y")
+        rot_pl = self._rot_press_l(yaw1)
+        p_tgt1 = self._press_target_world("neg_y", yaw1, loc_off=(0.04, -0.04))
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        q_lh, _ = safe.solve_ik_current_se2(
+            "L", p_tgt1 + [0, 0, 0.24], rot_pl, t.ergo_seed["L"], iters=90, rot_weight=0.08
+        )
+        q_lp, _ = safe.solve_ik_current_se2(
+            "L", p_tgt1 + [0, 0, 0.085], rot_pl, q_lh, iters=90, rot_weight=0.08
+        )
+        for qt, dm in ((q_lh, 0.065), (q_lp, 0.055)):
+            qs = q_l.copy()
+            ns = max(9, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+            for k in range(1, ns + 1):
+                q_l = qs + (qt - qs) * _q5(k / float(ns))
+                t.set_arm("L", q_l)
+                t.set_arm("R", q_r)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+        p_h = t.data.site_xpos[t.tcp_site["L"]].copy()
+        for k in range(110):
+            _, fn, _ = t.tank_press_contact("L")
+            wb, *_ = t.whole_body_tank_contacts()
+            if fn >= 35.0 or wb >= 38.0:
+                break
+            dh = safe.min_hand_tank_distance("L")
+            dz = 0.0009 if fn > 1.0 else (0.0032 if dh > 0.024 else 0.0010)
+            p_h[2] = max(float(p_h[2]) - dz, float(p_tgt1[2]) - 0.03)
+            q_s, _ = safe.solve_ik_current_se2("L", p_h, rot_pl, q_l, iters=30, rot_weight=0.08)
+            q_l = q_l + np.clip(q_s - q_l, -0.028, 0.028)
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.step(8)
+            if k % 4 == 0:
+                self._snap()
+        p_h_anchor = p_h[:2].copy()
+
+        def _press_l1(fhi: float = 38.0, flo: float = 32.0) -> None:
+            nonlocal p_h, q_l
+            p_h[0], p_h[1] = float(p_h_anchor[0]), float(p_h_anchor[1])
+            _, fnl, _ = t.tank_press_contact("L")
+            wb_n, *_ = t.whole_body_tank_contacts()
+            ptop = float(t._last_press_top_fn)
+            if fnl > fhi or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
+                p_h[2] += 0.0110
+            elif fnl > fhi - 2.5 or ptop > fhi - 1.5:
+                p_h[2] += 0.0040
+            elif fnl < flo and wb_n < flo + 5.0 and ptop < flo + 1.5:
+                p_h[2] -= 0.0020
+            q_s, _ = safe.solve_ik_current_se2(
+                "L", p_h, self._rot_press_l(float(t.base_yaw())), q_l, iters=25, rot_weight=0.08
+            )
+            q_l = q_l + np.clip(q_s - q_l, -0.060, 0.060)
+            t.set_arm("L", q_l)
+
+        tk = t.data.xpos[t.tank_body].copy()
+        R_tk = t.tank_rotmat().copy()
+        z_r = R_tk @ np.array([-0.763, +0.621, -0.181], dtype=np.float64)
+        z_r /= float(np.linalg.norm(z_r))
+        rot_r = tool_rot(z_r, (0.0, 0.0, 1.0))
+        z_cmd = 0.890 if th == "warm" else 0.898
+        p_rb0 = tk + R_tk @ np.array(
+            [+0.287, -0.478 if th == "warm" else -0.483, +0.060], dtype=np.float64
+        )
+        p_rb0[2] = z_cmd
+        p_mid0 = p_rb0 - z_r * 0.16
+        p_mid0[2] = z_cmd + 0.020
+        p_rh = p_mid0 + np.array([0.0, 0.0, 0.20], dtype=np.float64)
+        q_rb0, _ = safe.solve_ik_current_se2(
+            "R", p_rb0, rot_r, t.ergo_seed["R"], iters=100, rot_weight=0.35
+        )
+        q_mid0, _ = safe.solve_ik_current_se2("R", p_mid0, rot_r, q_rb0, iters=90, rot_weight=0.30)
+        q_rh, _ = safe.solve_ik_current_se2("R", p_rh, None, q_mid0, iters=90, rot_weight=0.0)
+        for qt, dm in ((q_rh, 0.050), (q_mid0, 0.035), (q_rb0, 0.025)):
+            qs = q_r.copy()
+            ns = max(12, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+            for k in range(1, ns + 1):
+                q_r = qs + (qt - qs) * _q5(k / float(ns))
+                _press_l1(36.0, 30.0)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+        qg_r, *_ = safe.close_gripper_force_capped(
+            "R",
+            "neg_y",
+            target_fn=295.0,
+            max_fn=324.0,
+            q_arm=q_r,
+            press_cb=lambda: _press_l1(36.0, 30.0),
+            record_every=3,
+        )
+        if th == "warm":
+            for _ in range(4):
+                _press_l1(36.0, 30.0)
+                qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=290.0, hi=324.0)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", qg_r, slam_guard=False)
+                t.step(10)
+
+        R = t.tank_rotmat()[:2, :2]
+        ux, uy = R[:, 0].copy(), R[:, 1].copy()
+        ux3 = np.array([ux[0], ux[1], 0.0])
+        uy3 = np.array([uy[0], uy[1], 0.0])
+        tr0 = t.data.site_xpos[t.tcp_site["R"]].copy()
+        fz_h1 = 67.0 if th == "warm" else 68.5
+        wps_h1 = (
+            (tr0 - ux3 * 0.18 - uy3 * 0.12 + ez * 0.30, bx1 - 0.03, min(0.10, by1 + 0.06), yaw1, 20, fz_h1),
+            (
+                tr0 - ux3 * 0.36 - uy3 * 0.14 + ez * 0.48,
+                bx1 - 0.06,
+                min(0.12, by1 + 0.14),
+                yaw1 - np.deg2rad(3.0),
+                22,
+                fz_h1,
+            ),
+            (
+                tr0 - ux3 * 0.54 - uy3 * 0.14 + ez * 0.58,
+                bx1 - 0.08,
+                min(0.14, by1 + 0.22),
+                yaw1 - np.deg2rad(6.0),
+                22,
+                fz_h1,
+            ),
+        )
+        for wp, bxt, byt, bwt, n_nom, fz in wps_h1:
+            rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+            if not rem or (max(rem) <= 16 and int(t.metrics.clips_broken) >= 1):
+                break
+            p0 = t.data.site_xpos[t.tcp_site["R"]].copy()
+            bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
+            u = 0.0
+            for si in range(180):
+                rem = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                if not rem or (max(rem) <= 16 and int(t.metrics.clips_broken) >= 1):
+                    break
+                _, _, f_rf, f_ri = self._ext_wrist_forces("R")
+                f_meas = max(f_rf, 0.92 * f_ri)
+                _, fnl_now, _ = t.tank_press_contact("L")
+                if t._wb_tilt_deg_step > 2.0 or fnl_now > 42.0 or float(t._last_press_top_fn) > 40.0:
+                    v_scale = -0.18
+                elif f_meas <= 32.0:
+                    v_scale = 0.44
+                elif f_meas <= fz:
+                    v_scale = 0.44 * (fz - f_meas) / max(fz - 32.0, 1.0)
+                else:
+                    v_scale = max(-0.20, -0.045 * (f_meas - fz))
+                u = float(np.clip(u + v_scale / float(n_nom), 0.0, 1.0))
+                t.set_base_se2(
+                    bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u
+                )
+                qrs, _ = safe.solve_ik_current_se2(
+                    "R", p0 + (wp - p0) * u, rot_r, q_r, iters=28, rot_weight=0.05
+                )
+                q_r = q_r + np.clip(qrs - q_r, -0.036, 0.036)
+                _press_l1(36.0, 30.5)
+                qg_r = self._reg_grip_v2("R", "neg_y", qg_r, lo=290.0, hi=324.0)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", qg_r, slam_guard=False)
+                t.step(10)
+                if si % 3 == 0:
+                    self._snap()
+                if t.flash_clamp_detail("R", "neg_y")[1] < 10.0 or u >= 0.999:
+                    break
+            if t.flash_clamp_detail("R", "neg_y")[1] < 10.0:
+                break
+
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        if t.flash_clamp_detail("R", "neg_y")[1] >= 10.0:
+            p_rel = t.data.site_xpos[t.tcp_site["R"]].copy() + ux3 * 0.03 + uy3 * 0.03 - ez * 0.03
+            q_rel, _ = safe.solve_ik_current_se2("R", p_rel, None, q_r, iters=30, rot_weight=0.0)
+            qs_rel = q_r.copy()
+            for k in range(1, 7):
+                q_r = qs_rel + (q_rel - qs_rel) * _q5(k / 6.0)
+                t.set_arm("L", q_l)
+                t.set_arm("R", q_r)
+                t.set_gripper("R", qg_r, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+        for _ in range(6):
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.set_gripper("R", float(t.finger_open), slam_guard=False)
+            t.step(10)
+        p_r_up = t.data.site_xpos[t.tcp_site["R"]].copy() - uy3 * 0.08 + ez * 0.14
+        q_r_up, _ = safe.solve_ik_current_se2("R", p_r_up, None, q_r, iters=45, rot_weight=0.0)
+        qr_u0 = q_r.copy()
+        for k in range(1, 10):
+            q_r = qr_u0 + (q_r_up - qr_u0) * _q5(k / 9.0)
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.set_gripper("R", float(t.finger_open), slam_guard=False)
+            t.step(10)
+            if k % 3 == 0:
+                self._snap()
+        self._lift_press_arm_v2(
+            "L",
+            t.data.site_xpos[t.tcp_site["L"]].copy(),
+            t.data.qpos[t.arm_qadr["L"]].copy(),
+            float(t.base_yaw()),
+            hold_other=("R", q_r),
+        )
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        b_bk = t.base_xy()
+        safe.nav_se2_segment(
+            max(-0.26, float(b_bk[0]) - 0.16),
+            float(b_bk[1]),
+            float(t.base_yaw()),
+            speed_mps=0.80,
+            yaw_rps=1.3,
+            max_acc_mps2=1.8,
+            hold_arm_q={"L": q_l, "R": q_r},
+            record_every=3,
+        )
+        self._lift_tuck_high_v2()
+
+        # =====================================================================
+        # Stage 3c: H2 peel (remaining cols + Clips 3 & 2) + North Conveyor Drop
+        # =====================================================================
+        t.data.qacc_warmstart[:] = 0.0
+        mujoco.mj_forward(t.model, t.data)
+        R = t.tank_rotmat()[:2, :2]
+        ux, uy = R[:, 0].copy(), R[:, 1].copy()
+        ux3 = np.array([ux[0], ux[1], 0.0])
+        uy3 = np.array([uy[0], uy[1], 0.0])
+        yaw2 = float(
+            np.clip(np.arctan2(uy[1], uy[0]) + np.deg2rad(6.0), np.deg2rad(-16.0), np.deg2rad(10.0))
+        )
+        p_tgt2 = self._press_target_world("neg_y", yaw2, loc_off=(0.14, -0.02))
+        bx2 = float(np.clip(float(p_tgt2[0]) - 0.68, -0.06, +0.06))
+        by2 = float(np.clip(float(p_tgt2[1]) + 0.12, -0.10, +0.16))
+        safe.nav_se2_segment(
+            bx2, by2, yaw2, speed_mps=1.5, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3
+        )
+        for _ in range(2):
+            t.set_base_se2(bx2, by2, yaw2)
+            t.step(8)
+
+        safe.ramp_gripper("R", 0.0, steps=2, substeps=6)
+        safe.ramp_gripper("L", float(t.finger_open), steps=2, substeps=6)
+        t.set_active_front_press("R", "neg_y")
+        rot_pr2 = self._rot_press_at(yaw2)
+        p_tgt2 = self._press_target_world("neg_y", yaw2, loc_off=(0.14, -0.02))
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        q_rh2, _ = safe.solve_ik_current_se2(
+            "R", p_tgt2 + [0, 0, 0.24], rot_pr2, t.ergo_seed["R"], iters=90, rot_weight=0.08
+        )
+        q_rp2, _ = safe.solve_ik_current_se2(
+            "R", p_tgt2 + [0, 0, 0.085], rot_pr2, q_rh2, iters=90, rot_weight=0.08
+        )
+        for qt in (q_rh2, q_rp2):
+            qs = q_r.copy()
+            ns = max(12, int(np.ceil(float(np.max(np.abs(qt - qs))) / 0.045)))
+            for k in range(1, ns + 1):
+                q_r = qs + (qt - qs) * _q5(k / float(ns))
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+        if th == "warm":
+            for _ in range(3):
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.step(8)
+        p_h = t.data.site_xpos[t.tcp_site["R"]].copy()
+        for k in range(110):
+            _, fn, _ = t.tank_press_contact("R")
+            wb, *_ = t.whole_body_tank_contacts()
+            if fn >= 34.0 or wb >= 37.0:
+                break
+            dh = safe.min_hand_tank_distance("R")
+            dz = 0.0009 if fn > 1.0 else (0.0032 if dh > 0.024 else 0.0010)
+            p_h[2] = max(float(p_h[2]) - dz, float(p_tgt2[2]) - 0.03)
+            q_s, _ = safe.solve_ik_current_se2("R", p_h, rot_pr2, q_r, iters=30, rot_weight=0.08)
+            q_r = q_r + np.clip(q_s - q_r, -0.028, 0.028)
+            t.set_arm("R", q_r)
+            t.set_arm("L", q_l)
+            t.step(8)
+            if k % 4 == 0:
+                self._snap()
+        p_h_anchor = p_h[:2].copy()
+
+        def _press_r2(fhi: float = 38.0, flo: float = 33.0, track: bool = False) -> None:
+            nonlocal p_h, q_r, p_h_anchor
+            if track:
+                p_live = self._press_target_world(
+                    "neg_y", float(t.base_yaw()), loc_off=(0.14, -0.02)
+                )
+                p_h_anchor = p_h_anchor + np.clip(p_live[:2] - p_h_anchor, -0.008, 0.008)
+            p_h[0], p_h[1] = float(p_h_anchor[0]), float(p_h_anchor[1])
+            _, fnr, _ = t.tank_press_contact("R")
+            wb_n, *_ = t.whole_body_tank_contacts()
+            ptop = float(t._last_press_top_fn)
+            if fnr > fhi or wb_n > fhi + 3.0 or ptop > fhi + 1.0:
+                p_h[2] += 0.0110
+            elif fnr > fhi - 2.5 or ptop > fhi - 1.5:
+                p_h[2] += 0.0040
+            elif fnr < flo and wb_n < flo + 5.0 and ptop < flo + 1.5:
+                p_h[2] -= 0.0020
+            if th == "cooled":
+                p_h[2] = max(float(p_h[2]), 0.98)
+            q_s, _ = safe.solve_ik_current_se2(
+                "R", p_h, self._rot_press_at(float(t.base_yaw())), q_r, iters=25, rot_weight=0.08
+            )
+            q_r = q_r + np.clip(q_s - q_r, -0.055, 0.055)
+            t.set_arm("R", q_r)
+
+        vn = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+        p3, p5, p6 = vn[3, 12], vn[5, 12], vn[6, 12]
+        in_xy = np.array([p3[0] - p6[0], p3[1] - p6[1], 0.0], dtype=np.float64)
+        in_xy /= max(float(np.linalg.norm(in_xy)), 1e-6)
+        z_l = np.array([in_xy[0] * 0.96, in_xy[1] * 0.96, -0.18], dtype=np.float64)
+        z_l /= float(np.linalg.norm(z_l))
+        if th == "warm":
+            p_lb = 0.55 * p3 + 0.45 * p6 + in_xy * 0.014
+            p_lb[2] = float(np.clip(float(0.55 * p3[2] + 0.45 * p6[2]) + 0.024, 0.924, 0.938))
+            p_lp = p6 - z_l * 0.095 + np.array([0.0, 0.0, 0.034])
+            p_lp[2] = max(float(p_lp[2]), 0.928)
+        else:
+            p_lb = 0.65 * p3 + 0.35 * p5 + in_xy * 0.014
+            p_lb[2] = float(np.clip(float(0.65 * p3[2] + 0.35 * p5[2]) + 0.014, 0.930, 0.936))
+            p_lp = p6 - z_l * 0.095 + np.array([0.0, 0.0, 0.034])
+            p_lp[2] = max(float(p_lp[2]), 0.930)
+        rot_l = tool_rot(z_l, (0.0, 0.0, 1.0))
+        p_lh = p_lp - uy3 * 0.05 - ux3 * 0.04 + np.array([0.0, 0.0, 0.16])
+        if th == "warm":
+            q_lh, _ = safe.solve_ik_current_se2("L", p_lh, rot_l, q_l, iters=90, rot_weight=0.10)
+            q_lp, _ = safe.solve_ik_current_se2("L", p_lp, rot_l, q_lh, iters=90, rot_weight=0.30)
+            q_lb, _ = safe.solve_ik_current_se2("L", p_lb, rot_l, q_lp, iters=100, rot_weight=0.35)
+        else:
+            q_lb, _ = safe.solve_ik_current_se2(
+                "L", p_lb, rot_l, t.ergo_seed["L"], iters=100, rot_weight=0.35
+            )
+            q_lp, _ = safe.solve_ik_current_se2("L", p_lp, rot_l, q_lb, iters=90, rot_weight=0.30)
+            q_lh, _ = safe.solve_ik_current_se2("L", p_lh, rot_l, q_lp, iters=90, rot_weight=0.30)
+        for qt, dm, min_n in ((q_lh, 0.042, 14), (q_lp, 0.036, 14), (q_lb, 0.028, 16)):
+            qs = q_l.copy()
+            ns = max(min_n, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+            for k in range(1, ns + 1):
+                q_l = qs + (qt - qs) * _q5(k / float(ns))
+                _press_r2(34.0, 28.0, track=False)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+        qg_l, *_ = safe.close_gripper_force_capped(
+            "L",
+            "neg_y",
+            target_fn=298.0,
+            max_fn=324.0,
+            q_arm=q_l,
+            press_cb=lambda: _press_r2(34.0, 28.0, track=False),
+            record_every=3,
+        )
+        if th == "cooled":
+            for _ in range(4):
+                _press_r2(34.0, 28.0, track=False)
+                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=302.0, hi=325.0)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+
+        y_lim = float(t.layout.get("left_conveyor", {}).get("safe_base_y_max", 0.16))
+        if th == "warm":
+            q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+            q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+            tl0 = t.data.site_xpos[t.tcp_site["L"]].copy()
+            R = t.tank_rotmat()[:2, :2]
+            ux, uy = R[:, 0].copy(), R[:, 1].copy()
+            ux3 = np.array([ux[0], ux[1], 0.0])
+            uy3 = np.array([uy[0], uy[1], 0.0])
+            rot_pull = rot_l.copy()
+            wps_h2 = (
+                (tl0 - ux3 * 0.08 - uy3 * 0.04 + ez * 0.34, min(0.055, bx2), min(y_lim, by2 + 0.02), yaw2, 22, 60.0, 0.022, 0.24, 160),
+                (tl0 - ux3 * 0.20 + uy3 * 0.08 + ez * 0.54, max(-0.04, bx2 - 0.02), min(y_lim, by2 + 0.04), yaw2 + np.deg2rad(10.0), 22, 64.5, 0.020, 0.12, 170),
+                (tl0 - ux3 * 0.28 + uy3 * 0.32 + ez * 0.62, min(0.055, bx2), min(y_lim, by2 + 0.06), yaw2 + np.deg2rad(20.0), 22, 65.5, 0.020, 0.04, 170),
+                (tl0 - ux3 * 0.32 + uy3 * 0.56 + ez * 0.66, min(0.055, bx2), min(y_lim, by2 + 0.06), yaw2 + np.deg2rad(28.0), 22, 65.5, 0.020, 0.00, 170),
+                (tl0 - ux3 * 0.30 + uy3 * 0.80 + ez * 0.68, min(0.055, bx2), min(y_lim, by2 + 0.06), yaw2 + np.deg2rad(35.0), 22, 65.5, 0.020, 0.00, 170),
+                (tl0 - ux3 * 0.24 + uy3 * 1.02 + ez * 0.72, min(0.055, bx2), min(y_lim, by2 + 0.06), yaw2 + np.deg2rad(42.0), 22, 65.5, 0.020, 0.00, 140),
+            )
+            for wpos, bxt, byt, bwt, n_nom, fz, dm, rw, mt in wps_h2:
+                rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                if not rem_a or t.flash_clamp_detail("L", "neg_y")[1] < 10.0:
+                    break
+                p0 = t.data.site_xpos[t.tcp_site["L"]].copy()
+                bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
+                u = 0.0
+                for si in range(mt):
+                    rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                    if not rem_a:
+                        break
+                    _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                    f_m = max(f_rf, 0.92 * f_ri)
+                    _, fnr_now, _ = t.tank_press_contact("R")
+                    if t._wb_tilt_deg_step > 1.55 or fnr_now > 41.0 or float(t._last_press_top_fn) > 39.0:
+                        vs = -0.22
+                    elif f_m <= 34.0:
+                        vs = 0.42
+                    elif f_m <= fz:
+                        vs = 0.42 * (fz - f_m) / max(fz - 34.0, 1.0)
+                    else:
+                        vs = max(-0.22, -0.045 * (f_m - fz))
+                    u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
+                    t.set_base_se2(
+                        bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u
+                    )
+                    qls, _ = safe.solve_ik_current_se2(
+                        "L", p0 + (wpos - p0) * u, rot_pull if rw > 0 else None, q_l, iters=28, rot_weight=rw
+                    )
+                    q_l = q_l + np.clip(qls - q_l, -dm, dm)
+                    _press_r2(36.0, 30.0, track=False)
+                    qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=295.0, hi=325.0)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", qg_l, slam_guard=False)
+                    t.step(10)
+                    if si % 3 == 0:
+                        self._snap()
+                    if t.flash_clamp_detail("L", "neg_y")[1] < 10.0 or u >= 0.999:
+                        break
+
+            def _reg_carry_warm(qg: float) -> float:
+                return safe.reg_gripper_force_v2(
+                    "L", "neg_y", qg, lo=315.0, hi=365.0, hard_hi=390.0
+                )
+
+            pr_now = t.data.site_xpos[t.tcp_site["R"]].copy()
+            rot_r_cur = self._rot_press_at(float(t.base_yaw()))
+            q_r_up, _ = safe.solve_ik_current_se2(
+                "R", pr_now + np.array([0.0, 0.0, 0.24]), rot_r_cur, q_r, iters=55, rot_weight=0.06
+            )
+            qr0 = q_r.copy()
+            ns_ru = max(8, int(np.ceil(float(np.max(np.abs(q_r_up - qr0))) / 0.065)))
+            for k in range(1, ns_ru + 1):
+                q_r = qr0 + (q_r_up - qr0) * _q5(k / float(ns_ru))
+                qg_l = _reg_carry_warm(qg_l)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            t.set_active_front_press(None, None)
+
+            bxc, byc = t.base_xy()
+            bwc = float(t.base_yaw())
+            cc, sc = float(np.cos(bwc)), float(np.sin(bwc))
+            p_r_hi = np.array(
+                [bxc + cc * 0.24 + sc * 0.34, byc + sc * 0.24 - cc * 0.34, 1.48], dtype=np.float64
+            )
+            q_r_hi, _ = safe.solve_ik_current_se2(
+                "R", p_r_hi, rot_r_cur, q_r, iters=65, rot_weight=0.06
+            )
+            qr_s = q_r.copy()
+            ns_c = max(7, int(np.ceil(float(np.max(np.abs(q_r_hi - qr_s))) / 0.068)))
+            for k in range(1, ns_c + 1):
+                q_r = qr_s + (q_r_hi - qr_s) * _q5(k / float(ns_c))
+                qg_l = _reg_carry_warm(qg_l)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+            hold_q = {"L": q_l.copy(), "R": q_r.copy()}
+
+            def _nav_cb_warm() -> None:
+                nonlocal qg_l
+                qg_l = _reg_carry_warm(qg_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+
+            safe.nav_se2_segment(
+                -0.22,
+                float(t.base_xy()[1]),
+                float(t.base_yaw()),
+                speed_mps=1.60,
+                yaw_rps=2.00,
+                max_acc_mps2=2.80,
+                hold_arm_q=hold_q,
+                on_step_fn=_nav_cb_warm,
+                record_every=3,
+            )
+            safe.nav_se2_segment(
+                -0.12,
+                y_lim,
+                float(np.deg2rad(58.0)),
+                speed_mps=1.75,
+                yaw_rps=2.20,
+                max_acc_mps2=3.00,
+                hold_arm_q=hold_q,
+                on_step_fn=_nav_cb_warm,
+                record_every=3,
+            )
+            if t.flash_clamp_detail("L", "neg_y")[1] >= 15.0:
+                t.mark_conveyor_release_clamp("L", "neg_y")
+
+            p_belt = np.array([0.12, 0.98, 1.24], dtype=np.float64)
+            q_drop, _ = safe.solve_ik_current_se2("L", p_belt, None, q_l, iters=75, rot_weight=0.0)
+            qd0 = q_l.copy()
+            n_dr = max(6, int(np.ceil(float(np.max(np.abs(q_drop - qd0))) / 0.085)))
+            for k in range(1, n_dr + 1):
+                q_l = qd0 + (q_drop - qd0) * _q5(k / float(n_dr))
+                qg_l = _reg_carry_warm(qg_l)
+                t.set_arm("L", q_l)
+                t.set_arm("R", q_r)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+                if t.flash_clamp_detail("L", "neg_y")[1] >= 15.0:
+                    t.mark_conveyor_release_clamp("L", "neg_y")
+            _, fn_d, _, _ = t.flash_clamp_detail("L", "neg_y")
+            carry_ok = bool(t.mark_conveyor_release_clamp("L", "neg_y")) or bool(
+                t.metrics.carry_clamped_neg_y
+            )
+            safe.ramp_gripper("L", float(t.finger_open), steps=4, substeps=8)
+            p_up = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([0.0, -0.06, 0.26])
+            q_up, _ = safe.solve_ik_current_se2("L", p_up, None, q_l, iters=55, rot_weight=0.0)
+            q_rel0 = t.data.qpos[t.arm_qadr["L"]].copy()
+            for k in range(1, 11):
+                t.set_arm("L", q_rel0 + (q_up - q_rel0) * _q5(k / 10.0))
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            for k in range(140):
+                t.step(10)
+                if k % 4 == 0:
+                    self._snap()
+                if (
+                    t.metrics.conveyor_deposited_neg_y
+                    and t.metrics.conveyor_travel_neg_y_m >= 0.24
+                    and k >= 6
+                ):
+                    break
+        else:
+            # Cooled: horizontal west slide (tk_x -> 0.94) -> 4a unzip col 16..9 -> 4b col-10 re-bite -> steep +Z Clip 3 & 2 -> axial-retract belt drop
+            q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+            q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+            pr_up = p_h.copy()
+            pr_up[2] = 1.52
+            qr_up, _ = safe.solve_ik_current_se2(
+                "R", pr_up, rot_pr2, q_r, iters=65, rot_weight=0.05
+            )
+            qr0 = q_r.copy()
+            ns_ru = max(10, int(np.ceil(float(np.max(np.abs(qr_up - qr0))) / 0.055)))
+            for k in range(1, ns_ru + 1):
+                q_r = qr0 + (qr_up - qr0) * _q5(k / float(ns_ru))
+                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=300.0, hi=326.0)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            t.set_active_front_press(None, None)
+
+            bxs0, bys0 = float(t.base_xy()[0]), float(t.base_xy()[1])
+            for k in range(1, 75):
+                if float(t.data.xpos[t.tank_body][0]) <= 0.94:
+                    break
+                _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                if max(f_rf, f_ri) > 54.0:
+                    break
+                t.set_base_se2(bxs0 - 0.008 * k, max(-0.08, bys0 - 0.0015 * k), yaw2)
+                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=300.0, hi=326.0)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+            bx_now, by_now = float(t.base_xy()[0]), float(t.base_xy()[1])
+            p_tgt_est = self._press_target_world("neg_y", yaw2, loc_off=(0.14, -0.02))
+            bx_w = float(np.clip(float(p_tgt_est[0]) - 0.68, -0.32, +0.02))
+            by_w = float(np.clip(float(p_tgt_est[1]) + 0.14, -0.10, +0.16))
+            tl_hold = t.data.site_xpos[t.tcp_site["L"]].copy()
+            for k in range(1, 29):
+                u = _q5(k / 28.0)
+                t.set_base_se2(bx_now + (bx_w - bx_now) * u, by_now + (by_w - by_now) * u, yaw2)
+                qls, _ = safe.solve_ik_current_se2(
+                    "L", tl_hold, rot_l, q_l, iters=45, rot_weight=0.14
+                )
+                q_l = q_l + np.clip(qls - q_l, -0.055, 0.055)
+                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=300.0, hi=326.0)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+            t.set_active_front_press("R", "neg_y")
+            p_tgt_new = self._press_target_world("neg_y", yaw2, loc_off=(0.14, -0.02))
+            q_rh_new, _ = safe.solve_ik_current_se2(
+                "R", p_tgt_new + [0, 0, 0.24], rot_pr2, t.ergo_seed["R"], iters=90, rot_weight=0.08
+            )
+            q_rp_new, _ = safe.solve_ik_current_se2(
+                "R", p_tgt_new + [0, 0, 0.085], rot_pr2, q_rh_new, iters=90, rot_weight=0.08
+            )
+            for qt_r in (q_rh_new, q_rp_new):
+                qr0 = q_r.copy()
+                ns_r = max(12, int(np.ceil(float(np.max(np.abs(qt_r - qr0))) / 0.042)))
+                for k in range(1, ns_r + 1):
+                    q_r = qr0 + (qt_r - qr0) * _q5(k / float(ns_r))
+                    qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=300.0, hi=326.0)
+                    t.set_arm("R", q_r)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", qg_l, slam_guard=False)
+                    t.step(10)
+                    if k % 3 == 0:
+                        self._snap()
+            p_h = t.data.site_xpos[t.tcp_site["R"]].copy()
+            for k in range(110):
+                _, fnr, _ = t.tank_press_contact("R")
+                wb, *_ = t.whole_body_tank_contacts()
+                if fnr >= 35.0 or wb >= 38.0:
+                    break
+                dh = safe.min_hand_tank_distance("R")
+                p_h[2] = max(
+                    float(p_h[2]) - (0.0008 if fnr > 1.0 else (0.0028 if dh > 0.024 else 0.0009)),
+                    0.98,
+                )
+                q_s, _ = safe.solve_ik_current_se2(
+                    "R", p_h, rot_pr2, q_r, iters=30, rot_weight=0.08
+                )
+                q_r = q_r + np.clip(q_s - q_r, -0.025, 0.025)
+                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=300.0, hi=326.0)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(8)
+                if k % 4 == 0:
+                    self._snap()
+            p_h_anchor = p_h[:2].copy()
+
+            # 4a) Unzip col 16..9
+            tl0 = t.data.site_xpos[t.tcp_site["L"]].copy()
+            p0 = tl0.copy()
+            wpos0 = tl0 + np.array([-0.06, 0.02, 0.36])
+            u = 0.0
+            for si in range(120):
+                rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                if not rem_a or max(rem_a) <= 8:
+                    break
+                _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                f_m = max(f_rf, 0.92 * f_ri)
+                _, fnr_now, _ = t.tank_press_contact("R")
+                if t._wb_tilt_deg_step > 2.0 or fnr_now > 45.0:
+                    vs = -0.18
+                elif f_m <= 36.0:
+                    vs = 0.45
+                elif f_m <= 66.0:
+                    vs = 0.45 * (66.0 - f_m) / 30.0
+                else:
+                    vs = -0.18
+                u = float(np.clip(u + vs / 22.0, 0.0, 1.0))
+                qls, _ = safe.solve_ik_current_se2(
+                    "L", p0 + (wpos0 - p0) * u, rot_l, q_l, iters=28, rot_weight=0.14
+                )
+                q_l = q_l + np.clip(qls - q_l, -0.020, 0.020)
+                _press_r2(42.0, 36.0, track=True)
+                qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=298.0, hi=326.0)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if si % 3 == 0:
+                    self._snap()
+
+            # 4b) Re-bite col 10 and steep +Z peel through Clips 3 & 2
+            safe.ramp_gripper("L", float(t.finger_open), steps=3, substeps=8)
+            p_l_clr = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([-0.04, 0.04, 0.16])
+            q_l_clr, _ = safe.solve_ik_current_se2("L", p_l_clr, None, q_l, iters=60, rot_weight=0.0)
+            ql0 = q_l.copy()
+            for k in range(1, 9):
+                q_l = ql0 + (q_l_clr - ql0) * _q5(k / 8.0)
+                _press_r2(38.0, 32.0, track=True)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+            vn2 = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+            q3, q5, _ = vn2[3, 10], vn2[5, 10], vn2[6, 10]
+            z_lb2 = np.array([+0.68, -0.68, -0.22], dtype=np.float64)
+            z_lb2 /= float(np.linalg.norm(z_lb2))
+            rot_l2 = tool_rot(z_lb2, (0.0, 0.0, 1.0))
+            p_b2 = 0.55 * q3 + 0.45 * q5 + z_lb2 * 0.008
+            p_b2[2] = max(float(p_b2[2]), 0.945)
+            p_p2 = p_b2 - z_lb2 * 0.12
+            p_p2[2] = max(float(p_p2[2]), 0.985)
+            p_h2 = p_p2 + np.array([0.0, 0.0, 0.15])
+            bx_cur = float(t.base_xy()[0])
+            bx_rb = min(+0.055, bx_cur + 0.12)
+            for k in range(1, 9):
+                t.set_base_se2(bx_cur + (bx_rb - bx_cur) * _q5(k / 8.0), y_lim, yaw2)
+                _press_r2(38.0, 32.0, track=True)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            q_h2, _ = safe.solve_ik_current_se2("L", p_h2, rot_l2, q_l, iters=90, rot_weight=0.12)
+            q_p2, _ = safe.solve_ik_current_se2("L", p_p2, rot_l2, q_h2, iters=90, rot_weight=0.28)
+            q_b2, _ = safe.solve_ik_current_se2("L", p_b2, rot_l2, q_p2, iters=90, rot_weight=0.32)
+            for qt, dm in ((q_h2, 0.045), (q_p2, 0.040), (q_b2, 0.028)):
+                qs = q_l.copy()
+                ns = max(10, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+                for k in range(1, ns + 1):
+                    q_l = qs + (qt - qs) * _q5(k / float(ns))
+                    _press_r2(38.0, 32.0, track=True)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                    t.step(10)
+                    if k % 3 == 0:
+                        self._snap()
+            qg_l, *_ = safe.close_gripper_force_capped(
+                "L",
+                "neg_y",
+                target_fn=298.0,
+                max_fn=324.0,
+                q_arm=q_l,
+                press_cb=lambda: _press_r2(38.0, 32.0, track=True),
+                record_every=3,
+            )
+            q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+            vn3 = t.flex_vertices_world("neg_y").reshape(nv, nu, 3)
+            c8 = vn3[0, 8].copy()
+            c0 = vn3[0, 0].copy()
+            wps_c = (
+                (np.array([c8[0], c8[1] + 0.04, 1.56]), min(0.055, bx_rb), y_lim, yaw2 + np.deg2rad(10.0), 22, 71.0, 0.020, 180),
+                (np.array([c8[0] + 0.14, c8[1] + 0.06, 1.66]), min(0.055, bx_rb), y_lim, yaw2 + np.deg2rad(18.0), 22, 71.0, 0.020, 180),
+                (np.array([min(0.92, c0[0]), c0[1] + 0.12, 1.68]), min(0.055, bx_rb), y_lim, yaw2 + np.deg2rad(28.0), 22, 70.5, 0.020, 170),
+                (np.array([min(0.88, c0[0]), c0[1] + 0.28, 1.68]), min(0.055, bx_rb), y_lim, yaw2 + np.deg2rad(38.0), 22, 70.5, 0.020, 170),
+            )
+            for wpos, bxt, byt, bwt, n_nom, fz, dm, mt in wps_c:
+                rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                if not rem_a or t.flash_clamp_detail("L", "neg_y")[1] < 10.0:
+                    break
+                p0 = t.data.site_xpos[t.tcp_site["L"]].copy()
+                bxs, bys, bws = float(t.base_xy()[0]), float(t.base_xy()[1]), float(t.base_yaw())
+                u = 0.0
+                for si in range(mt):
+                    rem_a = [i for i, eq in enumerate(t.seam_eqs["neg_y"]) if t.data.eq_active[eq]]
+                    if not rem_a:
+                        break
+                    _, _, f_rf, f_ri = self._ext_wrist_forces("L")
+                    f_m = max(f_rf, 0.92 * f_ri)
+                    _, fnr_now, _ = t.tank_press_contact("R")
+                    if t._wb_tilt_deg_step > 2.25 or fnr_now > 46.0 or float(t._last_press_top_fn) > 46.0:
+                        vs = -0.18
+                    elif f_m <= 36.0:
+                        vs = 0.45
+                    elif f_m <= fz:
+                        vs = 0.45 * (fz - f_m) / max(fz - 36.0, 1.0)
+                    else:
+                        vs = max(-0.18, -0.045 * (f_m - fz))
+                    u = float(np.clip(u + vs / float(n_nom), 0.0, 1.0))
+                    t.set_base_se2(
+                        bxs + (bxt - bxs) * u, bys + (byt - bys) * u, bws + (bwt - bws) * u
+                    )
+                    qls, _ = safe.solve_ik_current_se2(
+                        "L", p0 + (wpos - p0) * u, None, q_l, iters=28, rot_weight=0.0
+                    )
+                    q_l = q_l + np.clip(qls - q_l, -dm, dm)
+                    _press_r2(44.0, 39.0, track=True)
+                    qg_l = self._reg_grip_v2("L", "neg_y", qg_l, lo=298.0, hi=326.0)
+                    t.set_arm("L", q_l)
+                    t.set_gripper("L", qg_l, slam_guard=False)
+                    t.step(10)
+                    if si % 3 == 0:
+                        self._snap()
+                    if t.flash_clamp_detail("L", "neg_y")[1] < 10.0 or u >= 0.999:
+                        break
+
+            def _reg_carry_cooled(qg: float) -> float:
+                return self._reg_grip_v2("L", "neg_y", qg, lo=298.0, hi=330.0)
+
+            pr_now = t.data.site_xpos[t.tcp_site["R"]].copy()
+            pl_now = t.data.site_xpos[t.tcp_site["L"]].copy()
+            rot_r_cur = self._rot_press_at(float(t.base_yaw()))
+            q_r_up, _ = safe.solve_ik_current_se2(
+                "R", pr_now + [0, 0, 0.28], rot_r_cur, q_r, iters=55, rot_weight=0.06
+            )
+            p_l_up = np.array([pl_now[0] - 0.14, pl_now[1] + 0.16, 1.62], dtype=np.float64)
+            q_l_up, _ = safe.solve_ik_current_se2("L", p_l_up, None, q_l, iters=65, rot_weight=0.0)
+            qr0, ql0 = q_r.copy(), q_l.copy()
+            ns_ru = max(
+                12,
+                int(
+                    np.ceil(
+                        max(float(np.max(np.abs(q_r_up - qr0))), float(np.max(np.abs(q_l_up - ql0))))
+                        / 0.052
+                    )
+                ),
+            )
+            for k in range(1, ns_ru + 1):
+                w = _q5(k / float(ns_ru))
+                q_r = qr0 + (q_r_up - qr0) * w
+                q_l = ql0 + (q_l_up - ql0) * w
+                qg_l = _reg_carry_cooled(qg_l)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            t.set_active_front_press(None, None)
+
+            bxc, byc = t.base_xy()
+            bwc = float(t.base_yaw())
+            cc, sc = float(np.cos(bwc)), float(np.sin(bwc))
+            p_r_hi = np.array(
+                [bxc + cc * 0.24 + sc * 0.34, byc + sc * 0.24 - cc * 0.34, 1.48], dtype=np.float64
+            )
+            q_r_hi, _ = safe.solve_ik_current_se2(
+                "R", p_r_hi, rot_r_cur, q_r, iters=65, rot_weight=0.06
+            )
+            qr_s = q_r.copy()
+            ns_c = max(7, int(np.ceil(float(np.max(np.abs(q_r_hi - qr_s))) / 0.068)))
+            for k in range(1, ns_c + 1):
+                q_r = qr_s + (q_r_hi - qr_s) * _q5(k / float(ns_c))
+                qg_l = _reg_carry_cooled(qg_l)
+                t.set_arm("R", q_r)
+                t.set_arm("L", q_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+
+            hold_q = {"L": q_l.copy(), "R": q_r.copy()}
+
+            def _nav_cb_cooled() -> None:
+                nonlocal qg_l
+                qg_l = _reg_carry_cooled(qg_l)
+                t.set_gripper("L", qg_l, slam_guard=False)
+
+            safe.nav_se2_segment(
+                -0.22,
+                float(t.base_xy()[1]),
+                float(t.base_yaw()),
+                speed_mps=1.60,
+                yaw_rps=2.00,
+                max_acc_mps2=2.80,
+                hold_arm_q=hold_q,
+                on_step_fn=_nav_cb_cooled,
+                record_every=3,
+            )
+            safe.nav_se2_segment(
+                -0.06,
+                y_lim,
+                float(np.deg2rad(82.0)),
+                speed_mps=1.75,
+                yaw_rps=2.20,
+                max_acc_mps2=3.00,
+                hold_arm_q=hold_q,
+                on_step_fn=_nav_cb_cooled,
+                record_every=3,
+            )
+            if t.flash_clamp_detail("L", "neg_y")[1] >= 15.0:
+                t.mark_conveyor_release_clamp("L", "neg_y")
+            p_belt = np.array([-0.02, 1.04, 1.08], dtype=np.float64)
+            q_drop, _ = safe.solve_ik_current_se2("L", p_belt, None, q_l, iters=80, rot_weight=0.0)
+            qd0 = q_l.copy()
+            n_dr = max(14, int(np.ceil(float(np.max(np.abs(q_drop - qd0))) / 0.042)))
+            for k in range(1, n_dr + 1):
+                q_l = qd0 + (q_drop - qd0) * _q5(k / float(n_dr))
+                qg_l = _reg_carry_cooled(qg_l)
+                t.set_arm("L", q_l)
+                t.set_arm("R", q_r)
+                t.set_gripper("L", qg_l, slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+                if t.flash_clamp_detail("L", "neg_y")[1] >= 15.0:
+                    t.mark_conveyor_release_clamp("L", "neg_y")
+            _, fn_d, _, _ = t.flash_clamp_detail("L", "neg_y")
+            carry_ok = bool(t.mark_conveyor_release_clamp("L", "neg_y")) or bool(
+                t.metrics.carry_clamped_neg_y
+            )
+            safe.ramp_gripper("L", float(t.finger_open), steps=4, substeps=8)
+            for _ in range(8):
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+            z_tcp = t.data.site_xmat[t.tcp_site["L"]].reshape(3, 3)[:, 2].copy()
+            p_back = t.data.site_xpos[t.tcp_site["L"]].copy() - z_tcp * 0.24 + np.array([0.0, -0.06, 0.06])
+            q_back, _ = safe.solve_ik_current_se2("L", p_back, None, q_l, iters=65, rot_weight=0.0)
+            q_rel0 = t.data.qpos[t.arm_qadr["L"]].copy()
+            ns_bk = max(14, int(np.ceil(float(np.max(np.abs(q_back - q_rel0))) / 0.040)))
+            for k in range(1, ns_bk + 1):
+                q_l = q_rel0 + (q_back - q_rel0) * _q5(k / float(ns_bk))
+                t.set_arm("L", q_l)
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            p_up = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([0.0, -0.06, 0.26])
+            q_up, _ = safe.solve_ik_current_se2("L", p_up, None, q_l, iters=55, rot_weight=0.0)
+            q_rel1 = t.data.qpos[t.arm_qadr["L"]].copy()
+            for k in range(1, 13):
+                t.set_arm("L", q_rel1 + (q_up - q_rel1) * _q5(k / 12.0))
+                t.set_gripper("L", float(t.finger_open), slam_guard=False)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+            for k in range(160):
+                t.step(10)
+                if k % 4 == 0:
+                    self._snap()
+                if (
+                    t.metrics.conveyor_deposited_neg_y
+                    and t.metrics.conveyor_travel_neg_y_m >= 0.26
+                    and k >= 6
+                ):
+                    break
+
+        self._lift_tuck_high_v2()
+        safe.nav_se2_segment(
+            -0.22, -0.06, 0.0, speed_mps=1.2, yaw_rps=1.6, max_acc_mps2=2.2, record_every=3
+        )
+        return {
+            "broken": int(t.metrics.broken_neg_y),
+            "clips": int(t.metrics.clips_broken),
+            "ear": int(t.metrics.ear_broken_seam),
+            "carry": bool(carry_ok),
+            "before_open_fn": round(float(fn_d), 1),
+            "dep": bool(t.metrics.conveyor_deposited_neg_y),
+            "travel_m": round(float(t.metrics.conveyor_travel_neg_y_m), 3),
+        }
+
+    def _slide_clean_tank_to_exit_inplace(self) -> dict:
+        """Geometry-aware gentle -Y exit nudge for LPG-300 tank after in_place deflashing."""
+        t = self.task
+        safe = self.safe
+
+        def _q5(s: float) -> float:
+            return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+
+        txy = t.data.xpos[t.tank_body][:2].copy()
+        tz = float(t.layout["table_height"])
+        y_exit0 = float(txy[1])
+        px = float(np.clip(float(txy[0]) - 0.25, 0.74, 0.94))
+        _, yw_n = safe.env.wall_y_at_x(px, half_band=0.06)
+        bx_e = float(np.clip(px - 0.62, -0.22, -0.02))
+        by_e = float(np.clip(yw_n - 0.16, -0.22, 0.16))
+        safe.nav_se2_segment(
+            bx_e, by_e, float(np.deg2rad(-6.0)),
+            speed_mps=1.4, yaw_rps=2.0, max_acc_mps2=3.5, record_every=3,
+        )
+        safe.ramp_gripper("L", float(t.idle_spin_opening), steps=2, substeps=6)
+        rot_ex = tool_rot((0.12, -0.99, 0.0), (0.0, 0.0, 1.0))
+        p_st = np.array([px, yw_n + 0.13, tz + 0.165], dtype=np.float64)
+        p_pre = p_st + np.array([0.0, 0.05, 0.26], dtype=np.float64)
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        q_pr, _ = safe.solve_ik_current_se2(
+            "L", p_pre, rot_ex, t.ergo_seed["L"], iters=65, rot_weight=0.25
+        )
+        q_n0, _ = safe.solve_ik_current_se2("L", p_st, rot_ex, q_pr, iters=65, rot_weight=0.25)
+        for qt, dm_e in ((q_pr, 0.050), (q_n0, 0.042)):
+            q0 = q_l.copy()
+            n_st = max(10, int(np.ceil(float(np.max(np.abs(qt - q0))) / dm_e)))
+            for k in range(1, n_st + 1):
+                q_l = q0 + (qt - q0) * _q5(k / float(n_st))
+                t.set_arm("L", q_l)
+                t.set_arm("R", q_r)
+                t.step(10)
+                if k % 3 == 0:
+                    self._snap()
+                if t.whole_body_tank_contacts()[0] > 3.0:
+                    break
+        p_c = t.data.site_xpos[t.tcp_site["L"]].copy()
+        p_c[2] = tz + 0.155
+        for k in range(32):
+            wb_e, *_ = t.whole_body_tank_contacts()
+            if (
+                float(t.data.xpos[t.tank_body][1]) <= y_exit0 - 0.035
+                or t._wb_soft_top_step
+                or t._wb_table_fn_step > 0.5
+            ):
+                break
+            if wb_e > 26.0:
+                sd = 0.0
+            elif wb_e >= 2.0:
+                sd = 0.0028
+            else:
+                dh_e = safe.min_hand_tank_distance("L")
+                sd = 0.0065 if dh_e > 0.040 else 0.0020
+            p_c[1] -= sd
+            qs_e, _ = safe.solve_ik_current_se2("L", p_c, rot_ex, q_l, iters=28, rot_weight=0.25)
+            q_l = q_l + np.clip(qs_e - q_l, -0.028, 0.028)
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.step(10)
+            if k % 3 == 0:
+                self._snap()
+        p_lift = t.data.site_xpos[t.tcp_site["L"]].copy() + np.array([-0.04, +0.10, +0.24], dtype=np.float64)
+        q_lf, _ = safe.solve_ik_current_se2("L", p_lift, rot_ex, q_l, iters=45, rot_weight=0.15)
+        q0 = q_l.copy()
+        n_lf = max(10, int(np.ceil(float(np.max(np.abs(q_lf - q0))) / 0.045)))
+        for k in range(1, n_lf + 1):
+            q_l = q0 + (q_lf - q0) * _q5(k / float(n_lf))
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.step(10)
+            if k % 3 == 0:
+                self._snap()
+        for _ in range(4):
+            t.step()
+            self._snap()
+        return {"final_exit_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist()}
+
     # ------------------------------------------------- full 5-stage factory run
     def run(
         self,
@@ -5651,6 +6988,9 @@ class BimanualDeformableDeflashDemo:
             for _ in range(4):
                 self._snap()
 
+            # Live 1D Control Barrier Function (CBF) during the 2.05 s chute slide:
+            # Preserves exact 2.79 s nominal arrival at (1.08, -1.22, 104 deg), while yielding
+            # south in real time whenever a low-friction sliding flash approaches within 24 cm!
             if task.is_lpg300 and task.has_neg_y_ear:
                 nav_path = (
                     (0.0, -0.16, -0.14, 0.0),
@@ -5678,15 +7018,30 @@ class BimanualDeformableDeflashDemo:
 
             def _rec_slide_nav(idx: int) -> None:
                 nx, ny, nw = _interp_nav(float(task.data.time))
+                if task.is_lpg300 and task.has_neg_y_ear and nx > 0.25:
+                    y_fl_live = float(np.min(task.flex_vertices_world("neg_y")[:, 1]))
+                    if y_fl_live < -0.99:
+                        ny = float(np.clip(min(ny, y_fl_live - 0.28), -1.65, ny))
                 task.set_base_se2(nx, ny, nw)
                 if idx % 2 == 0:
                     self._snap()
 
             p0_slide = task.wait_for_tank_slide_down(max_time_s=4.5, on_step=_rec_slide_nav)
             if task.is_lpg300 and task.has_neg_y_ear:
-                self.safe.nav_se2_segment(
-                    1.08, -1.22, float(np.deg2rad(104.0)), speed_mps=1.4, yaw_rps=2.0, max_acc_mps2=4.5, record_every=3
-                )
+                p_tk0 = TankPoseSE2.from_task(task)
+                vn_s0 = task.flex_vertices_world("neg_y")
+                y_flash_min = float(np.min(vn_s0[:, 1]))
+                if abs(p_tk0.y - NOMINAL_PHASE1_POSE.y) < 0.04 and y_flash_min >= -0.995:
+                    self.safe.nav_se2_segment(
+                        1.08, -1.22, float(np.deg2rad(104.0)), speed_mps=1.4, yaw_rps=2.0, max_acc_mps2=4.5, record_every=3
+                    )
+                else:
+                    by_safe = float(np.clip(min(-1.22, y_flash_min - 0.26), -1.65, -1.22))
+                    bx_app = float(np.clip(1.08 + (p_tk0.x - NOMINAL_PHASE1_POSE.x), 0.55, 1.26))
+                    bw_app = float(np.deg2rad(np.clip(104.0 + 0.4 * (p_tk0.yaw_deg - NOMINAL_PHASE1_POSE.yaw_deg), 92.0, 118.0)))
+                    self.safe.nav_se2_segment(
+                        bx_app, by_safe, bw_app, speed_mps=1.50, yaw_rps=2.1, max_acc_mps2=4.5, record_every=3
+                    )
             else:
                 self.safe.nav_se2_segment(
                     1.12, -1.20, float(np.deg2rad(108.0)), speed_mps=1.1, max_acc_mps2=4.0, record_every=3
@@ -5706,16 +7061,154 @@ class BimanualDeformableDeflashDemo:
             stage_times_s["phase1_neg_y"] = round(float(task.data.time) - t_mark, 2)
             print(f"[phase 1 neg_y (south)] {p1}", flush=True)
 
-            # Phase 2: Single west-corridor CCW spin (+1..+2 -> +56..+64 deg -> rel_yaw_delta >= 180 deg, pos_y exposed!)
+            # Phase 2 (Gate 1): Closed-loop SE(2) funnel into PHASE3_PREIMAGE (1 stroke nominal; auto-recovers west drift & high friction).
             t_mark = float(task.data.time)
             if task.is_lpg300:
-                p2_south_lpg = self.safe.spin_tank_ccw_lpg300(
-                    target_yaw_deg=57.5, west_only=True, record_every=3
-                )
-                spin_strokes = int(p2_south_lpg["strokes"])
+                strokes_p2 = 0
+                for k_p2 in range(3):
+                    p_cur_tk = TankPoseSE2.from_task(task)
+                    plan_p2 = plan_funnel_stroke(
+                        p_cur_tk,
+                        PHASE3_PREIMAGE,
+                        self.bounds,
+                        thermal_state=thermal_state,
+                        adhesion_level=str(task.cfg.adhesion_level),
+                        stroke_index=k_p2,
+                    )
+                    if plan_p2 is None or plan_p2.mode != "normal_push":
+                        break
+                    strokes_p2 += 1
+                    # Use full 3D tank_rotmat() for p_hit so nominal Phase 2 matches bit-for-bit (zero top=4 drift).
+                    R_tk_p2 = task.tank_rotmat()
+                    p_hit_3d = (task.data.xpos[task.tank_body] + R_tk_p2 @ np.array([-0.235, plan_p2.y_loc, 0.144]))[:2]
+                    is_adh_p2 = str(task.cfg.adhesion_level).lower() != "off"
+                    if plan_p2.stop_axis == "yaw_ccw":
+                        bx_p2 = float(np.clip(float(p_hit_3d[0]) - (0.68 if is_adh_p2 else 0.62), -0.26, -0.02))
+                        by_p2 = float(np.clip(float(p_hit_3d[1]) + 0.18, -0.70, 0.12))
+                        bx_bnds = (-0.26, -0.02)
+                        by_bnds = (-0.50, 0.14) if p_cur_tk.y > -0.36 else (-0.72, 0.14)
+                        sfn_p2 = lambda sv=plan_p2.stop_value: float(np.rad2deg(task.tank_yaw())) >= sv
+                    elif plan_p2.stop_axis == "yaw_cw":
+                        bx_p2, by_p2 = plan_p2.bx, plan_p2.by
+                        bx_bnds, by_bnds = plan_p2.base_x_bounds, plan_p2.base_y_bounds
+                        sfn_p2 = lambda sv=plan_p2.stop_value: float(np.rad2deg(task.tank_yaw())) <= sv
+                    else:
+                        bx_p2 = float(np.clip(float(p_hit_3d[0]) - 0.64, -0.28, -0.02))
+                        by_p2 = float(np.clip(float(p_hit_3d[1]) + 0.16, -0.60, 0.12))
+                        bx_bnds, by_bnds = plan_p2.base_x_bounds, plan_p2.base_y_bounds
+                        sfn_p2 = lambda sv=plan_p2.stop_value: float(task.data.xpos[task.tank_body][0]) >= sv
+                    self.safe._lpg300_sidewall_stroke(
+                        plan_p2.arm,
+                        bx_p2,
+                        by_p2,
+                        plan_p2.bw,
+                        p_hit_3d,
+                        plan_p2.push_or_drag_dir_xy,
+                        z_world=plan_p2.z_world,
+                        max_steps=plan_p2.max_steps,
+                        step_m_fast=0.0065,
+                        step_m_med=0.0058,
+                        wb_hi=31.5,
+                        wb_lo=23.0,
+                        base_follow_xy=(0.65, 0.70),
+                        base_x_bounds=bx_bnds,
+                        base_y_bounds=by_bnds,
+                        stop_fn=sfn_p2,
+                        record_every=3,
+                    )
+                cur_d = float(np.rad2deg(task.tank_yaw()))
+                p2_south_lpg = {
+                    "strokes": strokes_p2,
+                    "final_yaw_deg": round(cur_d, 2),
+                    "yaw_err_deg": round(float(((PHASE3_PREIMAGE.yaw_target_deg - cur_d + 180.0) % 360.0) - 180.0), 2),
+                    "final_tank_xy": np.round(task.data.xpos[task.tank_body][:2], 3).tolist(),
+                    "broken_after": int(task.metrics.broken_neg_y + task.metrics.broken_pos_y),
+                }
+                spin_strokes = strokes_p2
             else:
                 p2_south_lpg = None
                 spin_strokes = self._spin_lpg300_ccw_to_88(target_yaw_deg=84.0, from_south=True)
+        elif from_chute and task.is_lpg300 and task.has_neg_y_ear:
+            # LPG-300 in_place strategy (west station only): S0 slide -> S1 +57 deg -> P1 pos_y -> P2 in-place CCW -> P3 neg_y -> S4 exit
+            task.data.qpos[task.base_qadr[0]] = -0.16
+            task.data.qpos[task.base_qadr[1]] = -0.14
+            task.set_base_se2(-0.16, -0.14, 0.0)
+            mujoco.mj_forward(task.model, task.data)
+            for _ in range(6):
+                self._snap()
+
+            def _rec_slide_ip(idx: int) -> None:
+                if idx % 2 == 0:
+                    self._snap()
+
+            p0_slide = task.wait_for_tank_slide_down(max_time_s=4.5, on_step=_rec_slide_ip)
+            stage_times_s["stage0_slide"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[stage 0 chute slide (in_place)] {p0_slide}", flush=True)
+
+            # Stage 1: Single R sidewall CCW stroke to ~+57.5 deg to expose pos_y on west station
+            t_mark = float(task.data.time)
+            R_tk = task.tank_rotmat()
+            p_hit_s1 = (task.data.xpos[task.tank_body] + R_tk @ np.array([-0.235, -0.17, 0.152]))[:2]
+            d_push_s1 = np.array([0.94, 0.34], dtype=np.float64)
+            d_push_s1 /= float(np.linalg.norm(d_push_s1))
+            bw_s1 = float(np.deg2rad(+22.0))
+            bx_s1 = float(np.clip(float(p_hit_s1[0]) - 0.62, -0.26, +0.04))
+            by_s1 = float(np.clip(float(p_hit_s1[1]) + 0.18, -0.44, 0.12))
+            self.safe._lpg300_sidewall_stroke(
+                "R",
+                bx_s1,
+                by_s1,
+                bw_s1,
+                p_hit_s1,
+                d_push_s1,
+                z_world=float(task.layout["table_height"]) + 0.154,
+                max_steps=210,
+                step_m_fast=0.0072,
+                step_m_med=0.0064,
+                wb_hi=33.0,
+                wb_lo=24.0,
+                base_follow_xy=(0.75, 0.70),
+                base_x_bounds=(-0.26, +0.04),
+                base_y_bounds=(-0.46, 0.14),
+                stop_fn=lambda: float(np.rad2deg(task.tank_yaw())) >= 57.5,
+                record_every=3,
+            )
+            p0_align = {
+                "strokes": 1,
+                "final_yaw_deg": round(float(np.rad2deg(task.tank_yaw())), 2),
+                "final_tank_xy": np.round(task.data.xpos[task.tank_body][:2], 3).tolist(),
+            }
+            stage_times_s["stage1_align"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[stage 1 align (in_place)] {p0_align}", flush=True)
+            task.episode_yaw0 = task.tank_yaw()
+            task._last_yaw = task.episode_yaw0
+            task._unwrapped_yaw_delta = 0.0
+            task.data.qacc_warmstart[:] = 0.0
+            mujoco.mj_forward(task.model, task.data)
+
+            # Phase 1: Peel pos_y (21/21) + north conveyor drop
+            t_mark = float(task.data.time)
+            p3 = self._peel_pos_y_lpg300(thermal_state=thermal_state)
+            stage_times_s["phase3_pos_y"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[phase 1 pos_y (in_place)] {p3}", flush=True)
+
+            # Phase 2: In-place CCW rotation (+45 deg -> -95..-99 deg) keeping stops untouched
+            t_mark = float(task.data.time)
+            p2 = self.safe.rotate_tank_inplace_lpg300(record_every=3)
+            stage_times_s["phase2_rotate"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[phase 2 rotate (in_place)] {p2}", flush=True)
+
+            # Phase 3: Peel neg_y (33/33 = 8 ear + 25 main + 3 clips) + north conveyor drop
+            t_mark = float(task.data.time)
+            p1 = self._peel_neg_y_v2_west_lpg300(thermal_state=thermal_state)
+            stage_times_s["phase1_neg_y"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[phase 3 neg_y (in_place)] {p1}", flush=True)
+
+            # Stage 4: Gentle -Y exit nudge
+            t_mark = float(task.data.time)
+            p4_exit = self._slide_clean_tank_to_exit_inplace()
+            stage_times_s["stage4_exit"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[stage 4 exit (in_place)] {p4_exit}", flush=True)
         elif from_chute:
             task.data.qpos[task.base_qadr[0]] = -0.16 if task.has_base_yaw else 0.0
             task.data.qpos[task.base_qadr[1]] = -0.14
@@ -5772,93 +7265,94 @@ class BimanualDeformableDeflashDemo:
                     record_every=2,
                 )
 
-        if not use_south_nav:
-            # Phase 1: Peel Side 1 (neg_y) from fixed -X station
-            t_mark = float(task.data.time)
-            if task.is_lpg300 and task.has_neg_y_ear:
-                p1 = self._peel_neg_y_v2_lpg300("in_place", thermal_state=thermal_state)
+        if not (from_chute and task.is_lpg300 and task.has_neg_y_ear and (not use_south_nav)):
+            if not use_south_nav:
+                # Phase 1: Peel Side 1 (neg_y) from fixed -X station
+                t_mark = float(task.data.time)
+                if task.is_lpg300 and task.has_neg_y_ear:
+                    p1 = self._peel_neg_y_v2_lpg300("in_place", thermal_state=thermal_state)
+                else:
+                    p1 = self._peel_side_verified(
+                        flash_side="neg_y",
+                        press_arm="L",
+                        peel_arm="R",
+                        thermal_state=thermal_state,
+                    )
+                stage_times_s["phase1_neg_y"] = round(float(task.data.time) - t_mark, 2)
+                print(f"[phase 1 neg_y] {p1}", flush=True)
+                t_mark = float(task.data.time)
+
+            # Phase 2: Rotate tank CCW to +90 deg
+            yaw_err_p2 = abs(
+                float(
+                    np.rad2deg(
+                        np.arctan2(
+                            np.sin(np.pi / 2.0 - task.tank_yaw()),
+                            np.cos(np.pi / 2.0 - task.tank_yaw()),
+                        )
+                    )
+                )
+            )
+            if use_south_nav and task.is_lpg300 and p2_south_lpg is not None:
+                p2 = p2_south_lpg
+            elif use_south_nav and yaw_err_p2 <= 28.0:
+                p2 = {
+                    "strokes": int(spin_strokes),
+                    "final_yaw_deg": round(float(np.rad2deg(task.tank_yaw())), 2),
+                    "yaw_err_deg": round(yaw_err_p2, 2),
+                    "final_tank_xy": np.round(task.data.xpos[task.tank_body][:2], 3).tolist(),
+                    "broken_after": int(task.metrics.broken),
+                }
+            elif task.is_lpg300 and (not use_south_nav):
+                p2a = self.safe.rotate_tank_in_place(
+                    target_yaw_rad=float(np.deg2rad(-10.0)),
+                    direction=+1,
+                    yaw_tol_deg=12.0,
+                    max_strokes=3,
+                    wall_z_offset=0.145,
+                    record_every=2,
+                )
+                s_extra = self._spin_lpg300_ccw_to_88()
+                y_fin = float(np.rad2deg(task.tank_yaw()))
+                p2 = {
+                    "strokes": int(p2a["strokes"]) + int(s_extra),
+                    "final_yaw_deg": round(y_fin, 2),
+                    "yaw_err_deg": round(abs(90.0 - y_fin), 2),
+                    "final_tank_xy": np.round(task.data.xpos[task.tank_body][:2], 3).tolist(),
+                    "broken_after": int(task.metrics.broken),
+                }
             else:
-                p1 = self._peel_side_verified(
-                    flash_side="neg_y",
+                p2 = self.safe.rotate_tank_in_place(
+                    target_yaw_rad=np.pi / 2.0,
+                    direction=+1,
+                    yaw_tol_deg=10.0,
+                    max_strokes=12,
+                    wall_z_offset=0.145,
+                    record_every=2,
+                )
+            stage_times_s["phase2_rotate"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[phase 2 rotate] {p2}", flush=True)
+
+            # Phase 3: Peel Side 2 (pos_y short flash) with mandatory dual-jaw clamp + left conveyor drop
+            t_mark = float(task.data.time)
+            if task.is_lpg300:
+                p3 = self._peel_pos_y_lpg300(thermal_state=thermal_state)
+            else:
+                p3 = self._peel_side_verified(
+                    flash_side="pos_y",
                     press_arm="L",
                     peel_arm="R",
                     thermal_state=thermal_state,
                 )
-            stage_times_s["phase1_neg_y"] = round(float(task.data.time) - t_mark, 2)
-            print(f"[phase 1 neg_y] {p1}", flush=True)
+            stage_times_s["phase3_pos_y"] = round(float(task.data.time) - t_mark, 2)
+            print(f"[phase 3 pos_y] {p3}", flush=True)
+
+            # Stage 4: Slide clean deflashed tank right (-Y) toward weighing/inspection station
             t_mark = float(task.data.time)
-
-        # Phase 2: Rotate tank CCW to +90 deg
-        yaw_err_p2 = abs(
-            float(
-                np.rad2deg(
-                    np.arctan2(
-                        np.sin(np.pi / 2.0 - task.tank_yaw()),
-                        np.cos(np.pi / 2.0 - task.tank_yaw()),
-                    )
-                )
-            )
-        )
-        if use_south_nav and task.is_lpg300 and p2_south_lpg is not None:
-            p2 = p2_south_lpg
-        elif use_south_nav and yaw_err_p2 <= 28.0:
-            p2 = {
-                "strokes": int(spin_strokes),
-                "final_yaw_deg": round(float(np.rad2deg(task.tank_yaw())), 2),
-                "yaw_err_deg": round(yaw_err_p2, 2),
-                "final_tank_xy": np.round(task.data.xpos[task.tank_body][:2], 3).tolist(),
-                "broken_after": int(task.metrics.broken),
-            }
-        elif task.is_lpg300 and (not use_south_nav):
-            p2a = self.safe.rotate_tank_in_place(
-                target_yaw_rad=float(np.deg2rad(-10.0)),
-                direction=+1,
-                yaw_tol_deg=12.0,
-                max_strokes=3,
-                wall_z_offset=0.145,
-                record_every=2,
-            )
-            s_extra = self._spin_lpg300_ccw_to_88()
-            y_fin = float(np.rad2deg(task.tank_yaw()))
-            p2 = {
-                "strokes": int(p2a["strokes"]) + int(s_extra),
-                "final_yaw_deg": round(y_fin, 2),
-                "yaw_err_deg": round(abs(90.0 - y_fin), 2),
-                "final_tank_xy": np.round(task.data.xpos[task.tank_body][:2], 3).tolist(),
-                "broken_after": int(task.metrics.broken),
-            }
-        else:
-            p2 = self.safe.rotate_tank_in_place(
-                target_yaw_rad=np.pi / 2.0,
-                direction=+1,
-                yaw_tol_deg=10.0,
-                max_strokes=12,
-                wall_z_offset=0.145,
-                record_every=2,
-            )
-        stage_times_s["phase2_rotate"] = round(float(task.data.time) - t_mark, 2)
-        print(f"[phase 2 rotate] {p2}", flush=True)
-
-        # Phase 3: Peel Side 2 (pos_y short flash) with mandatory dual-jaw clamp + left conveyor drop
-        t_mark = float(task.data.time)
-        if task.is_lpg300:
-            p3 = self._peel_pos_y_lpg300(thermal_state=thermal_state)
-        else:
-            p3 = self._peel_side_verified(
-                flash_side="pos_y",
-                press_arm="L",
-                peel_arm="R",
-                thermal_state=thermal_state,
-            )
-        stage_times_s["phase3_pos_y"] = round(float(task.data.time) - t_mark, 2)
-        print(f"[phase 3 pos_y] {p3}", flush=True)
-
-        # Stage 4: Slide clean deflashed tank right (-Y) toward weighing/inspection station
-        t_mark = float(task.data.time)
-        p4_exit = self._slide_clean_tank_to_exit() if from_chute else None
-        stage_times_s["stage4_exit"] = round(float(task.data.time) - t_mark, 2)
-        if p4_exit is not None:
-            print(f"[stage 4 exit] {p4_exit}", flush=True)
+            p4_exit = self._slide_clean_tank_to_exit() if from_chute else None
+            stage_times_s["stage4_exit"] = round(float(task.data.time) - t_mark, 2)
+            if p4_exit is not None:
+                print(f"[stage 4 exit] {p4_exit}", flush=True)
 
         obs = task.get_observation(
             cameras=("head_cam", "front", "L_wrist_cam", "R_wrist_cam"),
@@ -5890,8 +7384,19 @@ class BimanualDeformableDeflashDemo:
             "broken_pos_y": f"{m.broken_pos_y}/{m.total_pos_y}",
             "broken_total": f"{m.broken}/{m.total}",
             "clips_broken": int(m.clips_broken),
+            "clip_zones_broken": f"{int(m.clip_zones_broken)}/{int(m.clip_zones_total)}",
             "clip_break_times_s": dict(m.clip_break_times_s),
+            "adhesion_level": str(m.adhesion_level),
+            "sticky_seam_broken": f"{int(m.sticky_seam_broken)}/{int(m.sticky_seam_spots)}",
+            "tank_tack_peak_force_n": float(m.tank_tack_peak_force_n),
+            "tank_tack_detach_events": int(m.tank_tack_detach_events),
+            "pad_tack_peak_force_n": float(m.pad_tack_peak_force_n),
+            "pad_release_clean_neg_y": bool(m.pad_release_clean_neg_y),
+            "pad_release_clean_pos_y": bool(m.pad_release_clean_pos_y),
+            "negx_slit_peak_force_n": float(m.negx_slit_peak_force_n),
             "ear_broken_seam": int(m.ear_broken_seam),
+            "ear_neck_broken": int(m.ear_neck_broken),
+            "ear_neck_total": int(m.ear_neck_total),
             "ear_premature_break": bool(m.ear_premature_break),
             "ear_peak_pull_speed_mps": float(m.ear_peak_pull_speed_mps),
             "clamped_break_ratio_neg_y": m.clamped_break_ratio_neg_y,
@@ -6020,6 +7525,12 @@ def main() -> None:
         default="auto",
         help="Deflash workflow strategy: auto, south_nav (Plan A), or in_place (Plan B)",
     )
+    ap.add_argument(
+        "--adhesion",
+        choices=("off", "nominal", "heavy"),
+        default="nominal",
+        help="Hot-HDPE flash adhesion level: off, nominal (default), or heavy",
+    )
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--randomize", action="store_true")
     ap.add_argument("--out-dir", default="feibian/tank_deflash/out")
@@ -6053,6 +7564,7 @@ def main() -> None:
             gripper_mode=args.gripper,
             primary_side="both",
             from_chute=args.from_chute,
+            adhesion_level=args.adhesion,
         )
     ) as task:
         for thermal, seed in runs:

@@ -12,6 +12,8 @@ usd/
 *.mkv
 sx12_tank_with_flash_v2/
 tank_deflash/assets/
+tank_deflash/delivery_pack/
 tank_deflash/out/
+实物照片/
 __pycache__/
 .DS_Store

@@ -3215,3 +3215,1332 @@ class SafeMotionController:
             "final_tank_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
             "broken_after": int(t.metrics.broken),
         }
+
+    # ------------------------------------------------- LPG-300 in_place Phase 2 rotation
+
+    @staticmethod
+    def _q5_blend(s: float) -> float:
+        return s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+
+    def _per_arm_tank_fn(self) -> tuple[float, float]:
+        t = self.task
+        l_gids = set(t.arm_all_geom_ids["L"])
+        r_gids = set(t.arm_all_geom_ids["R"])
+        tk_gids = set(t.tank_geom_ids)
+        fn_l, fn_r = 0.0, 0.0
+        cf = np.zeros(6, dtype=np.float64)
+        for ci in range(t.data.ncon):
+            c = t.data.contact[ci]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if (g1 in l_gids and g2 in tk_gids) or (g2 in l_gids and g1 in tk_gids):
+                mujoco.mj_contactForce(t.model, t.data, ci, cf)
+                fn_l += float(abs(cf[0]))
+            elif (g1 in r_gids and g2 in tk_gids) or (g2 in r_gids and g1 in tk_gids):
+                mujoco.mj_contactForce(t.model, t.data, ci, cf)
+                fn_r += float(abs(cf[0]))
+        return fn_l, fn_r
+
+    @staticmethod
+    def _rot_palm_candidates(
+        arm: str, n_xy: np.ndarray, bw: float
+    ) -> list[tuple[np.ndarray, bool]]:
+        cb, sb = float(np.cos(bw)), float(np.sin(bw))
+        Rz_b = np.array([[cb, -sb, 0.0], [sb, cb, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        nx, ny = float(n_xy[0]), float(n_xy[1])
+        nm = max(float(np.hypot(nx, ny)), 1e-6)
+        nx, ny = nx / nm, ny / nm
+        nlx = cb * nx + sb * ny
+        nly = -sb * nx + cb * ny
+        cands: list[tuple[np.ndarray, bool]] = []
+        if arm == "L":
+            if nlx > 0.55 and nly > -0.60:
+                cands.append((Rz_b @ tool_rot((nlx, nly, -0.02), (0.0, 0.0, 1.0)), True))
+            cands.append((Rz_b @ tool_rot((0.85, -0.52, -0.02), (nlx, nly, 0.0)), False))
+            cands.append((Rz_b @ tool_rot((0.95, -0.30, -0.02), (nlx, nly, 0.0)), False))
+            cands.append((tool_rot((0.85, -0.52, -0.02), (nx, ny, 0.0)), False))
+        else:
+            if nly >= 0.25:
+                cands.append((tool_rot((0.85, +0.52, -0.02), (nx, ny, 0.0)), False))
+                cands.append((Rz_b @ tool_rot((0.94, +0.34, -0.02), (nlx, nly, 0.0)), False))
+                cands.append((tool_rot((0.94, +0.34, -0.02), (nx, ny, 0.0)), False))
+            if nlx >= 0.35:
+                cands.append((Rz_b @ tool_rot((nlx, nly, -0.02), (0.0, 0.0, 1.0)), True))
+                cands.append((tool_rot((nx, ny, -0.02), (0.0, 0.0, 1.0)), True))
+            cands.append((tool_rot((0.85, +0.52, -0.02), (nx, ny, 0.0)), False))
+        return cands
+
+    def park_both_arms_west_high(self, record_every: int = 3) -> None:
+        """Tuck both arms high over the torso so the idle arm never clips the tank during nav or push."""
+        t = self.task
+        hi_z = self.env.safe_transit_z() + 0.14
+        bxy = t.base_xy()
+        bw = float(t.base_yaw())
+        cb, sb = float(np.cos(bw)), float(np.sin(bw))
+        pL_now = t.data.site_xpos[t.tcp_site["L"]]
+        pR_now = t.data.site_xpos[t.tcp_site["R"]]
+        dxL_loc = cb * (float(pL_now[0]) - float(bxy[0])) + sb * (float(pL_now[1]) - float(bxy[1]))
+        dxR_loc = cb * (float(pR_now[0]) - float(bxy[0])) + sb * (float(pR_now[1]) - float(bxy[1]))
+        if (
+            float(pL_now[2]) >= hi_z - 0.05
+            and float(pR_now[2]) >= hi_z - 0.05
+            and dxL_loc <= 0.32
+            and dxR_loc <= 0.32
+        ):
+            return
+        qL = t.data.qpos[t.arm_qadr["L"]].copy()
+        qR = t.data.qpos[t.arm_qadr["R"]].copy()
+        pL_hi = np.array(
+            [float(bxy[0]) + cb * 0.26 - sb * 0.38, float(bxy[1]) + sb * 0.26 + cb * 0.38, hi_z],
+            dtype=np.float64,
+        )
+        pR_hi = np.array(
+            [float(bxy[0]) + cb * 0.26 + sb * 0.38, float(bxy[1]) + sb * 0.26 - cb * 0.38, hi_z],
+            dtype=np.float64,
+        )
+        tL, _ = self.solve_ik_current_se2("L", pL_hi, None, t.ergo_seed["L"], iters=80, rot_weight=0.0)
+        tR, _ = self.solve_ik_current_se2("R", pR_hi, None, t.ergo_seed["R"], iters=80, rot_weight=0.0)
+        qL0, qR0 = qL.copy(), qR.copy()
+        ns = max(
+            10,
+            int(
+                np.ceil(
+                    max(float(np.max(np.abs(tL - qL0))), float(np.max(np.abs(tR - qR0)))) / 0.045
+                )
+            ),
+        )
+        for k in range(1, ns + 1):
+            s = self._q5_blend(k / float(ns))
+            qL = qL0 + (tL - qL0) * s
+            qR = qR0 + (tR - qR0) * s
+            t.set_arm("L", qL)
+            t.set_arm("R", qR)
+            t.step(10)
+            if k % record_every == 0:
+                self._snap()
+
+    def _check_joint_path_clear(
+        self,
+        arm: str,
+        q_start: np.ndarray,
+        q_end: np.ndarray,
+        *,
+        min_dh: float = 0.040,
+        min_env: float = 0.020,
+    ) -> tuple[bool, float, float]:
+        worst_dh, worst_env = 1.0, 1.0
+        for frac in (0.12, 0.25, 0.37, 0.50, 0.62, 0.75, 0.87, 1.0):
+            qm = q_start + (q_end - q_start) * frac
+            dt, dtbl, dconv = self.min_env_clearance(
+                arm, qm, check_tank_non_hand=True, check_conveyor=True
+            )
+            dh = self.min_hand_tank_distance(arm, qm)
+            worst_dh = min(worst_dh, dh)
+            worst_env = min(worst_env, dt, dtbl, dconv)
+        return (worst_dh >= min_dh and worst_env >= min_env), worst_dh, worst_env
+
+    def _move_arm_cartesian_line(
+        self,
+        arm: str,
+        p_end: np.ndarray,
+        rot_a: np.ndarray | None,
+        q_a: np.ndarray,
+        q_o: np.ndarray,
+        *,
+        q_guide: np.ndarray | None = None,
+        n_steps: int = 9,
+        rot_weight: float = 0.30,
+        max_dq: float = 0.046,
+        check_clear: bool = True,
+        min_dh: float = 0.018,
+        min_env: float = 0.012,
+        record_every: int = 3,
+    ) -> tuple[np.ndarray, bool]:
+        t = self.task
+        other = "R" if arm == "L" else "L"
+        p_start = t.data.site_xpos[t.tcp_site[arm]].copy()
+        if q_guide is not None:
+            n_steps = max(
+                n_steps,
+                min(
+                    26,
+                    int(np.ceil(float(np.max(np.abs(q_guide - q_a))) / max(max_dq * 0.85, 0.02))) + 2,
+                ),
+            )
+        for k in range(1, n_steps + 1):
+            s = self._q5_blend(k / float(n_steps))
+            p_k = p_start + (p_end - p_start) * s
+            q_seed = (q_a + 0.25 * (q_guide - q_a)) if q_guide is not None else q_a
+            qs, _ = self.solve_ik_current_se2(arm, p_k, rot_a, q_seed, iters=42, rot_weight=rot_weight)
+            q_next = q_a + np.clip(qs - q_a, -max_dq, max_dq)
+            if check_clear:
+                dt, dtbl, dconv = self.min_env_clearance(
+                    arm, q_next, check_tank_non_hand=True, check_conveyor=True
+                )
+                dh = self.min_hand_tank_distance(arm, q_next)
+                if dh < min_dh or min(dt, dtbl, dconv) < min_env:
+                    return q_a, False
+            q_a = q_next
+            t.set_arm(other, q_o)
+            t.set_arm(arm, q_a)
+            t.step(10)
+            if k % record_every == 0:
+                self._snap()
+            if t._wb_soft_top_step or t._wb_table_fn_step > 1.0 or t._wb_metal_hand_fn_step > 2.0:
+                return q_a, False
+        return q_a, True
+
+    def safe_sidewall_push_v2(
+        self,
+        arm: str,
+        p_hit: np.ndarray,
+        n_in: np.ndarray,
+        t_dir: np.ndarray,
+        *,
+        bx: float,
+        by: float,
+        bw: float,
+        fn_tgt: float = 23.0,
+        max_tang_lead: float = 0.024,
+        max_depth_n: float = 0.028,
+        max_steps: int = 210,
+        stop_fn: Callable[[], bool] | None = None,
+        prefer_dorsal: bool = True,
+        clamp_n_x_max: float | None = None,
+        lock_x_world: bool = False,
+        dx_reach_lim: float | None = None,
+        n_x_bias: float = 0.0,
+        record_every: int = 3,
+    ) -> dict:
+        """Force-capped, clearance-checked tank-frame sidewall impedance push primitive."""
+        t = self.task
+        tz = float(t.layout["table_height"])
+        hi_z = self.env.safe_transit_z() + 0.065
+        other = "R" if arm == "L" else "L"
+
+        n = np.asarray(n_in, dtype=np.float64)
+        n /= max(float(np.linalg.norm(n)), 1e-6)
+        td = np.asarray(t_dir, dtype=np.float64)
+        td /= max(float(np.linalg.norm(td)), 1e-6)
+
+        bx = float(np.clip(bx, -0.24, +0.04))
+        by = float(np.clip(by, -0.64, +0.16))
+        bxy_now = t.base_xy()
+        if abs(float(bxy_now[1]) - by) > 0.08 and float(bxy_now[0]) > -0.18:
+            self.park_both_arms_west_high(record_every=record_every)
+            hold_w = {
+                "L": t.data.qpos[t.arm_qadr["L"]].copy(),
+                "R": t.data.qpos[t.arm_qadr["R"]].copy(),
+            }
+            self.nav_se2_segment(
+                -0.22, float(bxy_now[1]), 0.0,
+                speed_mps=2.4, yaw_rps=3.2, max_acc_mps2=5.2,
+                hold_arm_q=hold_w, record_every=record_every,
+            )
+            self.nav_se2_segment(
+                -0.22, by, bw,
+                speed_mps=2.4, yaw_rps=3.2, max_acc_mps2=5.2,
+                hold_arm_q=hold_w, record_every=record_every,
+            )
+        self.park_both_arms_west_high(record_every=record_every)
+        hold_nav = {
+            "L": t.data.qpos[t.arm_qadr["L"]].copy(),
+            "R": t.data.qpos[t.arm_qadr["R"]].copy(),
+        }
+        self.nav_se2_segment(
+            bx, by, bw,
+            speed_mps=2.4, yaw_rps=3.2, max_acc_mps2=5.2,
+            hold_arm_q=hold_nav, record_every=record_every,
+        )
+
+        pts_tk = self.env.contour_world()
+        n_perp = np.array([-n[1], n[0]], dtype=np.float64)
+        rel_tk = pts_tk - p_hit[:2]
+        near = np.abs(rel_tk @ n_perp) <= 0.18
+        s_front = float(np.min(rel_tk[near] @ n)) if np.any(near) else 0.0
+        lo_lim, hi_lim = t.arm_limits[arm]
+
+        rot_a, is_nose, wz, p_out, q_out = None, False, tz + 0.164, None, None
+        best_score = -1e9
+        for cand_rot, cand_nose in self._rot_palm_candidates(arm, n, bw):
+            if prefer_dorsal and cand_nose and rot_a is not None:
+                continue
+            cand_wz = tz + (
+                0.146
+                if cand_nose
+                else (0.166 if (arm == "R" and float(p_hit[1]) < -0.42) else 0.156)
+            )
+            s_list = (0.135, 0.155, 0.120) if cand_nose else (0.090, 0.105, 0.122)
+            for s_off in s_list:
+                cand_xy = np.array(
+                    [
+                        float(p_hit[0]) + n[0] * (min(0.0, s_front) - s_off),
+                        float(p_hit[1]) + n[1] * (min(0.0, s_front) - s_off),
+                    ],
+                    dtype=np.float64,
+                )
+                cand_p = np.array([cand_xy[0], cand_xy[1], cand_wz], dtype=np.float64)
+                q_try, err_try = self.solve_ik_current_se2(
+                    arm, cand_p, cand_rot, t.ergo_seed[arm], iters=90, rot_weight=0.32
+                )
+                dt, dtbl, dconv = self.min_env_clearance(
+                    arm, q_try, check_tank_non_hand=True, check_conveyor=True
+                )
+                dh = self.min_hand_tank_distance(arm, q_try)
+                jm = float(np.min(np.minimum(q_try - lo_lim, hi_lim - q_try)))
+                if (
+                    err_try <= 0.014
+                    and dh >= 0.044
+                    and dt >= 0.056
+                    and dtbl >= 0.015
+                    and dconv >= 0.020
+                    and jm >= 0.12
+                    and (dt - dh) >= 0.012
+                ):
+                    sc = (
+                        (0.8 if not cand_nose else 0.0)
+                        + jm * 1.0
+                        + min(dh, 0.09) * 2.5
+                        + min(dt - dh, 0.05) * 14.0
+                        + min(dtbl, 0.06) * 14.0
+                        - err_try * 40.0
+                    )
+                    if sc > best_score:
+                        best_score = sc
+                        rot_a, is_nose, wz, p_out, q_out = (
+                            cand_rot,
+                            cand_nose,
+                            cand_wz,
+                            cand_p,
+                            q_try,
+                        )
+
+        if p_out is None or q_out is None or rot_a is None:
+            return {
+                "end": "precheck_reject",
+                "fn_max": 0.0,
+                "yaw": round(float(np.rad2deg(t.tank_yaw())), 2),
+                "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+            }
+        self.ramp_gripper(
+            arm, -0.008 if is_nose else float(t.idle_spin_opening), steps=2, substeps=5
+        )
+
+        q_a = t.data.qpos[t.arm_qadr[arm]].copy()
+        q_o = t.data.qpos[t.arm_qadr[other]].copy()
+        bxy0 = t.base_xy()
+        cb, sb = float(np.cos(bw)), float(np.sin(bw))
+        q_cor_wz, p_cor_wz, q_cor_hi, p_cor_hi = None, None, None, None
+        for dx_off in (0.0, 0.14, 0.20, 0.26):
+            if dx_off == 0.0:
+                pcw = p_out.copy()
+                pch = np.array([float(p_out[0]), float(p_out[1]), tz + 0.42], dtype=np.float64)
+                qcw, ecw = q_out.copy(), 0.0
+                qch, ech = self.solve_ik_current_se2(arm, pch, None, qcw, iters=80, rot_weight=0.0)
+                ok_drop, _, _ = self._check_joint_path_clear(
+                    arm, qch, qcw, min_dh=0.030, min_env=0.014
+                )
+                if ech <= 0.025 and ok_drop:
+                    q_cor_wz, p_cor_wz, q_cor_hi, p_cor_hi = qcw, pcw, qch, pch
+                    break
+                continue
+            x_try = float(np.clip(float(p_out[0]) - dx_off, float(bxy0[0]) + 0.36, float(bxy0[0]) + 0.62))
+            y_try = float(p_out[1]) + (0.03 if arm == "L" else -0.03)
+            pcw = np.array([x_try, y_try, wz], dtype=np.float64)
+            pch = np.array([x_try, y_try, tz + 0.42], dtype=np.float64)
+            qcw, ecw = self.solve_ik_current_se2(arm, pcw, rot_a, q_out, iters=80, rot_weight=0.30)
+            qch, ech = self.solve_ik_current_se2(arm, pch, None, qcw, iters=80, rot_weight=0.0)
+            dt_cw, dtbl_cw, dconv_cw = self.min_env_clearance(
+                arm, qcw, check_tank_non_hand=True, check_conveyor=True
+            )
+            dh_cw = self.min_hand_tank_distance(arm, qcw)
+            ok_drop, _, _ = self._check_joint_path_clear(arm, qch, qcw, min_dh=0.030, min_env=0.014)
+            ok_gl, _, _ = self._check_joint_path_clear(arm, qcw, q_out, min_dh=0.022, min_env=0.011)
+            if (
+                ecw <= 0.015
+                and ech <= 0.025
+                and dh_cw >= 0.040
+                and dt_cw >= 0.020
+                and dtbl_cw >= 0.020
+                and dconv_cw >= 0.018
+                and ok_drop
+                and ok_gl
+            ):
+                q_cor_wz, p_cor_wz, q_cor_hi, p_cor_hi = qcw, pcw, qch, pch
+                break
+        if q_cor_wz is None:
+            p_cor_wz, q_cor_wz = p_out.copy(), q_out.copy()
+            p_cor_hi = np.array([float(p_out[0]), float(p_out[1]), tz + 0.42], dtype=np.float64)
+            q_cor_hi, _ = self.solve_ik_current_se2(
+                arm, p_cor_hi, None, q_out, iters=85, rot_weight=0.0
+            )
+
+        for qt_c, pt_c, tg in ((q_cor_hi, p_cor_hi, "cor_hi"), (q_cor_wz, p_cor_wz, "cor_wz")):
+            ok_c, _, _ = self._check_joint_path_clear(arm, q_a, qt_c, min_dh=0.026, min_env=0.013)
+            if ok_c:
+                q0 = q_a.copy()
+                ns = max(7, int(np.ceil(float(np.max(np.abs(qt_c - q0))) / 0.035)))
+                for k in range(1, ns + 1):
+                    q_a = q0 + (qt_c - q0) * self._q5_blend(k / float(ns))
+                    t.set_arm(other, q_o)
+                    t.set_arm(arm, q_a)
+                    t.step(10)
+                    if k % record_every == 0:
+                        self._snap()
+            else:
+                q_a, ok_l = self._move_arm_cartesian_line(
+                    arm, pt_c, rot_a if tg == "cor_wz" else None, q_a, q_o,
+                    q_guide=qt_c, n_steps=7, rot_weight=0.25 if tg == "cor_wz" else 0.0,
+                    max_dq=0.056, check_clear=True, min_dh=0.015, min_env=0.011,
+                    record_every=record_every,
+                )
+                if not ok_l:
+                    self.park_both_arms_west_high(record_every=record_every)
+                    return {
+                        "end": f"entry_{tg}_abort",
+                        "fn_max": 0.0,
+                        "yaw": round(float(np.rad2deg(t.tank_yaw())), 2),
+                        "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+                    }
+
+        if float(np.linalg.norm(p_cor_wz - p_out)) > 0.005:
+            ok_h_j, _, _ = self._check_joint_path_clear(arm, q_a, q_out, min_dh=0.022, min_env=0.012)
+            if ok_h_j:
+                q0 = q_a.copy()
+                ns = max(4, int(np.ceil(float(np.max(np.abs(q_out - q0))) / 0.062)))
+                ok_desc = True
+                for k in range(1, ns + 1):
+                    q_a = q0 + (q_out - q0) * self._q5_blend(k / float(ns))
+                    t.set_arm(other, q_o)
+                    t.set_arm(arm, q_a)
+                    t.step(10)
+                    if k % record_every == 0:
+                        self._snap()
+                    if (
+                        t._wb_soft_top_step
+                        or t._wb_table_fn_step > 1.0
+                        or t._wb_metal_hand_fn_step > 2.0
+                    ):
+                        ok_desc = False
+                        break
+            else:
+                q_a, ok_desc = self._move_arm_cartesian_line(
+                    arm, p_out, rot_a, q_a, q_o,
+                    q_guide=q_out, n_steps=7, rot_weight=0.32, max_dq=0.054,
+                    check_clear=True, min_dh=0.013, min_env=0.008, record_every=record_every,
+                )
+            if not ok_desc:
+                self.park_both_arms_west_high(record_every=record_every)
+                return {
+                    "end": "entry_glide_abort",
+                    "fn_max": 0.0,
+                    "yaw": round(float(np.rad2deg(t.tank_yaw())), 2),
+                    "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+                }
+
+        p_cmd = p_out.copy()
+        p_cmd[2] = wz
+        had_contact, lost_cnt, end_reason, fn_max_s = False, 0, "max_steps", 0.0
+        p_loc_anchor = None
+        n_loc_anchor = None
+        tw_loc_anchor = None
+        p_contact_x0 = None
+        depth_n = 0.0
+        tang_lead = 0.0
+        n_live = n.copy()
+        rot_live = rot_a.copy()
+
+        for k in range(max_steps):
+            if stop_fn is not None and stop_fn():
+                end_reason = "stop_fn"
+                break
+            if (
+                t._wb_non_hand_fn_step > 2.5
+                or t._wb_metal_hand_fn_step > 2.5
+                or t._wb_soft_top_step
+                or t._wb_table_fn_step > 1.0
+                or t._wb_conv_fn_step > 1.0
+            ):
+                end_reason = f"abort_k{k}"
+                break
+            wb_n, *_ = t.whole_body_tank_contacts()
+            fa_n = float(np.linalg.norm(t._filtered_wrench[arm][:3]))
+            fn_l, fn_r = self._per_arm_tank_fn()
+            fn = fn_l if arm == "L" else fn_r
+            fn_max_s = max(fn_max_s, fn)
+            p_lv = t.data.site_xpos[t.tcp_site[arm]]
+            R_tk_now = t.tank_rotmat()[:2, :2]
+            txy_now = t.data.xpos[t.tank_body][:2].copy()
+
+            if fn >= 4.0:
+                if not had_contact:
+                    p_loc_anchor = R_tk_now.T @ (p_lv[:2] - txy_now)
+                    n_loc_anchor = R_tk_now.T @ n
+                    tw_loc_anchor = R_tk_now.T @ td
+                    p_contact_x0 = float(p_lv[0])
+                    depth_n = 0.007
+                    tang_lead = 0.0
+                had_contact = True
+                lost_cnt = 0
+            elif had_contact:
+                lost_cnt += 1
+                if lost_cnt >= 9:
+                    end_reason = f"lost_k{k}"
+                    break
+
+            if not had_contact:
+                dh = self.min_hand_tank_distance(arm)
+                vn = 0.0075 if dh > 0.032 else (0.0022 if dh > 0.016 else 0.0008)
+                cap_lag = 0.015
+                ld = p_cmd[:2] - p_lv[:2]
+                ln = float(np.linalg.norm(ld))
+                if ln > cap_lag:
+                    p_cmd[:2] = p_lv[:2] + ld * (cap_lag / ln)
+                step_xy = n * vn
+                p_cmd[:2] += step_xy
+                p_cmd[2] = wz
+                n_live = n
+            else:
+                n_live = R_tk_now @ n_loc_anchor
+                tw_live = R_tk_now @ tw_loc_anchor
+                if clamp_n_x_max is not None and float(n_live[0]) > clamp_n_x_max:
+                    n_live = np.array([clamp_n_x_max, float(n_live[1])], dtype=np.float64)
+                    n_live /= max(float(np.linalg.norm(n_live)), 1e-6)
+                p_anchor_w = txy_now + R_tk_now @ p_loc_anchor
+                rot_live = rot_a
+
+                wb_cut = max(31.0, fn_tgt + 3.5)
+                fa_cut = 40.0 if arm == "L" else 52.0
+                if fa_n > fa_cut or wb_n > wb_cut or fn > wb_cut:
+                    depth_n = max(-0.008, depth_n - 0.0040)
+                    tang_lead = max(0.0, tang_lead - 0.0038)
+                else:
+                    err_f = min(fn_tgt - fn, (fn_tgt + 1.5) - wb_n)
+                    step_d = float(np.clip(0.00016 * err_f, -0.0022, 0.0016))
+                    depth_n = float(np.clip(depth_n + step_d, -0.004, max_depth_n))
+                    att = min(
+                        float(np.clip((wb_cut - wb_n) / 8.0, 0.0, 1.0)),
+                        float(np.clip((fa_cut - fa_n) / 10.0, 0.0, 1.0)),
+                    )
+                    tang_lead = float(np.clip(tang_lead + 0.0026 * att, 0.0, max_tang_lead))
+                n_eff = n_live.copy()
+                if abs(n_x_bias) > 1e-6:
+                    n_eff[0] += n_x_bias
+                    n_eff /= max(float(np.linalg.norm(n_eff)), 1e-6)
+                p_tgt_xy = p_anchor_w + n_eff * depth_n + tw_live * tang_lead
+                if lock_x_world and p_contact_x0 is not None:
+                    p_tgt_xy[0] = p_contact_x0
+                elif clamp_n_x_max is not None and p_contact_x0 is not None:
+                    p_tgt_xy[0] = min(float(p_tgt_xy[0]), p_contact_x0 + 0.01)
+                lag_v = p_tgt_xy - p_lv[:2]
+                lag_n = float(np.linalg.norm(lag_v))
+                if lag_n > 0.095:
+                    p_tgt_xy = p_lv[:2] + lag_v * (0.095 / lag_n)
+                step_xy = p_tgt_xy - p_cmd[:2]
+                sn = float(np.linalg.norm(step_xy))
+                if sn > 0.011:
+                    step_xy *= 0.011 / sn
+                p_cmd[:2] += step_xy
+                p_cmd[2] = wz
+
+            bxy = t.base_xy()
+            dx_w0 = float(p_cmd[0]) - float(bxy[0])
+            bx_step = step_xy[0] * 0.75 if had_contact else 0.0
+            if had_contact and dx_w0 > 0.65:
+                bx_step = max(bx_step, 0.0050)
+            bx_n = float(np.clip(float(bxy[0]) + bx_step, -0.26, +0.04))
+            by_n = float(
+                np.clip(float(bxy[1]) + (step_xy[1] * 0.90 if had_contact else 0.0), -0.66, +0.16)
+            )
+            t.set_base_se2(bx_n, by_n, bw)
+
+            dx_w, dy_w = float(p_cmd[0]) - bx_n, float(p_cmd[1]) - by_n
+            dx_b, dy_b = cb * dx_w + sb * dy_w, -sb * dx_w + cb * dy_w
+            sh_y = 0.22 if arm == "L" else -0.22
+            r_sh = float(np.hypot(dx_b, dy_b - sh_y))
+            dx_lim = (
+                float(dx_reach_lim)
+                if dx_reach_lim is not None
+                else (0.85 if abs(bw) > 0.20 else 0.81)
+            )
+            step_dx_b = cb * float(step_xy[0]) + sb * float(step_xy[1])
+            if (
+                (dx_b > dx_lim and step_dx_b > 0.0)
+                or dx_b > 0.87
+                or r_sh > 0.92
+                or (dx_b < 0.22 and step_dx_b < 0.0)
+                or abs(dy_b) > 0.90
+            ):
+                end_reason = f"reach_k{k}"
+                break
+            if fa_n > 60.0:
+                end_reason = f"arm_cap_k{k}"
+                break
+
+            qa_s, err_s = self.solve_ik_current_se2(
+                arm, p_cmd, rot_live, q_a, iters=28, rot_weight=(0.10 if had_contact else 0.22)
+            )
+            if err_s > 0.042:
+                end_reason = f"ikerr_k{k}"
+                break
+            dq_lim = (
+                0.030
+                if (not had_contact and self.min_hand_tank_distance(arm) < 0.020)
+                else 0.052
+            )
+            q_next = q_a + np.clip(qa_s - q_a, -dq_lim, dq_lim)
+            jm_next = float(np.min(np.minimum(q_next - lo_lim, hi_lim - q_next)))
+            if had_contact and jm_next < 0.075:
+                end_reason = f"jlim_k{k}"
+                break
+            dt_c, dtbl_c, dconv_c = self.min_env_clearance(
+                arm, q_next, check_tank_non_hand=True, check_conveyor=True
+            )
+            if (not had_contact and dt_c < 0.006) or dtbl_c < 0.008 or dconv_c < 0.012:
+                end_reason = f"env_k{k}"
+                break
+            q_a = q_next
+            t.set_arm(other, q_o)
+            t.set_arm(arm, q_a)
+            t.step(10)
+            if k % record_every == 0:
+                self._snap()
+
+        p_lv = t.data.site_xpos[t.tcp_site[arm]].copy()
+        bxy_e = t.base_xy()
+        if float(p_lv[1]) < -0.35:
+            bk_dist = 0.065
+            z_bk = min(wz + 0.035, tz + 0.195)
+        else:
+            bk_dist = 0.135
+            z_bk = min(wz + 0.010, tz + 0.172)
+        p_bk = np.array(
+            [
+                max(float(bxy_e[0]) + 0.28, p_lv[0] - n_live[0] * bk_dist),
+                max(-0.62, p_lv[1] - n_live[1] * bk_dist),
+                z_bk,
+            ],
+            dtype=np.float64,
+        )
+        p_up_bk = np.array([float(p_bk[0]), float(p_bk[1]), hi_z], dtype=np.float64)
+        p_pk = np.array(
+            [
+                float(bxy_e[0]) + cb * 0.26 - sb * (0.34 if arm == "L" else -0.34),
+                float(bxy_e[1]) + sb * 0.26 + cb * (0.34 if arm == "L" else -0.34),
+                hi_z + 0.035,
+            ],
+            dtype=np.float64,
+        )
+        q_a, _ = self._move_arm_cartesian_line(
+            arm, p_bk, rot_live, q_a, q_o, n_steps=6, rot_weight=0.22, max_dq=0.044,
+            check_clear=False, record_every=record_every,
+        )
+        q_a, _ = self._move_arm_cartesian_line(
+            arm, p_up_bk, rot_live, q_a, q_o, n_steps=7, rot_weight=0.14, max_dq=0.044,
+            check_clear=False, record_every=record_every,
+        )
+        q_a, _ = self._move_arm_cartesian_line(
+            arm, p_pk, None, q_a, q_o, n_steps=8, rot_weight=0.0, max_dq=0.042,
+            check_clear=False, record_every=record_every,
+        )
+        return {
+            "end": end_reason,
+            "fn_max": round(fn_max_s, 1),
+            "yaw": round(float(np.rad2deg(t.tank_yaw())), 2),
+            "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+        }
+
+    def _pick_north_ccw_candidates(
+        self,
+        *,
+        arm: str,
+        x_min: float = 0.28,
+        x_max: float = 0.94,
+        y_min: float = -0.62,
+        min_fneg: float = 0.13,
+        east_pen: float = 1.0,
+        north_bon: float = 1.5,
+        south_pen: float = 0.0,
+        min_tau_eff: float = 0.18,
+        min_tau_n: float = -0.22,
+        top_k: int = 3,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float]]:
+        t = self.task
+        pts, n_in = self.env.contour_with_inward_normals_world()
+        txy = t.data.xpos[t.tank_body][:2].copy()
+        fneg = t.flex_vertices_world("neg_y")[:, :2]
+        dfn = np.linalg.norm(pts[:, None, :] - fneg[None, :, :], axis=2).min(axis=1)
+        r = pts - txy[None, :]
+        tau_n = r[:, 0] * n_in[:, 1] - r[:, 1] * n_in[:, 0]
+        tw = np.stack([-n_in[:, 1], n_in[:, 0]], axis=1)
+        tau_tw = r[:, 0] * tw[:, 1] - r[:, 1] * tw[:, 0]
+        tw[tau_tw < 0.0] *= -1.0
+        tau_tw = np.abs(tau_tw)
+        tau_eff = tau_n + 1.00 * tau_tw
+
+        sf = np.zeros(len(pts), dtype=np.float64)
+        for i in range(len(pts)):
+            ni = n_in[i]
+            np_ = np.array([-ni[1], ni[0]], dtype=np.float64)
+            rel = pts - pts[i]
+            near = np.abs(rel @ np_) <= 0.16
+            sf[i] = float(np.min(rel[near] @ ni)) if np.any(near) else 0.0
+
+        arm_ok = (n_in[:, 1] <= 0.25) if arm == "L" else (n_in[:, 1] >= -0.25)
+        stop_ok = pts[:, 1] >= -0.62
+        fx = n_in[:, 0] + 0.8 * tw[:, 0]
+        fy = n_in[:, 1] + 0.8 * tw[:, 1]
+        m = (
+            (dfn >= min_fneg)
+            & (sf >= -0.05)
+            & stop_ok
+            & (pts[:, 0] >= x_min)
+            & (pts[:, 0] <= x_max)
+            & (pts[:, 1] >= y_min)
+            & arm_ok
+            & (tau_eff >= min_tau_eff)
+            & (tau_n >= min_tau_n)
+        )
+        if not np.any(m):
+            m = (
+                (dfn >= max(0.10, min_fneg - 0.02))
+                & (sf >= -0.07)
+                & stop_ok
+                & (pts[:, 0] >= x_min - 0.04)
+                & (pts[:, 0] <= x_max + 0.04)
+                & (pts[:, 1] >= y_min - 0.04)
+                & arm_ok
+                & (tau_eff >= 0.12)
+                & (tau_n >= min_tau_n)
+            )
+        if not np.any(m):
+            return []
+        idxs = np.where(m)[0]
+        score = (
+            tau_eff[idxs] * 2.0
+            + np.maximum(0.0, tau_n[idxs]) * 0.6
+            - 0.70 * np.maximum(0.0, pts[idxs, 0] - 0.82)
+            - east_pen * np.maximum(0.0, fx[idxs])
+            + 0.80 * np.maximum(0.0, -fx[idxs])
+            + north_bon * np.maximum(0.0, fy[idxs])
+            - south_pen * np.maximum(0.0, -fy[idxs])
+        )
+        order = idxs[np.argsort(-score)]
+        picked = []
+        for idx in order:
+            pt = pts[int(idx)]
+            if all(float(np.linalg.norm(pt - p[0])) >= 0.10 for p in picked):
+                picked.append(
+                    (
+                        pt.copy(),
+                        n_in[int(idx)].copy(),
+                        tw[int(idx)].copy(),
+                        float(tau_eff[int(idx)]),
+                        float(dfn[int(idx)]),
+                        float(fx[int(idx)]),
+                        float(fy[int(idx)]),
+                    )
+                )
+                if len(picked) >= top_k:
+                    break
+        return picked
+
+    def _pick_south_wall_north_lift(
+        self,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]]:
+        t = self.task
+        pts, n_in = self.env.contour_with_inward_normals_world()
+        txy = t.data.xpos[t.tank_body][:2].copy()
+        fneg = t.flex_vertices_world("neg_y")[:, :2]
+        dfn = np.linalg.norm(pts[:, None, :] - fneg[None, :, :], axis=2).min(axis=1)
+        r = pts - txy[None, :]
+        tau_n = r[:, 0] * n_in[:, 1] - r[:, 1] * n_in[:, 0]
+        tw = np.stack([-n_in[:, 1], n_in[:, 0]], axis=1)
+        tau_tw = r[:, 0] * tw[:, 1] - r[:, 1] * tw[:, 0]
+        tw[tau_tw < 0.0] *= -1.0
+        tau_eff = tau_n + np.abs(tau_tw)
+
+        m = (
+            (dfn >= 0.105)
+            & (n_in[:, 1] >= 0.72)
+            & (pts[:, 0] >= 0.66)
+            & (pts[:, 0] <= 0.92)
+            & (pts[:, 1] >= -0.58)
+        )
+        if not np.any(m):
+            m = (
+                (dfn >= 0.095)
+                & (n_in[:, 1] >= 0.65)
+                & (pts[:, 0] >= 0.58)
+                & (pts[:, 0] <= 0.94)
+                & (pts[:, 1] >= -0.60)
+            )
+        idxs = np.where(m)[0]
+        if not len(idxs):
+            return []
+        sc = n_in[idxs, 1] * 2.5 + tau_n[idxs] * 4.5 - 1.5 * np.maximum(0.0, pts[idxs, 0] - 0.84)
+        order = idxs[np.argsort(-sc)]
+        out = []
+        for idx in order:
+            pt = pts[int(idx)]
+            if all(float(np.linalg.norm(pt - o[0])) >= 0.06 for o in out):
+                n = n_in[int(idx)].copy()
+                out.append(
+                    (
+                        pt.copy(),
+                        n,
+                        n.copy(),
+                        float(tau_n[int(idx)]),
+                        float(tau_eff[int(idx)]),
+                        float(dfn[int(idx)]),
+                    )
+                )
+                if len(out) >= 3:
+                    break
+        return out
+
+    def bimanual_west_pull_lpg300(
+        self,
+        *,
+        tgt_x: float = 0.75,
+        max_steps: int = 310,
+        record_every: int = 3,
+    ) -> dict:
+        """Bimanual silicone-palm pinch and pure west (-X) tank recentering pull."""
+        t = self.task
+        tz = float(t.layout["table_height"])
+        hi_z = self.env.safe_transit_z() + 0.065
+        txy0 = t.data.xpos[t.tank_body][:2].copy()
+        yaw0 = float(t.tank_yaw())
+
+        pts, n_in = self.env.contour_with_inward_normals_world()
+        fneg = t.flex_vertices_world("neg_y")[:, :2]
+        dfn = np.linalg.norm(pts[:, None, :] - fneg[None, :, :], axis=2).min(axis=1)
+
+        yaw_deg0 = float(np.rad2deg(yaw0))
+        if abs(yaw_deg0) < 135.0 and yaw_deg0 > 0.0:
+            x_cands = [0.790, 0.780, 0.800, 0.770, 0.750]
+        else:
+            x_cands = [0.840, 0.860, 0.820, 0.880, 0.800, 0.900]
+        pt_l, n_l, pt_r, n_r = None, None, None, None
+        for x_des in x_cands:
+            m_n = (dfn >= 0.13) & (n_in[:, 1] <= -0.78) & (np.abs(pts[:, 0] - x_des) <= 0.10)
+            m_s = (
+                (dfn >= 0.11)
+                & (n_in[:, 1] >= +0.78)
+                & (np.abs(pts[:, 0] - x_des) <= 0.10)
+                & (pts[:, 1] >= -0.56)
+            )
+            if np.any(m_n) and np.any(m_s):
+                in_idx = np.where(m_n)[0][int(np.argmin(np.abs(pts[m_n, 0] - x_des)))]
+                is_idx = np.where(m_s)[0][int(np.argmin(np.abs(pts[m_s, 0] - x_des)))]
+                pt_l, n_l = pts[in_idx].copy(), n_in[in_idx].copy()
+                pt_r, n_r = pts[is_idx].copy(), n_in[is_idx].copy()
+                break
+        if pt_l is None:
+            return {
+                "end": "no_ns_wall",
+                "xy": np.round(txy0, 3).tolist(),
+                "yaw": round(yaw_deg0, 2),
+            }
+        x_mid = 0.5 * (float(pt_l[0]) + float(pt_r[0]))
+        pt_l[0] = x_mid
+        pt_r[0] = x_mid
+
+        bx0 = float(np.clip(x_mid - 0.64, -0.22, +0.04))
+        by0 = float(np.clip(float(txy0[1]), -0.42, +0.14))
+        bw0 = 0.0
+
+        bxy_now = t.base_xy()
+        if abs(float(bxy_now[1]) - by0) > 0.08 and float(bxy_now[0]) > -0.18:
+            self.park_both_arms_west_high(record_every=record_every)
+            hold_w = {
+                "L": t.data.qpos[t.arm_qadr["L"]].copy(),
+                "R": t.data.qpos[t.arm_qadr["R"]].copy(),
+            }
+            self.nav_se2_segment(
+                -0.22, float(bxy_now[1]), 0.0,
+                speed_mps=2.4, yaw_rps=3.2, max_acc_mps2=5.2,
+                hold_arm_q=hold_w, record_every=record_every,
+            )
+            self.nav_se2_segment(
+                -0.22, by0, bw0,
+                speed_mps=2.4, yaw_rps=3.2, max_acc_mps2=5.2,
+                hold_arm_q=hold_w, record_every=record_every,
+            )
+        self.park_both_arms_west_high(record_every=record_every)
+        hold_nav = {
+            "L": t.data.qpos[t.arm_qadr["L"]].copy(),
+            "R": t.data.qpos[t.arm_qadr["R"]].copy(),
+        }
+        self.nav_se2_segment(
+            bx0, by0, bw0,
+            speed_mps=2.4, yaw_rps=3.2, max_acc_mps2=5.2,
+            hold_arm_q=hold_nav, record_every=record_every,
+        )
+
+        wz_l = tz + 0.156
+        wz_r = tz + 0.160
+
+        def _pick_best_rot(arm_name: str, pt_w: np.ndarray, n_w: np.ndarray, wz_w: float):
+            best_r, best_sc = None, -1e9
+            for cand_rot, cand_nose in self._rot_palm_candidates(arm_name, n_w, bw0):
+                if cand_nose:
+                    continue
+                p_cand = np.array(
+                    [pt_w[0] - n_w[0] * 0.105, pt_w[1] - n_w[1] * 0.105, wz_w],
+                    dtype=np.float64,
+                )
+                q_c, e_c = self.solve_ik_current_se2(
+                    arm_name, p_cand, cand_rot, t.ergo_seed[arm_name], iters=85, rot_weight=0.32
+                )
+                dt_c, dtbl_c, dcv_c = self.min_env_clearance(
+                    arm_name, q_c, check_tank_non_hand=True, check_conveyor=True
+                )
+                dh_c = self.min_hand_tank_distance(arm_name, q_c)
+                if e_c <= 0.015 and dtbl_c >= 0.015 and dcv_c >= 0.018 and (dt_c - dh_c) >= 0.012:
+                    sc = (dt_c - dh_c) * 20.0 + min(dtbl_c, 0.06) * 10.0 - e_c * 30.0
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_r = (cand_rot, p_cand, q_c, e_c, dt_c, dh_c, dtbl_c)
+            return best_r
+
+        res_l = _pick_best_rot("L", pt_l, n_l, wz_l)
+        res_r = _pick_best_rot("R", pt_r, n_r, wz_r)
+        if res_l is None or res_r is None:
+            return {
+                "end": "wpull_pre_reject",
+                "xy": np.round(txy0, 3).tolist(),
+                "yaw": round(float(np.rad2deg(yaw0)), 2),
+            }
+        rot_l, p_l_out, ql_out, *_ = res_l
+        rot_r, p_r_out, qr_out, *_ = res_r
+        self.ramp_gripper("L", float(t.idle_spin_opening), steps=2, substeps=5)
+        self.ramp_gripper("R", float(t.idle_spin_opening), steps=2, substeps=5)
+        p_l_hi = np.array([p_l_out[0], p_l_out[1], tz + 0.44], dtype=np.float64)
+        p_r_hi = np.array([p_r_out[0], p_r_out[1], tz + 0.44], dtype=np.float64)
+
+        q_l = t.data.qpos[t.arm_qadr["L"]].copy()
+        q_r = t.data.qpos[t.arm_qadr["R"]].copy()
+        for arm, p_hi, p_out, rot_a, q_out in (
+            ("L", p_l_hi, p_l_out, rot_l, ql_out),
+            ("R", p_r_hi, p_r_out, rot_r, qr_out),
+        ):
+            qa = q_l if arm == "L" else q_r
+            qo = q_r if arm == "L" else q_l
+            q_hi, _ = self.solve_ik_current_se2(arm, p_hi, None, q_out, iters=80, rot_weight=0.0)
+            for qt_c, pt_c, rw in ((q_hi, p_hi, 0.0), (q_out, p_out, 0.30)):
+                ok_c, _, _ = self._check_joint_path_clear(
+                    arm, qa, qt_c, min_dh=0.025, min_env=0.012
+                )
+                if ok_c:
+                    q0 = qa.copy()
+                    ns = max(5, int(np.ceil(float(np.max(np.abs(qt_c - q0))) / 0.058)))
+                    for k in range(1, ns + 1):
+                        qa = q0 + (qt_c - q0) * self._q5_blend(k / float(ns))
+                        t.set_arm("R" if arm == "L" else "L", qo)
+                        t.set_arm(arm, qa)
+                        t.step(10)
+                        if k % record_every == 0:
+                            self._snap()
+                else:
+                    qa, ok_l = self._move_arm_cartesian_line(
+                        arm, pt_c, rot_a if rw > 0 else None, qa, qo,
+                        q_guide=qt_c, n_steps=8, rot_weight=rw, max_dq=0.052,
+                        check_clear=True, min_dh=0.014, min_env=0.010,
+                        record_every=record_every,
+                    )
+                    if not ok_l:
+                        self.park_both_arms_west_high(record_every=record_every)
+                        return {
+                            "end": f"wpull_entry_{arm}_abort",
+                            "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+                            "yaw": round(float(np.rad2deg(t.tank_yaw())), 2),
+                        }
+            if arm == "L":
+                q_l = qa
+            else:
+                q_r = qa
+
+        pl_cmd = p_l_out.copy()
+        pr_cmd = p_r_out.copy()
+        both_touched = False
+        pinch_ticks = 0
+        depth_l, depth_r = 0.0, 0.0
+        x_loc_l, y_loc_l = 0.0, 0.0
+        x_loc_r, y_loc_r = 0.0, 0.0
+        n_l_loc, n_r_loc = n_l.copy(), n_r.copy()
+        n_l_live, n_r_live = n_l.copy(), n_r.copy()
+        end_reason = "max_steps"
+        wb_peak = 0.0
+
+        for k in range(max_steps):
+            txy = t.data.xpos[t.tank_body][:2].copy()
+            if (
+                t._wb_non_hand_fn_step > 2.5
+                or t._wb_metal_hand_fn_step > 2.5
+                or t._wb_soft_top_step
+                or t._wb_table_fn_step > 1.0
+                or t._wb_conv_fn_step > 1.0
+            ):
+                end_reason = f"abort_k{k}"
+                break
+            if float(txy[0]) <= tgt_x:
+                end_reason = "reached_tgt_x"
+                break
+
+            wb_n, *_ = t.whole_body_tank_contacts()
+            wb_peak = max(wb_peak, wb_n)
+            fn_l, fn_r = self._per_arm_tank_fn()
+            pl_lv = t.data.site_xpos[t.tcp_site["L"]].copy()
+            pr_lv = t.data.site_xpos[t.tcp_site["R"]].copy()
+
+            if not both_touched:
+                for p_cmd_v, p_lv_v, n_v, fn_v, arm_n in (
+                    (pl_cmd, pl_lv, n_l, fn_l, "L"),
+                    (pr_cmd, pr_lv, n_r, fn_r, "R"),
+                ):
+                    if fn_v < 6.0:
+                        dh_v = self.min_hand_tank_distance(arm_n)
+                        vn = 0.0055 if dh_v > 0.030 else (0.0022 if dh_v > 0.012 else 0.0010)
+                        ld = p_cmd_v[:2] - p_lv_v[:2]
+                        ln = float(np.linalg.norm(ld))
+                        if ln > 0.016:
+                            p_cmd_v[:2] = p_lv_v[:2] + ld * (0.016 / ln)
+                        p_cmd_v[:2] += n_v * vn
+                if fn_l >= 3.0 and fn_r >= 3.0:
+                    both_touched = True
+                    R_tk = t.tank_rotmat()[:2, :2]
+                    loc_l = R_tk.T @ (pl_lv[:2] - txy)
+                    loc_r = R_tk.T @ (pr_lv[:2] - txy)
+                    x_loc_l, y_loc_l = float(loc_l[0]), float(loc_l[1])
+                    x_loc_r, y_loc_r = float(loc_r[0]), float(loc_r[1])
+                    n_l_loc = R_tk.T @ n_l
+                    n_r_loc = R_tk.T @ n_r
+                    depth_l, depth_r = 0.008, 0.008
+            else:
+                R_tk = t.tank_rotmat()[:2, :2]
+                n_l_live = R_tk @ n_l_loc
+                n_r_live = R_tk @ n_r_loc
+                anc_l = txy + R_tk @ np.array([x_loc_l, y_loc_l])
+                anc_r = txy + R_tk @ np.array([x_loc_r, y_loc_r])
+                fa_l = float(np.linalg.norm(t._filtered_wrench["L"][:3]))
+                fa_r = float(np.linalg.norm(t._filtered_wrench["R"][:3]))
+                if wb_n > 39.5 or fn_l > 22.0 or fn_r > 22.0 or fa_l > 56.0 or fa_r > 56.0:
+                    depth_l = max(0.0, depth_l - 0.0035)
+                    depth_r = max(0.0, depth_r - 0.0035)
+                else:
+                    depth_l = float(
+                        np.clip(depth_l + np.clip(0.00022 * (18.5 - fn_l), -0.002, 0.0018), 0.0, 0.072)
+                    )
+                    depth_r = float(
+                        np.clip(depth_r + np.clip(0.00022 * (18.5 - fn_r), -0.002, 0.0018), 0.0, 0.072)
+                    )
+
+                pinched = fn_l >= 13.5 and fn_r >= 13.5
+                if pinched:
+                    pinch_ticks += 1
+                else:
+                    pinch_ticks = max(0, pinch_ticks - 2)
+                ramp = min(1.0, pinch_ticks / 12.0)
+                att = min(
+                    float(np.clip((43.0 - wb_n) / 10.0, 0.25, 1.0)),
+                    float(np.clip((62.0 - max(fa_l, fa_r)) / 10.0, 0.20, 1.0)),
+                )
+                pull_x = -0.052 * ramp * att
+                yaw_err = float(
+                    np.arctan2(np.sin(yaw0 - float(t.tank_yaw())), np.cos(yaw0 - float(t.tank_yaw())))
+                )
+                diff_x = float(np.clip(yaw_err * 0.12, -0.018, 0.018)) * ramp
+
+                pl_tgt = anc_l + n_l_live * depth_l + np.array([pull_x - diff_x, 0.0])
+                pr_tgt = anc_r + n_r_live * depth_r + np.array([pull_x + diff_x, 0.0])
+                for p_cmd_v, p_tgt_v, p_lv_v in ((pl_cmd, pl_tgt, pl_lv), (pr_cmd, pr_tgt, pr_lv)):
+                    lv = p_tgt_v - p_lv_v[:2]
+                    ln = float(np.linalg.norm(lv))
+                    if ln > 0.085:
+                        p_tgt_v = p_lv_v[:2] + lv * (0.085 / ln)
+                    step_v = p_tgt_v - p_cmd_v[:2]
+                    sn = float(np.linalg.norm(step_v))
+                    if sn > 0.010:
+                        step_v *= 0.010 / sn
+                    p_cmd_v[:2] += step_v
+
+            pl_cmd[2] = wz_l
+            pr_cmd[2] = wz_r
+
+            mid_x = 0.5 * (float(pl_cmd[0]) + float(pr_cmd[0]))
+            mid_y = 0.5 * (float(pl_cmd[1]) + float(pr_cmd[1]))
+            bxy = t.base_xy()
+            bx_des = float(np.clip(mid_x - 0.64, -0.24, +0.04))
+            by_des = float(np.clip(mid_y, -0.48, +0.16))
+            bx_n = float(bxy[0]) + float(np.clip(bx_des - float(bxy[0]), -0.008, 0.008))
+            by_n = float(bxy[1]) + float(np.clip(by_des - float(bxy[1]), -0.007, 0.007))
+            t.set_base_se2(bx_n, by_n, bw0)
+
+            ql_s, err_l = self.solve_ik_current_se2("L", pl_cmd, rot_l, q_l, iters=28, rot_weight=0.18)
+            qr_s, err_r = self.solve_ik_current_se2("R", pr_cmd, rot_r, q_r, iters=28, rot_weight=0.18)
+            if err_l > 0.042 or err_r > 0.042:
+                end_reason = f"ikerr_k{k}"
+                break
+            q_l_next = q_l + np.clip(ql_s - q_l, -0.045, 0.045)
+            q_r_next = q_r + np.clip(qr_s - q_r, -0.045, 0.045)
+            dt_l_c, dtbl_l_c, dcv_l_c = self.min_env_clearance(
+                "L", q_l_next, check_tank_non_hand=True, check_conveyor=True
+            )
+            dt_r_c, dtbl_r_c, dcv_r_c = self.min_env_clearance(
+                "R", q_r_next, check_tank_non_hand=True, check_conveyor=True
+            )
+            if (
+                dtbl_l_c < 0.008
+                or dtbl_r_c < 0.008
+                or dcv_l_c < 0.012
+                or dcv_r_c < 0.012
+                or (not both_touched and (dt_l_c < 0.001 or dt_r_c < 0.001))
+            ):
+                end_reason = f"env_k{k}"
+                break
+            q_l, q_r = q_l_next, q_r_next
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.step(10)
+            if k % record_every == 0:
+                self._snap()
+
+        pl_rel = t.data.site_xpos[t.tcp_site["L"]].copy()
+        pr_rel = t.data.site_xpos[t.tcp_site["R"]].copy()
+        for step_r in range(1, 16):
+            bxy_r = t.base_xy()
+            t.set_base_se2(max(-0.24, float(bxy_r[0]) - 0.006), float(bxy_r[1]), bw0)
+            dz_r = 0.0 if step_r <= 5 else 0.008 * (step_r - 5)
+            pl_t = np.array(
+                [pl_rel[0], pl_rel[1] - n_l_live[1] * (0.015 * step_r), wz_l + dz_r],
+                dtype=np.float64,
+            )
+            pr_t = np.array(
+                [pr_rel[0], max(-0.56, pr_rel[1] - n_r_live[1] * (0.015 * step_r)), wz_r + dz_r],
+                dtype=np.float64,
+            )
+            ql_s, _ = self.solve_ik_current_se2("L", pl_t, rot_l, q_l, iters=28, rot_weight=0.22)
+            qr_s, _ = self.solve_ik_current_se2("R", pr_t, rot_r, q_r, iters=28, rot_weight=0.22)
+            q_l = q_l + np.clip(ql_s - q_l, -0.042, 0.042)
+            q_r = q_r + np.clip(qr_s - q_r, -0.042, 0.042)
+            t.set_arm("L", q_l)
+            t.set_arm("R", q_r)
+            t.step(10)
+            if step_r % record_every == 0:
+                self._snap()
+            if (
+                step_r >= 8
+                and self.min_hand_tank_distance("L") >= 0.11
+                and self.min_hand_tank_distance("R") >= 0.11
+            ):
+                break
+        pl_bk = t.data.site_xpos[t.tcp_site["L"]].copy()
+        pr_bk = t.data.site_xpos[t.tcp_site["R"]].copy()
+        q_l, _ = self._move_arm_cartesian_line(
+            "L", np.array([pl_bk[0], pl_bk[1], hi_z]), rot_l, q_l, q_r,
+            n_steps=7, rot_weight=0.22, max_dq=0.045, check_clear=False, record_every=record_every,
+        )
+        q_r, _ = self._move_arm_cartesian_line(
+            "R", np.array([pr_bk[0], pr_bk[1], hi_z]), rot_r, q_r, q_l,
+            n_steps=7, rot_weight=0.22, max_dq=0.045, check_clear=False, record_every=record_every,
+        )
+        self.park_both_arms_west_high(record_every=record_every)
+
+        return {
+            "end": end_reason,
+            "wb_peak": round(wb_peak, 1),
+            "yaw": round(float(np.rad2deg(t.tank_yaw())), 2),
+            "xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+        }
+
+    def rotate_tank_inplace_lpg300(self, record_every: int = 3) -> dict:
+        """Rotate LPG-300 tank in-place from ~+45 deg CCW to ~-95..-99 deg (west station only)."""
+        t = self.task
+        # Clear stale solver warmstart from Phase 1 carry/drop for deterministic frictional contact entry
+        t.data.qacc_warmstart[:] = 0.0
+        mujoco.mj_forward(t.model, t.data)
+        self.park_both_arms_west_high(record_every=record_every)
+
+        lifted_north = False
+        wpull_cnt = 0
+        strokes = 0
+        for _ in range(15):
+            yaw_360 = (float(np.rad2deg(t.tank_yaw())) + 360.0) % 360.0
+            txy = t.data.xpos[t.tank_body][:2].copy()
+            if 258.0 <= yaw_360 <= 305.0 and abs(t.metrics.tank_yaw_delta_deg) >= 152.0:
+                break
+            strokes += 1
+
+            # Stage A: L spins +45 -> +86..94 deg
+            if yaw_360 < 86.0 and not lifted_north:
+                cands = self._pick_north_ccw_candidates(
+                    arm="L", x_max=0.78, y_min=-0.56, min_fneg=0.14,
+                    east_pen=1.2, north_bon=0.0, south_pen=0.0, min_tau_eff=0.32, top_k=3,
+                )
+                for p_hit, n_hit, t_ccw, *_ in cands:
+                    bw = float(np.deg2rad(-16.0))
+                    bx = float(
+                        np.clip(
+                            float(p_hit[0]) - (0.48 if float(n_hit[0]) > 0.35 else 0.60),
+                            -0.22,
+                            +0.04,
+                        )
+                    )
+                    by = float(np.clip(float(p_hit[1]) - 0.16, -0.60, +0.16))
+                    res = self.safe_sidewall_push_v2(
+                        "L", p_hit, n_hit, t_ccw,
+                        bx=bx, by=by, bw=bw, fn_tgt=21.0, max_tang_lead=0.040,
+                        max_depth_n=0.056, max_steps=190,
+                        stop_fn=lambda: 86.0 <= ((float(np.rad2deg(t.tank_yaw())) + 360.0) % 360.0) < 330.0,
+                        clamp_n_x_max=0.05,
+                        record_every=record_every,
+                    )
+                    if (
+                        res["end"]
+                        not in (
+                            "precheck_reject",
+                            "entry_cor_hi_abort",
+                            "entry_cor_wz_abort",
+                            "entry_glide_abort",
+                        )
+                        and res.get("fn_max", 0.0) >= 3.0
+                    ):
+                        break
+                continue
+
+            # Stage B1: R north-lift shifts tank clear of south stop blocks
+            if not lifted_north:
+                nl_cands = self._pick_south_wall_north_lift()
+                for p_hit, n_hit, td_nl, *_ in nl_cands:
+                    done_nl = False
+                    for bw_deg in (+20.0, +14.0):
+                        bw = float(np.deg2rad(bw_deg))
+                        bx = float(
+                            np.clip(
+                                float(p_hit[0]) - 0.60,
+                                -0.22,
+                                min(+0.04, float(txy[0]) - 0.74),
+                            )
+                        )
+                        by = float(np.clip(float(p_hit[1]) + 0.16, -0.52, +0.16))
+                        res = self.safe_sidewall_push_v2(
+                            "R", p_hit, n_hit, td_nl,
+                            bx=bx, by=by, bw=bw, fn_tgt=32.0, max_tang_lead=0.0,
+                            max_depth_n=0.11, max_steps=160,
+                            stop_fn=lambda: (
+                                float(t.data.xpos[t.tank_body][1]) >= +0.10
+                                or float(t.data.xpos[t.tank_body][0]) >= 0.92
+                            ),
+                            lock_x_world=False,
+                            dx_reach_lim=0.80,
+                            record_every=record_every,
+                        )
+                        if (
+                            res["end"]
+                            not in (
+                                "precheck_reject",
+                                "entry_cor_hi_abort",
+                                "entry_cor_wz_abort",
+                                "entry_glide_abort",
+                            )
+                            and res.get("fn_max", 0.0) >= 3.0
+                        ):
+                            lifted_north = (
+                                float(t.data.xpos[t.tank_body][1]) >= -0.06
+                                or float(t.data.xpos[t.tank_body][0]) >= 0.91
+                            )
+                            done_nl = True
+                            break
+                    if done_nl:
+                        break
+                continue
+
+            # Stage B2: Bimanual pure west-pull recentering near yaw ~ +92 deg
+            if yaw_360 < 120.0 and (
+                (wpull_cnt == 0 and float(txy[0]) > 0.78)
+                or (wpull_cnt == 1 and float(txy[0]) > 0.79)
+            ):
+                self.bimanual_west_pull_lpg300(tgt_x=0.75, max_steps=310, record_every=record_every)
+                wpull_cnt += 1
+                continue
+
+            # Stage C: Open-table CCW from ~+92 -> +144 (L), then +144 -> +276 = -84..-99 deg (R)
+            arms_order = ["L"] if yaw_360 < 144.0 else ["R"]
+            for try_arm in arms_order:
+                ep = 3.2 if try_arm == "L" else (2.4 if float(txy[0]) > 0.86 else 0.5)
+                nb = 0.0 if try_arm == "L" else (4.5 if float(txy[1]) < 0.14 else 1.5)
+                cands = self._pick_north_ccw_candidates(
+                    arm=try_arm,
+                    x_max=(1.03 if try_arm == "R" else 0.94),
+                    y_min=-0.56,
+                    min_fneg=0.11 if try_arm == "R" else 0.13,
+                    east_pen=ep,
+                    north_bon=nb,
+                    south_pen=3.0 if try_arm == "R" else 0.0,
+                    min_tau_eff=0.16,
+                    min_tau_n=(-0.02 if try_arm == "R" else -0.10),
+                    top_k=5,
+                )
+                if try_arm == "R" and cands:
+                    c_north = [c for c in cands if float(c[1][1]) >= 0.55]
+                    if c_north:
+                        cands = c_north + [c for c in cands if float(c[1][1]) < 0.55]
+                yaw_goal = 158.0 if try_arm == "L" else 276.0
+                pushed_ok = False
+                for p_hit, n_hit, t_ccw, *_ in cands:
+                    bw_r_deg = +38.0 if float(p_hit[0]) > 0.80 else +22.0
+                    bw = float(np.deg2rad(-16.0 if try_arm == "L" else bw_r_deg))
+                    bx = float(
+                        np.clip(
+                            float(p_hit[0]) - (0.48 if float(n_hit[0]) > 0.35 else 0.62),
+                            -0.22,
+                            +0.04,
+                        )
+                    )
+                    by = float(
+                        np.clip(
+                            float(p_hit[1]) + (-0.16 if try_arm == "L" else +0.10), -0.60, +0.16
+                        )
+                    )
+                    td_use = t_ccw.copy()
+                    tl_use = 0.040 if try_arm == "L" else 0.020
+                    if try_arm == "R" and (
+                        float(td_use[1]) < 0.0 or float(np.dot(td_use, n_hit)) > 0.25
+                    ):
+                        tl_use = 0.0
+                    res = self.safe_sidewall_push_v2(
+                        try_arm, p_hit, n_hit, td_use,
+                        bx=bx, by=by, bw=bw,
+                        fn_tgt=21.0 if try_arm == "L" else 22.0,
+                        max_tang_lead=tl_use,
+                        max_depth_n=0.070 if try_arm == "L" else 0.068,
+                        max_steps=200,
+                        stop_fn=lambda g=yaw_goal: g <= ((float(np.rad2deg(t.tank_yaw())) + 360.0) % 360.0) < 330.0,
+                        clamp_n_x_max=(-0.15 if try_arm == "L" else None),
+                        dx_reach_lim=(0.84 if try_arm == "R" else None),
+                        record_every=record_every,
+                    )
+                    if (
+                        res["end"]
+                        not in (
+                            "precheck_reject",
+                            "entry_cor_hi_abort",
+                            "entry_cor_wz_abort",
+                            "entry_glide_abort",
+                        )
+                        and res.get("fn_max", 0.0) >= 3.0
+                    ):
+                        pushed_ok = True
+                        break
+                if pushed_ok:
+                    break
+
+        y_fin = float(np.rad2deg(t.tank_yaw()))
+        return {
+            "strokes": strokes,
+            "final_yaw_deg": round(y_fin, 2),
+            "yaw_delta_deg": round(float(t.metrics.tank_yaw_delta_deg), 2),
+            "final_tank_xy": np.round(t.data.xpos[t.tank_body][:2], 3).tolist(),
+            "broken_after": int(t.metrics.broken),
+        }
