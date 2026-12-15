@@ -1,0 +1,572 @@
+{
+  "n_deduplicated_mcaps": 307,
+  "n_valid_mcaps": 307,
+  "gravity_compensated": false,
+  "by_batch_and_status": {
+    "长飞边": {
+      "可用": {
+        "max_F_N": {
+          "n": 95,
+          "p10": 63.44,
+          "p25": 68.59,
+          "p50": 72.04,
+          "p75": 77.44,
+          "p90": 85.9
+        },
+        "max_imp15_Ns": {
+          "n": 95,
+          "p10": 74.11,
+          "p25": 91.73,
+          "p50": 109.09,
+          "p75": 122.87,
+          "p90": 138.41
+        },
+        "max_imp40_Ns": {
+          "n": 95,
+          "p10": 6.56,
+          "p25": 8.21,
+          "p50": 11.29,
+          "p75": 15.61,
+          "p90": 19.03
+        },
+        "max_wrist_tau_Nm": {
+          "n": 95,
+          "p10": 14.59,
+          "p25": 15.46,
+          "p50": 16.25,
+          "p75": 17.81,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 95,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.01,
+          "p75": 0.02,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 8.0
+      },
+      "不可用": {
+        "max_F_N": {
+          "n": 25,
+          "p10": 35.38,
+          "p25": 68.73,
+          "p50": 78.2,
+          "p75": 86.45,
+          "p90": 98.15
+        },
+        "max_imp15_Ns": {
+          "n": 25,
+          "p10": 39.87,
+          "p25": 115.85,
+          "p50": 135.79,
+          "p75": 193.82,
+          "p90": 285.56
+        },
+        "max_imp40_Ns": {
+          "n": 25,
+          "p10": 3.68,
+          "p25": 12.81,
+          "p50": 22.16,
+          "p75": 39.53,
+          "p90": 59.08
+        },
+        "max_wrist_tau_Nm": {
+          "n": 25,
+          "p10": 11.08,
+          "p25": 16.12,
+          "p50": 17.87,
+          "p75": 20.0,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 25,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.01,
+          "p75": 0.02,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 9.7
+      }
+    },
+    "短飞边": {
+      "可用": {
+        "max_F_N": {
+          "n": 46,
+          "p10": 45.11,
+          "p25": 49.67,
+          "p50": 55.3,
+          "p75": 63.51,
+          "p90": 83.78
+        },
+        "max_imp15_Ns": {
+          "n": 46,
+          "p10": 116.56,
+          "p25": 132.06,
+          "p50": 179.33,
+          "p75": 250.33,
+          "p90": 340.3
+        },
+        "max_imp40_Ns": {
+          "n": 46,
+          "p10": 0.61,
+          "p25": 2.91,
+          "p50": 8.61,
+          "p75": 23.55,
+          "p90": 40.85
+        },
+        "max_wrist_tau_Nm": {
+          "n": 46,
+          "p10": 14.36,
+          "p25": 15.25,
+          "p50": 16.5,
+          "p75": 18.28,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 46,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.02,
+          "p75": 0.02,
+          "p90": 0.03
+        },
+        "grav_leak_est_n_p50": 11.2
+      },
+      "不可用": {
+        "max_F_N": {
+          "n": 76,
+          "p10": 47.86,
+          "p25": 56.22,
+          "p50": 62.16,
+          "p75": 73.55,
+          "p90": 112.11
+        },
+        "max_imp15_Ns": {
+          "n": 76,
+          "p10": 149.12,
+          "p25": 182.31,
+          "p50": 226.93,
+          "p75": 316.04,
+          "p90": 455.31
+        },
+        "max_imp40_Ns": {
+          "n": 76,
+          "p10": 1.82,
+          "p25": 6.6,
+          "p50": 18.07,
+          "p75": 44.34,
+          "p90": 119.51
+        },
+        "max_wrist_tau_Nm": {
+          "n": 76,
+          "p10": 14.93,
+          "p25": 16.12,
+          "p50": 17.96,
+          "p75": 20.0,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 76,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.02,
+          "p75": 0.02,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 11.3
+      }
+    },
+    "长": {
+      "可用": {
+        "max_F_N": {
+          "n": 18,
+          "p10": 61.4,
+          "p25": 65.61,
+          "p50": 68.16,
+          "p75": 72.58,
+          "p90": 75.18
+        },
+        "max_imp15_Ns": {
+          "n": 18,
+          "p10": 94.55,
+          "p25": 102.93,
+          "p50": 117.47,
+          "p75": 145.79,
+          "p90": 185.84
+        },
+        "max_imp40_Ns": {
+          "n": 18,
+          "p10": 5.97,
+          "p25": 7.67,
+          "p50": 10.77,
+          "p75": 14.84,
+          "p90": 21.12
+        },
+        "max_wrist_tau_Nm": {
+          "n": 18,
+          "p10": 14.53,
+          "p25": 16.15,
+          "p50": 16.69,
+          "p75": 17.72,
+          "p90": 18.38
+        },
+        "track_err_p95_rad": {
+          "n": 18,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.01,
+          "p75": 0.02,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 8.1
+      },
+      "不可用": {
+        "max_F_N": {
+          "n": 15,
+          "p10": 67.7,
+          "p25": 69.32,
+          "p50": 74.79,
+          "p75": 78.95,
+          "p90": 80.48
+        },
+        "max_imp15_Ns": {
+          "n": 15,
+          "p10": 93.67,
+          "p25": 165.72,
+          "p50": 211.68,
+          "p75": 242.06,
+          "p90": 330.01
+        },
+        "max_imp40_Ns": {
+          "n": 15,
+          "p10": 7.46,
+          "p25": 17.6,
+          "p50": 32.91,
+          "p75": 46.94,
+          "p90": 51.14
+        },
+        "max_wrist_tau_Nm": {
+          "n": 15,
+          "p10": 15.06,
+          "p25": 16.37,
+          "p50": 17.25,
+          "p75": 18.44,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 15,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.01,
+          "p75": 0.02,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 9.9
+      }
+    },
+    "短": {
+      "可用": {
+        "max_F_N": {
+          "n": 15,
+          "p10": 47.7,
+          "p25": 49.03,
+          "p50": 51.0,
+          "p75": 57.64,
+          "p90": 68.78
+        },
+        "max_imp15_Ns": {
+          "n": 15,
+          "p10": 196.31,
+          "p25": 203.53,
+          "p50": 262.49,
+          "p75": 301.05,
+          "p90": 323.73
+        },
+        "max_imp40_Ns": {
+          "n": 15,
+          "p10": 0.49,
+          "p25": 1.29,
+          "p50": 4.54,
+          "p75": 15.43,
+          "p90": 29.58
+        },
+        "max_wrist_tau_Nm": {
+          "n": 15,
+          "p10": 14.4,
+          "p25": 15.69,
+          "p50": 17.0,
+          "p75": 18.81,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 15,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.01,
+          "p75": 0.01,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 11.4
+      },
+      "不可用": {
+        "max_F_N": {
+          "n": 17,
+          "p10": 48.82,
+          "p25": 54.99,
+          "p50": 60.41,
+          "p75": 66.24,
+          "p90": 98.28
+        },
+        "max_imp15_Ns": {
+          "n": 17,
+          "p10": 219.28,
+          "p25": 276.43,
+          "p50": 314.12,
+          "p75": 343.64,
+          "p90": 634.7
+        },
+        "max_imp40_Ns": {
+          "n": 17,
+          "p10": 2.48,
+          "p25": 8.65,
+          "p50": 17.63,
+          "p75": 40.02,
+          "p90": 200.43
+        },
+        "max_wrist_tau_Nm": {
+          "n": 17,
+          "p10": 15.54,
+          "p25": 16.25,
+          "p50": 18.12,
+          "p75": 19.46,
+          "p90": 20.0
+        },
+        "track_err_p95_rad": {
+          "n": 17,
+          "p10": 0.01,
+          "p25": 0.01,
+          "p50": 0.01,
+          "p75": 0.02,
+          "p90": 0.02
+        },
+        "grav_leak_est_n_p50": 12.0
+      }
+    }
+  },
+  "deterministic_safety_rules": {
+    "best_low_false_alarm_stall_rule": {
+      "F_peak_N": 85.0,
+      "imp40_Ns": 30.0,
+      "track_err_max_rad": 0.4,
+      "all_307": {
+        "n": 307,
+        "tp": 53,
+        "fp": 24,
+        "fn": 80,
+        "tn": 150,
+        "precision": 0.688,
+        "recall": 0.398,
+        "f1": 0.505,
+        "false_alarm_rate": 0.138
+      },
+      "short_flash": {
+        "n": 154,
+        "tp": 32,
+        "fp": 11,
+        "fn": 61,
+        "tn": 50,
+        "precision": 0.744,
+        "recall": 0.344,
+        "f1": 0.471,
+        "false_alarm_rate": 0.18
+      },
+      "long_flash": {
+        "n": 153,
+        "tp": 21,
+        "fp": 13,
+        "fn": 19,
+        "tn": 100,
+        "precision": 0.618,
+        "recall": 0.525,
+        "f1": 0.568,
+        "false_alarm_rate": 0.115
+      }
+    },
+    "pure_75N_envelope_on_factory_data": {
+      "all_307": {
+        "n": 307,
+        "tp": 41,
+        "fp": 47,
+        "fn": 92,
+        "tn": 127,
+        "precision": 0.466,
+        "recall": 0.308,
+        "f1": 0.371,
+        "false_alarm_rate": 0.27
+      },
+      "short_flash": {
+        "n": 154,
+        "tp": 18,
+        "fp": 8,
+        "fn": 75,
+        "tn": 53,
+        "precision": 0.692,
+        "recall": 0.194,
+        "f1": 0.303,
+        "false_alarm_rate": 0.131
+      },
+      "long_flash": {
+        "n": 153,
+        "tp": 23,
+        "fp": 39,
+        "fn": 17,
+        "tn": 74,
+        "precision": 0.371,
+        "recall": 0.575,
+        "f1": 0.451,
+        "false_alarm_rate": 0.345
+      }
+    },
+    "note": "Factory 75 N raw peak includes ~15-25 N wrist-rotation gravity leak before 6214 static F/T compensation; keep 75 N hard abort on gravity-compensated net force and add sustained >40 N overload impulse cutoff for stall detection."
+  },
+  "dr_recommendations": {
+    "gravity_compensated": false,
+    "empirical_factory_peel_force_bracket_N": {
+      "line2_ok_short_p10_p90_raw": [
+        45.8,
+        78.4
+      ],
+      "line2_ok_long_p10_p90_raw": [
+        63.1,
+        85.5
+      ],
+      "line2_fail_short_p25_p75_raw": [
+        55.6,
+        70.2
+      ]
+    },
+    "line1_tank_deflash_task_dr_ranges": {
+      "target_wrist_peel_force_warm_N": [
+        30.8,
+        85.5
+      ],
+      "target_wrist_peel_force_hard_N": [
+        85.5,
+        105.5
+      ],
+      "warm_node_break_range_N": [
+        13.0,
+        21.0
+      ],
+      "cooled_node_break_range_N": [
+        22.0,
+        30.0
+      ],
+      "clip_break_force_warm_range_N": [
+        30.0,
+        52.0
+      ],
+      "warm_fracture_impulse_range_Ns": [
+        0.3,
+        0.7
+      ],
+      "existing_line1_task_defaults_cover_factory_regime": true
+    }
+  },
+  "factory_photometry": {
+    "n_factory_episodes_sampled": 15,
+    "real_factory": {
+      "head_cam": {
+        "n_frames": 60,
+        "lum_mean": 91.9966,
+        "lum_std": 66.7392,
+        "lum_p10": 18.6785,
+        "lum_p90": 195.9278,
+        "specular_sat_frac": 0.0455,
+        "dark_hdpe_frac": 0.142,
+        "lum_mean_p10_p90": [
+          82.4,
+          107.0
+        ]
+      },
+      "L_wrist_cam": {
+        "n_frames": 60,
+        "lum_mean": 80.0917,
+        "lum_std": 57.9023,
+        "lum_p10": 13.8241,
+        "lum_p90": 153.0742,
+        "specular_sat_frac": 0.0386,
+        "dark_hdpe_frac": 0.2526,
+        "lum_mean_p10_p90": [
+          42.7,
+          103.4
+        ]
+      },
+      "R_wrist_cam": {
+        "n_frames": 60,
+        "lum_mean": 64.3558,
+        "lum_std": 50.3899,
+        "lum_p10": 12.5209,
+        "lum_p90": 132.212,
+        "specular_sat_frac": 0.0139,
+        "dark_hdpe_frac": 0.2791,
+        "lum_mean_p10_p90": [
+          46.9,
+          101.0
+        ]
+      }
+    },
+    "sim_baseline": {
+      "renderer": "classic_gl",
+      "cameras": {
+        "head_cam": {
+          "lum_mean": 58.9307,
+          "lum_std": 44.5731,
+          "lum_p10": 13.1444,
+          "lum_p90": 114.4504,
+          "specular_sat_frac": 0.0,
+          "dark_hdpe_frac": 0.4329
+        },
+        "L_wrist_cam": {
+          "lum_mean": 85.0679,
+          "lum_std": 55.9258,
+          "lum_p10": 23.8636,
+          "lum_p90": 168.957,
+          "specular_sat_frac": 0.0008,
+          "dark_hdpe_frac": 0.1082
+        },
+        "R_wrist_cam": {
+          "lum_mean": 127.7561,
+          "lum_std": 63.4256,
+          "lum_p10": 34.0802,
+          "lum_p90": 179.8888,
+          "specular_sat_frac": 0.0063,
+          "dark_hdpe_frac": 0.0339
+        }
+      }
+    },
+    "recommended_filament_dr": {
+      "head_real_to_sim_lum_ratio": 1.56,
+      "ibl_intensity_range": [
+        24000.0,
+        56000.0
+      ],
+      "exposure_gain_range": [
+        0.75,
+        1.35
+      ],
+      "table_roughness_range": [
+        0.22,
+        0.55
+      ],
+      "hdpe_roughness_range": [
+        0.35,
+        0.72
+      ],
+      "glare_augmentation": "Real factory head_cam specular saturation is 0.045 (vs sim 0.000); randomize overhead LED intensity & specular reflection."
+    }
+  }
+}

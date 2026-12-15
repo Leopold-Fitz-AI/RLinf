@@ -5,15 +5,27 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import Literal
 
 from mujoco.studio import messages
+
+ActionName = Literal[
+    "manual",
+    "lock_nx",
+    "peel_negy",
+    "break_ear_slow",
+    "peel_ear_fast",
+    "peel_posy",
+    "reset",
+    "randomize_tank",
+]
 
 
 @dataclasses.dataclass(frozen=True)
 class ActionCommandEvent(messages.Event):
     """UI -> sim: switch active interactive peeling/pulling demo or reset tank."""
 
-    action: str = "manual"  # manual | lock_nx | peel_negy | break_ear_slow | peel_ear_fast | peel_posy | reset
+    action: ActionName = "manual"
 
 
 @dataclasses.dataclass(frozen=True)

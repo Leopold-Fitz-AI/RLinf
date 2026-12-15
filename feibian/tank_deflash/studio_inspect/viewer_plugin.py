@@ -69,6 +69,9 @@ class TankClipViewerPlugin(plugin.ViewerPlugin):
             if imgui.Button("Reset Tank###BtnReset"):
                 self._send_action("reset")
             imgui.SameLine()
+            if imgui.Button("Randomize Tank Pose###BtnRandomTank"):
+                self._send_action("randomize_tank")
+            imgui.SameLine()
             if imgui.Button("Manual / Stop###BtnManual"):
                 self._send_action("manual")
 

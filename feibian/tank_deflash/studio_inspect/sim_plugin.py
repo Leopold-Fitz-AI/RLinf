@@ -14,11 +14,25 @@ from mujoco.studio import messages
 from mujoco.studio import plugin
 import numpy as np
 
-LAYOUT_PATH = (
-    Path(__file__).resolve().parent.parent
+_TANK_DEFLASH_DIR = Path(__file__).resolve().parent.parent
+if str(_TANK_DEFLASH_DIR) not in sys.path:
+    sys.path.insert(0, str(_TANK_DEFLASH_DIR))
+
+from tank_spawn import (  # noqa: E402
+    TankSpawnMode,
+    TankSpawnSpec,
+    WorkbenchSpawnGeometry,
+    sample_tank_pose,
+)
+
+_LATEST_LAYOUT_PATH = (
+    _TANK_DEFLASH_DIR
     / "assets"
-    / "scene"
-    / "scene_layout_lpg300.json"
+    / "latest_gripper_scene"
+    / "scene_layout_latest_gripper.json"
+)
+_LEGACY_LAYOUT_PATH = (
+    _TANK_DEFLASH_DIR / "assets" / "scene" / "scene_layout_lpg300.json"
 )
 
 ARM_JOINTS = (
@@ -70,9 +84,18 @@ class TankClipSimPlugin(plugin.SimPlugin):
     _last_tel_time: float = -1.0
     _layout: dict | None = None
     _tank_body: int = -1
+    _tank_qadr: int = 0
     _tank_dofadr: int = 0
+    _tank_xml_pos0: np.ndarray | None = None
+    _tank_xml_quat0: np.ndarray | None = None
     _tank_pos0: np.ndarray | None = None
     _tank_quat0: np.ndarray | None = None
+    _spawn_geometry: WorkbenchSpawnGeometry | None = None
+    _spawn_rng: np.random.Generator | None = None
+    _flex_qadrs: dict | None = None
+    _ear_qadrs: list | None = None
+    _clip_boss_infos: list | None = None
+    _bolster_infos: list | None = None
     _base_flex_stiffness: np.ndarray | None = None
     _base_flex_bending: np.ndarray | None = None
     _seam_eqs: dict | None = None
@@ -100,12 +123,37 @@ class TankClipSimPlugin(plugin.SimPlugin):
     _ear_neck_eff_n: float = 13.0
     _robot_park_ctrl: np.ndarray | None = None
 
+    @staticmethod
+    def _resolve_layout_path(model: mujoco.MjModel) -> Path:
+        has_latest_gripper = (
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "L_lg_base_rails_vis")
+            >= 0
+        )
+        if has_latest_gripper and _LATEST_LAYOUT_PATH.exists():
+            return _LATEST_LAYOUT_PATH
+        if _LEGACY_LAYOUT_PATH.exists():
+            return _LEGACY_LAYOUT_PATH
+        return _LATEST_LAYOUT_PATH
+
     def _init_from_model(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
         """One-time model inspection + zoned flex elasticity (idempotent across resets & hot reloads)."""
         if self._model_id != id(model) or not self._initialized:
-            self._layout = json.loads(LAYOUT_PATH.read_text(encoding="utf-8"))
+            layout_path = self._resolve_layout_path(model)
+            self._layout = json.loads(layout_path.read_text(encoding="utf-8"))
             self._tank_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "tank")
-            self._tank_dofadr = int(model.jnt_dofadr[model.body_jntadr[self._tank_body]])
+            tank_jid = int(model.body_jntadr[self._tank_body])
+            self._tank_qadr = int(model.jnt_qposadr[tank_jid])
+            self._tank_dofadr = int(model.jnt_dofadr[tank_jid])
+
+            d_ref = mujoco.MjData(model)
+            mujoco.mj_forward(model, d_ref)
+            self._tank_xml_pos0 = d_ref.xpos[self._tank_body].copy()
+            self._tank_xml_quat0 = d_ref.xquat[self._tank_body].copy()
+            self._spawn_geometry = WorkbenchSpawnGeometry.from_model_and_layout(
+                model, self._layout, self._tank_xml_pos0, self._tank_xml_quat0
+            )
+            if self._spawn_rng is None:
+                self._spawn_rng = np.random.default_rng(0)
 
             # Cache pristine unscaled XML flex arrays per MjModel instance so neither resets nor
             # Studio hot reloads can ever compound-scale model.flex_stiffness / model.flex_bending!
@@ -124,11 +172,15 @@ class TankClipSimPlugin(plugin.SimPlugin):
             self._seam_cols = {}
             self._seam_zones = {}
             self._flex_body_ids = {}
+            self._flex_qadrs = {}
             self._clip_meta = {}
+            self._clip_boss_infos = []
+            self._bolster_infos = []
             self._clip_order = []
             self._ear_seam_eqs = []
             self._ear_neck_eqs = []
             self._ear_body_ids = []
+            self._ear_qadrs = []
             self._ear_dofadrs = []
             self._ear_lip_vids = []
             self._ear_nu = 0
@@ -147,6 +199,23 @@ class TankClipSimPlugin(plugin.SimPlugin):
                     mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{fname}_{v}")
                     for v in range(cnt)
                 ]
+                self._flex_qadrs[side_name] = [
+                    int(model.jnt_qposadr[model.body_jntadr[b]])
+                    for b in self._flex_body_ids[side_name]
+                ]
+                for bol in fmeta.get("bolsters", []):
+                    bol_bid = mujoco.mj_name2id(
+                        model, mujoco.mjtObj.mjOBJ_BODY, str(bol["body_name"])
+                    )
+                    if bol_bid >= 0:
+                        self._bolster_infos.append(
+                            {
+                                "qadr": int(model.jnt_qposadr[model.body_jntadr[bol_bid]]),
+                                "pos_in_tank": np.asarray(
+                                    bol["pos_in_tank"], dtype=np.float64
+                                ),
+                            }
+                        )
                 eqs = [
                     mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, en)
                     for en in fmeta["seam_eq_names"]
@@ -179,6 +248,22 @@ class TankClipSimPlugin(plugin.SimPlugin):
                         "paired_clip_eq_id": None,
                     }
                     self._clip_order.append(eid)
+                    boss_name = c.get("boss_body_name")
+                    if boss_name:
+                        boss_bid = mujoco.mj_name2id(
+                            model, mujoco.mjtObj.mjOBJ_BODY, str(boss_name)
+                        )
+                        if boss_bid >= 0:
+                            self._clip_boss_infos.append(
+                                {
+                                    "boss_qadr": int(
+                                        model.jnt_qposadr[model.body_jntadr[boss_bid]]
+                                    ),
+                                    "boss_pos_in_tank": np.asarray(
+                                        c["boss_pos_in_tank"], dtype=np.float64
+                                    ),
+                                }
+                            )
 
                 if side_name == "neg_y" and fmeta.get("sub_flex_ear"):
                     em = fmeta["sub_flex_ear"]
@@ -195,6 +280,10 @@ class TankClipSimPlugin(plugin.SimPlugin):
                                 model, mujoco.mjtObj.mjOBJ_BODY, f"{em['name']}_{v}"
                             )
                             for v in range(ecnt)
+                        ]
+                        self._ear_qadrs = [
+                            int(model.jnt_qposadr[model.body_jntadr[b]])
+                            for b in self._ear_body_ids
                         ]
                         self._ear_dofadrs = [
                             int(model.jnt_dofadr[model.body_jntadr[b]])
@@ -522,6 +611,48 @@ class TankClipSimPlugin(plugin.SimPlugin):
         if self._initialized and self.handle.model is not None:
             self._apply_physics_params(self.handle.model)
 
+    def _set_tank_and_flex_pose(
+        self, model: mujoco.MjModel, data: mujoco.MjData, pos: np.ndarray, quat: np.ndarray
+    ) -> None:
+        pos = np.asarray(pos, dtype=np.float64)
+        quat = np.asarray(quat, dtype=np.float64)
+        data.qpos[self._tank_qadr : self._tank_qadr + 3] = pos
+        data.qpos[self._tank_qadr + 3 : self._tank_qadr + 7] = quat
+
+        rot = np.zeros(9)
+        mujoco.mju_quat2Mat(rot, quat)
+        R = rot.reshape(3, 3)
+
+        rot0 = np.zeros(9)
+        mujoco.mju_quat2Mat(rot0, self._tank_xml_quat0)
+        R0 = rot0.reshape(3, 3)
+        for side_name, fmeta in self._layout["flex_sides"].items():
+            v_local = np.asarray(fmeta["vertices_in_tank"], dtype=np.float64)
+            for vid, qadr in enumerate(self._flex_qadrs[side_name]):
+                p0_w = self._tank_xml_pos0 + R0 @ v_local[vid]
+                p_w = pos + R @ v_local[vid]
+                data.qpos[qadr : qadr + 3] = p_w - p0_w
+            if side_name == "neg_y" and fmeta.get("sub_flex_ear") and self._ear_qadrs:
+                ev_local = np.asarray(
+                    fmeta["sub_flex_ear"]["vertices_in_tank"], dtype=np.float64
+                )
+                for vid, qadr in enumerate(self._ear_qadrs):
+                    p0_w = self._tank_xml_pos0 + R0 @ ev_local[vid]
+                    p_w = pos + R @ ev_local[vid]
+                    data.qpos[qadr : qadr + 3] = p_w - p0_w
+        for cinfo in self._clip_boss_infos:
+            qadr = cinfo["boss_qadr"]
+            if qadr >= 0:
+                data.qpos[qadr : qadr + 3] = pos + R @ cinfo["boss_pos_in_tank"]
+                data.qpos[qadr + 3 : qadr + 7] = quat
+        for binfo in self._bolster_infos:
+            qadr = binfo["qadr"]
+            if qadr >= 0:
+                data.qpos[qadr : qadr + 3] = pos + R @ binfo["pos_in_tank"]
+                data.qpos[qadr + 3 : qadr + 7] = quat
+        data.qvel[:] = 0.0
+        mujoco.mj_forward(model, data)
+
     @messages.handler
     def on_action_command(self, event: user_messages.ActionCommandEvent) -> None:
         model, data = self.handle.model, self.handle.data
@@ -533,6 +664,25 @@ class TankClipSimPlugin(plugin.SimPlugin):
             mujoco.mj_resetData(model, data)
             self.action = "manual"
             self._reset_sim_state(model, data)
+            self._publish_telemetry(data)
+            return
+        if event.action == "randomize_tank":
+            mujoco.mj_resetData(model, data)
+            self.action = "manual"
+            self._reset_sim_state(model, data)
+            if self._spawn_geometry is not None and self._spawn_rng is not None:
+                sp = sample_tank_pose(
+                    self._spawn_geometry,
+                    TankSpawnSpec(mode=TankSpawnMode.TABLE_RANDOM),
+                    self._spawn_rng,
+                )
+                self._set_tank_and_flex_pose(model, data, sp.pos, sp.quat)
+                self._tank_pos0 = data.xpos[self._tank_body].copy()
+                self._tank_quat0 = data.xquat[self._tank_body].copy()
+                self._seam_ref_in_tank = [
+                    self._offset_in_tank(model, data, eq) for eq in range(model.neq)
+                ]
+                self._reset_fracture_state(model, data)
             self._publish_telemetry(data)
             return
         if event.action == "manual":

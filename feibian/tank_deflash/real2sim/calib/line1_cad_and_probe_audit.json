@@ -1,0 +1,45 @@
+{
+  "cad_audit": {
+    "sim_mesh": "tank_body.obj",
+    "cad_mesh": "G426_tank_shell_viz.stl",
+    "sim_extents_sorted_m": [
+      0.9582,
+      0.4577,
+      0.319
+    ],
+    "cad_extents_sorted_m": [
+      0.9222,
+      0.441,
+      0.3125
+    ],
+    "sim_over_cad_scale_ratios": [
+      1.039,
+      1.0378,
+      1.0209
+    ],
+    "mean_scale_ratio": 1.0326,
+    "pca_surface_rms_mm": 11.21,
+    "pca_surface_rms_after_uniform_scale_mm": 8.69,
+    "diagnosis": "Sim tank_body.obj is +3.26% uniformly larger than G426 CAD (surface RMS drops from 11.2 mm to 8.7 mm after uniform scaling)."
+  },
+  "self_test": {
+    "ft_mass_err_pct": 0.043,
+    "ft_rot_err_deg": 0.193,
+    "table_mu_static_err_pct": 0.824,
+    "table_mu_kinetic_err_pct": 0.111,
+    "pad_solution": {
+      "normal_stiffness_N_per_m": 4486.7,
+      "recommended_solref_timeconst": 0.0211,
+      "recommended_solref_dampratio": 1.0,
+      "mu_pad_tank": 0.9189
+    },
+    "joint_friction_solution": {
+      "frictionloss_Nm": 3.1769,
+      "damping_Nms_per_rad": 1.4533,
+      "tau_bias_Nm": 0.3541,
+      "rmse_Nm": 0.1451
+    },
+    "charuco_a4_png": "/Users/leopoldfitz/Documents/GitHub/RLinf/feibian/tank_deflash/real2sim/calib/charuco_a4_7x5_35mm.png",
+    "all_self_tests_passed": true
+  }
+}
