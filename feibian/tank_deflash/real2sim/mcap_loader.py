@@ -4,16 +4,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
 import struct
-from typing import Any
+from dataclasses import dataclass
+from pathlib import Path
 
-import av
-import cv2
-from mcap.reader import make_reader
 import numpy as np
 
 REAL_JOINT_NAMES: tuple[str, ...] = (
@@ -49,7 +45,9 @@ CAM_TOPICS: dict[str, str] = {
     "R_wrist_cam": "/robot/topic/rdap/wrist_right_color_h264",
 }
 
-DEFAULT_STEREO_CALIB_PATH = Path(__file__).resolve().parent / "calib" / "stereo_params.json"
+DEFAULT_STEREO_CALIB_PATH = (
+    Path(__file__).resolve().parent / "calib" / "stereo_params.json"
+)
 
 
 def _align_cdr(p: int, a: int) -> int:
@@ -155,6 +153,8 @@ def decode_compressed_video(pl: memoryview) -> tuple[float, bytes]:
 
 
 def decode_h264_rgb(vbytes: bytes) -> np.ndarray:
+    import av
+
     codec = av.CodecContext.create("h264", "r")
     frames = codec.decode(av.Packet(vbytes))
     if not frames:
@@ -183,17 +183,32 @@ class StereoLeftUndistorter:
         top_crop_frac: float = 0.35,
         side_crop_frac: float = 0.08,
         alpha: float = 0.0,
+        cam_key: str = "camL",
+        isotropic: bool = True,
     ) -> "StereoLeftUndistorter":
+        """Build undistorter for 6214 stereo_left_h264 from calibrated stereo_params.json."""
         data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
-        c = data["camL"]
+        c = data[cam_key]
         k_raw = np.array(
             [[c["fx"], 0.0, c["cx"]], [0.0, c["fy"], c["cy"]], [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
         dist = np.array(c["distortion_coeffs"][:8], dtype=np.float64)
         w, h = 1280, 720
-        k_new, _ = cv2.getOptimalNewCameraMatrix(k_raw, dist, (w, h), alpha, (w, h))
-        map1, map2 = cv2.initUndistortRectifyMap(k_raw, dist, None, k_new, (w, h), cv2.CV_16SC2)
+        import cv2
+
+        if isotropic:
+            # Square-pixel centered pinhole (0.00% black border at fy=428.45) matching MuJoCo camera geometry
+            f_iso = float(c["fy"])
+            k_new = np.array(
+                [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+        else:
+            k_new, _ = cv2.getOptimalNewCameraMatrix(k_raw, dist, (w, h), alpha, (w, h))
+        map1, map2 = cv2.initUndistortRectifyMap(
+            k_raw, dist, None, k_new, (w, h), cv2.CV_16SC2
+        )
         x0 = int(round(w * side_crop_frac))
         x1 = int(round(w * (1.0 - side_crop_frac)))
         y0 = int(round(h * top_crop_frac))
@@ -227,7 +242,20 @@ class StereoLeftUndistorter:
         return math.degrees(2.0 * math.atan(0.5 * self.raw_size[1] / fy))
 
     def undistort(self, rgb: np.ndarray) -> np.ndarray:
+        import cv2
+
         return cv2.remap(rgb, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
+
+    def crop_rendered(self, full_rgb: np.ndarray) -> np.ndarray:
+        """Apply the exact same proportional ROI crop to a full-frame (16:9) rendered image."""
+        h, w = full_rgb.shape[:2]
+        rw, rh = self.raw_size
+        x0, y0, x1, y1 = self.roi_xyxy
+        cx0 = int(round(x0 * w / rw))
+        cx1 = int(round(x1 * w / rw))
+        cy0 = int(round(y0 * h / rh))
+        cy1 = int(round(y1 * h / rh))
+        return full_rgb[cy0:cy1, cx0:cx1]
 
     def undistort_and_crop(self, rgb: np.ndarray) -> np.ndarray:
         undist = self.undistort(rgb)
@@ -278,10 +306,14 @@ def load_real_episode(path: Path | str, load_video_bytes: bool = False) -> RealE
     gc_t_l, gc_p_l, gc_t_r, gc_p_r = [], [], [], []
     cam_t: dict[str, list[float]] = {k: [] for k in CAM_TOPICS}
     cam_lt: dict[str, list[float]] = {k: [] for k in CAM_TOPICS}
-    cam_bytes: dict[str, list[bytes]] | None = {k: [] for k in CAM_TOPICS} if load_video_bytes else None
+    cam_bytes: dict[str, list[bytes]] | None = (
+        {k: [] for k in CAM_TOPICS} if load_video_bytes else None
+    )
 
     topic_to_cam = {v: k for k, v in CAM_TOPICS.items()}
     arm_id_to_col = {jid: i for i, jid in enumerate(ARM_IDS)}
+
+    from mcap.reader import make_reader
 
     with open(p, "rb") as f:
         reader = make_reader(f)
