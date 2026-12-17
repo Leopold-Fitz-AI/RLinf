@@ -107,10 +107,17 @@ def _sample_int_inclusive(u: float, lo: int, hi: int) -> int:
 
 
 def _center_yaw_for_skill(skill: SkillKind) -> float:
-    """Return nominal tank yaw (rad) so the target flash faces the fixed-base robot on -Y."""
+    """Return nominal tank yaw (rad) so the target flash faces the robot stance."""
     if skill == SkillKind.PEEL_SHORT_FIXED:
-        # Short flash lives on +Y in tank frame; rotating by pi puts it facing -Y toward the robot.
+        # Short flash lives on +Y in tank frame; rotating by pi puts it facing -Y toward South base.
         return math.pi
+    if skill in (
+        SkillKind.PEEL_SHORT_WEST,
+        SkillKind.FUNNEL_WEST_ALIGN,
+        SkillKind.CHAINED_WEST_CYCLE,
+    ):
+        # On West corridor (base facing +X), yaw=+pi/2 puts +Y short flash facing -X toward base.
+        return 0.5 * math.pi
     return 0.0
 
 
@@ -437,44 +444,80 @@ class FeasibleStratifiedSampler:
 
     def _build_candidate_spec(self, skill: SkillKind, u: np.ndarray, ep_id: int) -> EpisodeSpec:
         dr = self.dr
-        tx = _lerp(float(u[0]), *dr.tank_x_range)
-        ty = _lerp(float(u[1]), *dr.tank_y_range)
-        if skill == SkillKind.ALIGN_SOUTH_FIXED:
-            nx, ny = self._nominal_tank_xy
-            # Keep tank south of nominal Y (-1.5 cm margin) so direct zero-normal-load
-            # +X/-X/+Y sidewall pushes always reduce alignment error by >= 4 cm at any mu_table.
-            ty = min(ty, ny - 0.015)
-            dx = tx - nx
-            dy = ty - ny
-            dist = math.hypot(dx, dy)
-            min_offset = 0.065
-            if dist < min_offset:
-                if dist < 1e-6:
-                    ang = -math.pi * float(u[16])  # lower hemisphere (south / left / right)
-                    ux_d, uy_d = math.cos(ang), math.sin(ang)
-                else:
-                    ux_d, uy_d = dx / dist, dy / dist
-                target_r = min_offset + 0.025 * float(u[17])
-                tx = float(np.clip(nx + ux_d * target_r, dr.tank_x_range[0], dr.tank_x_range[1]))
-                ty = float(np.clip(ny + uy_d * target_r, dr.tank_y_range[0], min(dr.tank_y_range[1], ny - 0.015)))
-                rem_dy = ty - ny
-                if math.hypot(tx - nx, rem_dy) < min_offset:
-                    req_dx = math.sqrt(max(0.0, min_offset * min_offset - rem_dy * rem_dy))
-                    sign_x = 1.0 if ux_d >= 0.0 else -1.0
-                    cand_x = nx + sign_x * req_dx
-                    if dr.tank_x_range[0] <= cand_x <= dr.tank_x_range[1]:
-                        tx = cand_x
-                    else:
-                        tx = float(
-                            np.clip(nx - sign_x * req_dx, dr.tank_x_range[0], dr.tank_x_range[1])
-                        )
-        if skill == SkillKind.RECOVERY_PEEL:
-            # Exercise recovery across both long (-Y, yaw ~ 0) and short (+Y, yaw ~ pi) flashes.
-            yaw_center = math.pi if (self._per_skill_accepted[skill.value] % 2 == 1) else 0.0
+        base_se2 = self._station_spec.get_base_se2(skill)
+        basin = self._station_spec.get_basin(skill)
+
+        if skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.CHAINED_SOUTH_CYCLE):
+            # Wide production drop distribution shifted to the station's South nominal center.
+            shift_x = basin.center_x - 0.90
+            shift_y = basin.center_y - (-0.24)
+            tx = _lerp(float(u[0]), dr.funnel_south_x_range[0] + shift_x, dr.funnel_south_x_range[1] + shift_x)
+            ty = _lerp(float(u[1]), dr.funnel_south_y_range[0] + shift_y, dr.funnel_south_y_range[1] + shift_y)
+            tyaw = math.radians(_lerp(float(u[2]), *dr.funnel_south_yaw_deg_range))
+        elif skill in (SkillKind.FUNNEL_WEST_ALIGN, SkillKind.CHAINED_WEST_CYCLE):
+            # Wide skewed west-side distribution shifted to the station's West nominal center.
+            shift_x = basin.center_x - 0.96
+            shift_y = basin.center_y - 0.0
+            tx = _lerp(float(u[0]), dr.funnel_west_x_range[0] + shift_x, dr.funnel_west_x_range[1] + shift_x)
+            ty = _lerp(float(u[1]), dr.funnel_west_y_range[0] + shift_y, dr.funnel_west_y_range[1] + shift_y)
+            tyaw = math.radians(_lerp(float(u[2]), *dr.funnel_west_yaw_deg_range))
+        elif skill in (
+            SkillKind.PEEL_LONG_FIXED,
+            SkillKind.PEEL_SHORT_FIXED,
+            SkillKind.PEEL_SHORT_WEST,
+            SkillKind.RECOVERY_PEEL,
+        ):
+            # Sample strictly inside the empirically verified feasible peel basin.
+            if skill == SkillKind.RECOVERY_PEEL:
+                target_skill = (
+                    SkillKind.PEEL_SHORT_FIXED
+                    if (self._per_skill_accepted[skill.value] % 2 == 1)
+                    else SkillKind.PEEL_LONG_FIXED
+                )
+                peel_basin = self._station_spec.get_basin(target_skill)
+            else:
+                peel_basin = basin
+            hx = min(peel_basin.half_x_m, dr.peel_basin_half_xy_m)
+            hy = min(peel_basin.half_y_m, dr.peel_basin_half_xy_m)
+            hyaw_deg = min(peel_basin.half_yaw_deg, dr.peel_basin_half_yaw_deg)
+            tx = peel_basin.center_x + _lerp(float(u[0]), -hx, hx)
+            ty = peel_basin.center_y + _lerp(float(u[1]), -hy, hy)
+            tyaw = peel_basin.center_yaw_rad + math.radians(_lerp(float(u[2]), -hyaw_deg, hyaw_deg))
         else:
+            tx = _lerp(float(u[0]), *dr.tank_x_range)
+            ty = _lerp(float(u[1]), *dr.tank_y_range)
+            if skill == SkillKind.ALIGN_SOUTH_FIXED:
+                nx, ny = self._nominal_tank_xy
+                # Keep tank south of nominal Y (-1.5 cm margin) so direct zero-normal-load
+                # +X/-X/+Y sidewall pushes always reduce alignment error by >= 4 cm at any mu_table.
+                ty = min(ty, ny - 0.015)
+                dx = tx - nx
+                dy = ty - ny
+                dist = math.hypot(dx, dy)
+                min_offset = 0.065
+                if dist < min_offset:
+                    if dist < 1e-6:
+                        ang = -math.pi * float(u[16])  # lower hemisphere (south / left / right)
+                        ux_d, uy_d = math.cos(ang), math.sin(ang)
+                    else:
+                        ux_d, uy_d = dx / dist, dy / dist
+                    target_r = min_offset + 0.025 * float(u[17])
+                    tx = float(np.clip(nx + ux_d * target_r, dr.tank_x_range[0], dr.tank_x_range[1]))
+                    ty = float(np.clip(ny + uy_d * target_r, dr.tank_y_range[0], min(dr.tank_y_range[1], ny - 0.015)))
+                    rem_dy = ty - ny
+                    if math.hypot(tx - nx, rem_dy) < min_offset:
+                        req_dx = math.sqrt(max(0.0, min_offset * min_offset - rem_dy * rem_dy))
+                        sign_x = 1.0 if ux_d >= 0.0 else -1.0
+                        cand_x = nx + sign_x * req_dx
+                        if dr.tank_x_range[0] <= cand_x <= dr.tank_x_range[1]:
+                            tx = cand_x
+                        else:
+                            tx = float(
+                                np.clip(nx - sign_x * req_dx, dr.tank_x_range[0], dr.tank_x_range[1])
+                            )
             yaw_center = _center_yaw_for_skill(skill)
-        yaw_jitter_rad = math.radians(_lerp(float(u[2]), *dr.tank_yaw_deg_range))
-        tyaw = yaw_center + yaw_jitter_rad
+            yaw_jitter_rad = math.radians(_lerp(float(u[2]), *dr.tank_yaw_deg_range))
+            tyaw = yaw_center + yaw_jitter_rad
 
         thermal = _sample_categorical(float(u[3]), dr.thermal_states, dr.thermal_weights)
         adhesion = _sample_categorical(float(u[4]), dr.adhesion_levels, dr.adhesion_weights)
@@ -490,7 +533,9 @@ class FeasibleStratifiedSampler:
         sticky_scale = _lerp(float(u[14]), *dr.sticky_force_scale_range)
 
         u_rec = float(u[15])
-        if skill == SkillKind.RECOVERY_PEEL:
+        if skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.FUNNEL_WEST_ALIGN):
+            recovery_kind = RecoveryKind.NONE
+        elif skill == SkillKind.RECOVERY_PEEL:
             rec_idx = min(len(_ACTIVE_RECOVERY_KINDS) - 1, int(u_rec * len(_ACTIVE_RECOVERY_KINDS)))
             recovery_kind = _ACTIVE_RECOVERY_KINDS[rec_idx]
         elif dr.recovery_prob > 0.0 and u_rec < dr.recovery_prob:
@@ -535,6 +580,7 @@ class FeasibleStratifiedSampler:
             approach_offset_xyz_m=approach_offset,
             target_peel_seams=self.cfg.target_peel_seams,
             branch_index=0,
+            base_se2=base_se2,
         )
 
     def _check_feasible(self, spec: EpisodeSpec) -> tuple[bool, dict[str, Any]]:

@@ -556,18 +556,40 @@ def evaluate_quality_gate(
                 f"insufficient_short_ratio:{ratio_short:.3f}<{gate.min_broken_ratio_short:.3f}"
             )
 
+    def _check_clamped_ratio() -> None:
+        if clamped_ratio is not None and float(clamped_ratio) < gate.min_clamped_break_ratio:
+            reasons.append(
+                f"low_clamped_break_ratio:{float(clamped_ratio):.3f}<{gate.min_clamped_break_ratio:.3f}"
+            )
+
+    def _check_funnel_in_basin() -> None:
+        if gate.require_funnel_in_basin and not bool(metrics.get("funnel_in_basin", False)):
+            reasons.append("funnel_not_in_basin")
+
     if spec.skill == SkillKind.PEEL_LONG_FIXED:
         _check_long()
-        if clamped_ratio is not None and float(clamped_ratio) < gate.min_clamped_break_ratio:
-            reasons.append(
-                f"low_clamped_break_ratio:{float(clamped_ratio):.3f}<{gate.min_clamped_break_ratio:.3f}"
-            )
-    elif spec.skill == SkillKind.PEEL_SHORT_FIXED:
+        _check_clamped_ratio()
+    elif spec.skill in (SkillKind.PEEL_SHORT_FIXED, SkillKind.PEEL_SHORT_WEST):
         _check_short()
-        if clamped_ratio is not None and float(clamped_ratio) < gate.min_clamped_break_ratio:
+        _check_clamped_ratio()
+    elif spec.skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.FUNNEL_WEST_ALIGN):
+        _check_funnel_in_basin()
+        if broken_long > gate.min_funnel_broken_seams_max:
             reasons.append(
-                f"low_clamped_break_ratio:{float(clamped_ratio):.3f}<{gate.min_clamped_break_ratio:.3f}"
+                f"funnel_tore_long_flash:{broken_long}>{gate.min_funnel_broken_seams_max}"
             )
+        if broken_short > gate.min_funnel_broken_seams_max:
+            reasons.append(
+                f"funnel_tore_short_flash:{broken_short}>{gate.min_funnel_broken_seams_max}"
+            )
+    elif spec.skill == SkillKind.CHAINED_SOUTH_CYCLE:
+        _check_funnel_in_basin()
+        _check_long()
+        _check_clamped_ratio()
+    elif spec.skill == SkillKind.CHAINED_WEST_CYCLE:
+        _check_funnel_in_basin()
+        _check_short()
+        _check_clamped_ratio()
     elif spec.skill == SkillKind.ALIGN_SOUTH_FIXED:
         align_imp = float(metrics.get("align_improvement_m", 0.0))
         if align_imp < gate.min_align_improvement_m:
@@ -581,17 +603,11 @@ def evaluate_quality_gate(
             reasons.append(
                 f"insufficient_recovery_peel:long={broken_long}/{total_long},short={broken_short}/{total_short}"
             )
-        if clamped_ratio is not None and float(clamped_ratio) < gate.min_clamped_break_ratio:
-            reasons.append(
-                f"low_clamped_break_ratio:{float(clamped_ratio):.3f}<{gate.min_clamped_break_ratio:.3f}"
-            )
+        _check_clamped_ratio()
     elif spec.skill == SkillKind.FULL_STATION_CYCLE:
         _check_long()
         _check_short()
-        if clamped_ratio is not None and float(clamped_ratio) < gate.min_clamped_break_ratio:
-            reasons.append(
-                f"low_clamped_break_ratio:{float(clamped_ratio):.3f}<{gate.min_clamped_break_ratio:.3f}"
-            )
+        _check_clamped_ratio()
     else:
         reasons.append(f"unknown_skill:{spec.skill}")
 

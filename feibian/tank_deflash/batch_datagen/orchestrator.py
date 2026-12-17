@@ -535,7 +535,17 @@ def run_stage1_batch(
     episodes_per_min = (num_accepted / wall_time_s) * 60.0
     sim_x_realtime = total_sim_time_s / wall_time_s
 
+    per_skill_attempted = Counter(r["skill"] for r in all_outcomes)
     per_skill_accepted = Counter(r["skill"] for r in accepted_records)
+    per_skill_yield: dict[str, dict[str, Any]] = {}
+    for sk_name in sorted(set(per_skill_attempted.keys()) | set(per_skill_accepted.keys())):
+        att = int(per_skill_attempted.get(sk_name, 0))
+        acc = int(per_skill_accepted.get(sk_name, 0))
+        per_skill_yield[sk_name] = {
+            "accepted": acc,
+            "attempted": att,
+            "yield_pct": round((100.0 * acc / att) if att > 0 else 0.0, 2),
+        }
     telemetry_distributions = {
         key: _summarize_distribution(
             [float(r["metrics"][key]) for r in accepted_records if key in r.get("metrics", {}) and r["metrics"][key] is not None]
@@ -586,7 +596,9 @@ def run_stage1_batch(
         "episodes_per_min": round(episodes_per_min, 2),
         "sim_x_realtime": round(sim_x_realtime, 3),
         "rejection_histogram": dict(rejection_hist),
+        "per_skill_attempted": dict(per_skill_attempted),
         "per_skill_accepted": dict(per_skill_accepted),
+        "per_skill_yield": per_skill_yield,
         "physics_summary": physics_summary,
         "telemetry_distributions": telemetry_distributions,
         "accepted_tapes": [str(r["tape_path"]) for r in accepted_records if r.get("tape_path")],
@@ -595,6 +607,7 @@ def run_stage1_batch(
             | {
                 "broken_neg_y": r["metrics"].get("broken_neg_y", 0),
                 "broken_pos_y": r["metrics"].get("broken_pos_y", 0),
+                "funnel_in_basin": r["metrics"].get("funnel_in_basin"),
                 "peak_ext_force_max": r["metrics"].get("peak_ext_force_max", 0.0),
                 "max_tank_tilt_deg": r["metrics"].get("max_tank_tilt_deg", 0.0),
             }

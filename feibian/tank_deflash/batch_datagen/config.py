@@ -51,6 +51,24 @@ class SkillKind(str, Enum):
     ALIGN_SOUTH_FIXED = "align_south_fixed"
     FULL_STATION_CYCLE = "full_station_cycle"
     RECOVERY_PEEL = "recovery_peel"
+    FUNNEL_SOUTH_DROP = "funnel_south_drop"
+    FUNNEL_WEST_ALIGN = "funnel_west_align"
+    PEEL_SHORT_WEST = "peel_short_west"
+    CHAINED_SOUTH_CYCLE = "chained_south_cycle"
+    CHAINED_WEST_CYCLE = "chained_west_cycle"
+
+
+WEST_CORRIDOR_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.FUNNEL_WEST_ALIGN,
+    SkillKind.PEEL_SHORT_WEST,
+    SkillKind.CHAINED_WEST_CYCLE,
+)
+
+
+def is_west_skill(skill: SkillKind | str) -> bool:
+    """Return True if ``skill`` operates from the station's West corridor stance."""
+    sk = skill if isinstance(skill, SkillKind) else SkillKind(skill)
+    return sk in WEST_CORRIDOR_SKILLS
 
 
 class RecoveryKind(str, Enum):
@@ -95,7 +113,61 @@ SKILL_TASK_PROMPTS: dict[SkillKind, str] = {
     SkillKind.RECOVERY_PEEL: (
         "recover grasp alignment, stabilize the SX12-2 fuel tank, and cleanly peel off the HDPE flash"
     ),
+    SkillKind.FUNNEL_SOUTH_DROP: (
+        "funnel the dropped SX12-2 fuel tank into the south long-flash feasible basin using bimanual silicone pads"
+    ),
+    SkillKind.FUNNEL_WEST_ALIGN: (
+        "funnel the skewed SX12-2 fuel tank into the west short-flash feasible basin using bimanual silicone pads"
+    ),
+    SkillKind.PEEL_SHORT_WEST: (
+        "stabilize the SX12-2 fuel tank from the west corridor with the silicone pad and peel off the short HDPE flash in two stages"
+    ),
+    SkillKind.CHAINED_SOUTH_CYCLE: (
+        "funnel the dropped SX12-2 fuel tank into the south basin, stabilize with the silicone pad, and peel off the long HDPE flash"
+    ),
+    SkillKind.CHAINED_WEST_CYCLE: (
+        "funnel the skewed SX12-2 fuel tank into the west basin, stabilize with the silicone pad, and peel off the short HDPE flash"
+    ),
 }
+
+
+def _wrap_angle_rad(angle_rad: float) -> float:
+    """Wrap an angle in radians into ``(-pi, pi]``."""
+    return float(((float(angle_rad) + math.pi) % (2.0 * math.pi)) - math.pi)
+
+
+@dataclass(frozen=True)
+class FeasibleBasinSpec:
+    """SE(2) box defining an empirically-safe feasible basin for a deflashing skill."""
+
+    center_x: float
+    center_y: float
+    center_yaw_rad: float
+    half_x_m: float
+    half_y_m: float
+    half_yaw_deg: float
+
+    @property
+    def half_yaw_rad(self) -> float:
+        return math.radians(self.half_yaw_deg)
+
+    def error_to_center(
+        self, x: float, y: float, yaw_rad: float
+    ) -> tuple[float, float, float]:
+        """Return ``(dx, dy, dyaw_rad)`` relative to the basin center."""
+        dx = float(x) - self.center_x
+        dy = float(y) - self.center_y
+        dyaw = _wrap_angle_rad(float(yaw_rad) - self.center_yaw_rad)
+        return dx, dy, dyaw
+
+    def contains(self, x: float, y: float, yaw_rad: float) -> bool:
+        """Return True iff ``(x, y, yaw_rad)`` lies inside the feasible basin box."""
+        dx, dy, dyaw = self.error_to_center(x, y, yaw_rad)
+        return (
+            abs(dx) <= self.half_x_m
+            and abs(dy) <= self.half_y_m
+            and abs(math.degrees(dyaw)) <= self.half_yaw_deg
+        )
 
 
 @dataclass(frozen=True)
@@ -115,6 +187,48 @@ class StationSpec:
     waist_yaw_rad: float = 0.0
     nominal_tank_xy_yaw: tuple[float, float, float] = (0.90, -0.24, 0.0)
     elbow_floor_margin_m: float = 0.06
+    west_base_se2: tuple[float, float, float] = (-0.022, 0.0, 0.0)
+    west_nominal_tank_xy_yaw: tuple[float, float, float] = (0.96, 0.0, math.pi / 2.0)
+
+    def get_base_se2(self, skill: SkillKind | str) -> tuple[float, float, float]:
+        """Return the nominal ``(x, y, yaw)`` robot base stance for ``skill``."""
+        return self.west_base_se2 if is_west_skill(skill) else self.base_se2
+
+    def get_basin(self, skill: SkillKind | str) -> FeasibleBasinSpec:
+        """Return the tight empirically-safe SE(2) feasible basin for ``skill``."""
+        sk = skill if isinstance(skill, SkillKind) else SkillKind(skill)
+        if sk in (
+            SkillKind.PEEL_SHORT_WEST,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.CHAINED_WEST_CYCLE,
+        ):
+            wx, wy, wyaw = self.west_nominal_tank_xy_yaw
+            return FeasibleBasinSpec(
+                center_x=wx,
+                center_y=wy,
+                center_yaw_rad=wyaw,
+                half_x_m=0.035,
+                half_y_m=0.04,
+                half_yaw_deg=4.5,
+            )
+        nx, ny, nyaw = self.nominal_tank_xy_yaw
+        if sk == SkillKind.PEEL_SHORT_FIXED:
+            return FeasibleBasinSpec(
+                center_x=nx,
+                center_y=ny,
+                center_yaw_rad=math.pi,
+                half_x_m=0.04,
+                half_y_m=0.04,
+                half_yaw_deg=5.0,
+            )
+        return FeasibleBasinSpec(
+            center_x=nx,
+            center_y=ny,
+            center_yaw_rad=nyaw,
+            half_x_m=0.04,
+            half_y_m=0.04,
+            half_yaw_deg=5.0,
+        )
 
 
 def resolve_station_spec(
@@ -141,6 +255,8 @@ def resolve_station_spec(
             waist_yaw_rad=0.0,
             nominal_tank_xy_yaw=(0.90, -0.24, 0.0),
             elbow_floor_margin_m=0.06,
+            west_base_se2=(-0.022, 0.0, 0.0),
+            west_nominal_tank_xy_yaw=(0.96, 0.0, math.pi / 2.0),
         )
     if kind == StationKind.FRONT_77CM:
         scene_dir = root / "scene_77cm_front"
@@ -158,6 +274,8 @@ def resolve_station_spec(
             waist_yaw_rad=0.0,
             nominal_tank_xy_yaw=(0.90, -0.24, 0.0),
             elbow_floor_margin_m=0.05,
+            west_base_se2=(-0.082, 0.0, 0.0),
+            west_nominal_tank_xy_yaw=(0.90, 0.0, math.pi / 2.0),
         )
     if kind == StationKind.LATEST_MOBILE:
         scene_dir = root / "latest_gripper_scene"
@@ -170,11 +288,13 @@ def resolve_station_spec(
             table_height_m=0.817,
             table_x_range=(0.40, 1.40),
             table_y_range=(-1.02, 0.78),
-            base_se2=(0.90, -1.242, math.pi / 2.0),
+            base_se2=(0.90, -1.442, math.pi / 2.0),
             torso_work_q=(-0.42, 0.38, 0.04),
             waist_yaw_rad=0.0,
-            nominal_tank_xy_yaw=(0.90, -0.24, 0.0),
+            nominal_tank_xy_yaw=(0.90, -0.44, 0.0),
             elbow_floor_margin_m=0.06,
+            west_base_se2=(-0.022, 0.0, 0.0),
+            west_nominal_tank_xy_yaw=(0.96, 0.0, math.pi / 2.0),
         )
     raise ValueError(f"Unsupported station kind: {station!r}")
 
@@ -241,6 +361,14 @@ class PhysicsDRSpec:
     tank_x_range: tuple[float, float] = (0.80, 1.00)
     tank_y_range: tuple[float, float] = (-0.31, -0.19)
     tank_yaw_deg_range: tuple[float, float] = (-15.0, 15.0)
+    funnel_south_x_range: tuple[float, float] = (0.76, 1.04)
+    funnel_south_y_range: tuple[float, float] = (-0.38, -0.10)
+    funnel_south_yaw_deg_range: tuple[float, float] = (-20.0, 24.0)
+    funnel_west_x_range: tuple[float, float] = (0.89, 1.00)
+    funnel_west_y_range: tuple[float, float] = (-0.14, 0.14)
+    funnel_west_yaw_deg_range: tuple[float, float] = (72.0, 108.0)
+    peel_basin_half_xy_m: float = 0.038
+    peel_basin_half_yaw_deg: float = 4.5
     thermal_states: tuple[str, ...] = ("warm", "cooled")
     thermal_weights: tuple[float, ...] = (0.70, 0.30)
     adhesion_levels: tuple[str, ...] = ("off", "nominal", "heavy")
@@ -302,6 +430,8 @@ class QualityGateSpec:
     max_episode_duration_s: float = 65.0
     require_no_ear_premature_break: bool = False
     require_no_pos_y_sheet_tear: bool = True
+    require_funnel_in_basin: bool = True
+    min_funnel_broken_seams_max: int = 0
 
 
 @dataclass
@@ -334,10 +464,17 @@ class EpisodeSpec:
     target_peel_seams: int = 10
     branch_index: int = 0
     task_prompt: str = ""
+    base_se2: tuple[float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if not self.task_prompt:
             self.task_prompt = SKILL_TASK_PROMPTS[self.skill]
+        if self.base_se2 is not None:
+            self.base_se2 = (
+                float(self.base_se2[0]),
+                float(self.base_se2[1]),
+                float(self.base_se2[2]),
+            )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -345,6 +482,8 @@ class EpisodeSpec:
         d["station"] = self.station.value
         d["control_mode"] = self.control_mode.value
         d["recovery_kind"] = self.recovery_kind.value
+        if self.base_se2 is not None:
+            d["base_se2"] = [float(v) for v in self.base_se2]
         return d
 
     @classmethod
@@ -355,6 +494,12 @@ class EpisodeSpec:
         d["control_mode"] = ControlMode(d["control_mode"])
         d["recovery_kind"] = RecoveryKind(d.get("recovery_kind", "none"))
         d["approach_offset_xyz_m"] = tuple(d.get("approach_offset_xyz_m", (0.0, 0.0, 0.0)))
+        raw_base = d.get("base_se2")
+        d["base_se2"] = (
+            (float(raw_base[0]), float(raw_base[1]), float(raw_base[2]))
+            if raw_base is not None
+            else None
+        )
         return cls(**d)
 
 

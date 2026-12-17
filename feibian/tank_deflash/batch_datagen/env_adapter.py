@@ -201,11 +201,20 @@ class CalibratedDeflashEnv:
             [int(self.model.jnt_dofadr[j]) for j in self.task.lifter_jids], dtype=np.int32
         )
         self._waist_dofadr = int(self.model.jnt_dofadr[self.task.waist_jid])
+        tank_jid = int(self.model.body_jntadr[self.task.tank_body])
+        self._tank_dofadr: int = int(self.model.jnt_dofadr[tank_jid]) if tank_jid >= 0 else -1
         self._head_act_ids: list[int] = []
-        for hname in ("head_yaw_joint_act", "head_pitch_joint_act"):
+        self._head_qpos_targets: list[tuple[int, float]] = []
+        for hname, jname, q_tgt in (
+            ("head_yaw_joint_act", "head_yaw_joint", 0.001),
+            ("head_pitch_joint_act", "head_pitch_joint", -0.650),
+        ):
             aid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, hname)
             if aid >= 0:
                 self._head_act_ids.append(int(aid))
+            jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+            if jid >= 0:
+                self._head_qpos_targets.append((int(self.model.jnt_qposadr[jid]), float(q_tgt)))
 
         # Reusable scratch data & buffers (zero per-call allocations)
         self._scratch_data: mujoco.MjData = mujoco.MjData(self.model)
@@ -345,6 +354,21 @@ class CalibratedDeflashEnv:
             margin = np.minimum(0.10, 0.15 * (hi - lo))
             out[s] = np.clip(hq[s].astype(np.float64), lo + margin, hi - margin)
         return out
+
+    def _home_q_for_skill(self, skill: Any) -> dict[str, np.ndarray]:
+        """Use wide-open data_collect_pose_left for West funnel/chained starts and station home elsewhere."""
+        from .config import SkillKind
+
+        sk = skill if isinstance(skill, SkillKind) else SkillKind(skill)
+        if self.station_spec.kind in (StationKind.FRONT_95CM, StationKind.LATEST_MOBILE) and sk in (
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.CHAINED_WEST_CYCLE,
+        ):
+            return {
+                "L": np.array([2.052, -1.390, 0.543, -1.009, -2.609, -0.420, -1.117], dtype=np.float64),
+                "R": np.array([-2.052, -1.390, -0.543, -1.009, 2.609, 0.420, -1.117], dtype=np.float64),
+            }
+        return self.home_q
 
     def _apply_arm_mass_scale_idempotent(self) -> None:
         """Apply ``mit_params.arm_mass_scale`` once idempotently from saved baseline."""
@@ -577,17 +601,28 @@ class CalibratedDeflashEnv:
                 self.task.eq_break_force[eq] *= sticky_scale
                 self.task.eq_fracture_impulse[eq] *= sticky_scale
 
-        # Place robot base, torso, waist, home arms, open grippers
-        bx, by, byaw = self.station_spec.base_se2
+        # Place robot base (explicit spec.base_se2 or corridor default for spec.skill),
+        # torso, waist, home arms, open grippers
+        if spec.base_se2 is not None:
+            bx, by, byaw = (
+                float(spec.base_se2[0]),
+                float(spec.base_se2[1]),
+                float(spec.base_se2[2]),
+            )
+        else:
+            bx, by, byaw = self.station_spec.get_base_se2(spec.skill)
         self.data.qpos[self.task.base_qadr] = [float(bx), float(by)]
         if self.task.has_base_yaw:
             self.data.qpos[self.task.base_yaw_qadr] = float(byaw)
         torso_q = np.asarray(self.station_spec.torso_work_q, dtype=np.float64)
         self.data.qpos[self.task.lifter_qadr] = torso_q
         self.data.qpos[self.task.waist_qadr] = float(self.station_spec.waist_yaw_rad)
+        for qa, q_tgt in self._head_qpos_targets:
+            self.data.qpos[qa] = float(q_tgt)
 
+        init_home_q = self._home_q_for_skill(spec.skill)
         for s in _ARM_SIDES:
-            self.data.qpos[self.arm_qpos_idx[s]] = self.home_q[s]
+            self.data.qpos[self.arm_qpos_idx[s]] = init_home_q[s]
             self.data.qpos[self.task.finger_qadr[s]] = self.task.finger_open
 
         # Place tank + deformable flex at exact episode (x, y, yaw)
@@ -644,7 +679,7 @@ class CalibratedDeflashEnv:
         # Activate requested arm control mode and initialize 500 Hz queues & gripper filters
         self._configure_arm_actuators(self.control_mode)
         for s in _ARM_SIDES:
-            self._q_cmd[s] = self.home_q[s].copy()
+            self._q_cmd[s] = init_home_q[s].copy()
             self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
             self._grip_cmd_frac[s] = 1.0
         self._init_controllers(
@@ -652,7 +687,7 @@ class CalibratedDeflashEnv:
             speed_mps=float(spec.gripper_speed_mps),
         )
         for s in _ARM_SIDES:
-            self.command_arm(s, self.home_q[s])
+            self.command_arm(s, init_home_q[s])
             self.command_gripper(s, 1.0)
 
         # Gentle 20-substep settle (40 ms) without disturbing tank
@@ -1066,6 +1101,30 @@ class CalibratedDeflashEnv:
             self.data.site_xmat[site_id].reshape(3, 3).astype(np.float64).copy(),
         )
 
+    def get_base_frame(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return live robot base frame ``(base_pos_3, u_fwd_3, u_left_3, u_up_3)`` from ``data.qpos``.
+
+        Convention:
+          - ``u_fwd  = [cos(byaw), sin(byaw), 0]``
+          - ``u_left = [-sin(byaw), cos(byaw), 0]``
+          - ``u_up   = [0, 0, 1]``
+        """
+        bx = float(self.data.qpos[self.task.base_qadr[0]])
+        by = float(self.data.qpos[self.task.base_qadr[1]])
+        if self.task.has_base_yaw:
+            byaw = float(self.data.qpos[self.task.base_yaw_qadr])
+        else:
+            byaw = float(self.station_spec.base_se2[2])
+        c = math.cos(byaw)
+        s = math.sin(byaw)
+        base_pos = np.array([bx, by, 0.0], dtype=np.float64)
+        u_fwd = np.array([c, s, 0.0], dtype=np.float64)
+        u_left = np.array([-s, c, 0.0], dtype=np.float64)
+        u_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return base_pos, u_fwd, u_left, u_up
+
     def get_tank_pose_se2(self) -> tuple[float, float, float, float]:
         """Current tank ``(x, y, yaw_rad, tilt_deg)`` in world frame."""
         pos = self.data.xpos[self.task.tank_body]
@@ -1073,6 +1132,17 @@ class CalibratedDeflashEnv:
         yaw = float(math.atan2(float(R_tank[1, 0]), float(R_tank[0, 0])))
         tilt_deg = float(math.degrees(math.acos(float(np.clip(R_tank[2, 2], -1.0, 1.0)))))
         return float(pos[0]), float(pos[1]), yaw, tilt_deg
+
+    def get_tank_vel_se2(self) -> tuple[float, float, float]:
+        """Current tank planar velocity ``(vx, vy, wz)`` in world frame (m/s, m/s, rad/s)."""
+        if self._tank_dofadr < 0:
+            return 0.0, 0.0, 0.0
+        da = self._tank_dofadr
+        vx = float(self.data.qvel[da])
+        vy = float(self.data.qvel[da + 1])
+        R_tank = self.task.tank_rotmat()
+        w_world = R_tank @ self.data.qvel[da + 3 : da + 6]
+        return vx, vy, float(w_world[2])
 
     # ------------------------------------------------------------------ flash & task geometry
     def get_seam_state(self, flash_side: str) -> dict[str, Any]:
@@ -1390,6 +1460,7 @@ class CalibratedDeflashEnv:
             "mocap_quat": d.mocap_quat.copy(),
             "qacc_warmstart": d.qacc_warmstart.copy(),
             "qacc": d.qacc.copy(),
+            "efc_force": d.efc_force[: int(d.nefc)].copy(),
             "geom_friction": m.geom_friction.copy(),
             "geom_solref": m.geom_solref.copy(),
             "flex_conaffinity": m.flex_conaffinity.copy(),
@@ -1484,9 +1555,12 @@ class CalibratedDeflashEnv:
         d.eq_active[:] = snap["eq_active"]
         d.mocap_pos[:] = snap["mocap_pos"]
         d.mocap_quat[:] = snap["mocap_quat"]
+        d.qacc_warmstart[:] = snap["qacc_warmstart"]
         mujoco.mj_forward(m, d)
         d.qacc_warmstart[:] = snap["qacc_warmstart"]
         d.qacc[:] = snap["qacc"]
+        if "efc_force" in snap and int(d.nefc) == int(len(snap["efc_force"])):
+            d.efc_force[: int(d.nefc)] = snap["efc_force"]
 
         t.eq_break_force[:] = snap["eq_break_force"]
         t.eq_break_stretch[:] = snap["eq_break_stretch"]

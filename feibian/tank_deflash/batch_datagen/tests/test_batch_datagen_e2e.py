@@ -58,7 +58,12 @@ from feibian.tank_deflash.batch_datagen.tape import (
 def test_sampler_determinism_yaw_convention_and_branching(tmp_path: Path) -> None:
     cfg = BatchGenConfig(
         out_dir=tmp_path,
-        skills=(SkillKind.PEEL_LONG_FIXED, SkillKind.PEEL_SHORT_FIXED),
+        skills=(
+            SkillKind.FUNNEL_SOUTH_DROP,
+            SkillKind.PEEL_LONG_FIXED,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.PEEL_SHORT_WEST,
+        ),
         num_episodes=8,
         base_seed=1234,
     )
@@ -73,10 +78,10 @@ def test_sampler_determinism_yaw_convention_and_branching(tmp_path: Path) -> Non
 
     for sp in specs1:
         assert sp is not None
-        if sp.skill == SkillKind.PEEL_LONG_FIXED:
+        if sp.skill in (SkillKind.PEEL_LONG_FIXED, SkillKind.FUNNEL_SOUTH_DROP):
             assert abs(sp.tank_yaw_rad) < 0.6
-        elif sp.skill == SkillKind.PEEL_SHORT_FIXED:
-            delta = abs(((sp.tank_yaw_rad - math.pi + math.pi) % (2 * math.pi)) - math.pi)
+        elif sp.skill in (SkillKind.PEEL_SHORT_WEST, SkillKind.FUNNEL_WEST_ALIGN):
+            delta = abs(((sp.tank_yaw_rad - 0.5 * math.pi + math.pi) % (2 * math.pi)) - math.pi)
             assert delta < 0.6
 
     assert specs1[0] is not None
@@ -133,9 +138,11 @@ def test_ik_reachability_and_real_peel_rollout_replay(tmp_path: Path) -> None:
 
         ok_nom, _ = ik.check_pose_reachability(0.90, -0.24, 0.0, SkillKind.PEEL_LONG_FIXED)
         ok_short, _ = ik.check_pose_reachability(0.90, -0.24, math.pi, SkillKind.PEEL_SHORT_FIXED)
+        ok_west, _ = ik.check_pose_reachability(0.96, 0.0, 0.5 * math.pi, SkillKind.PEEL_SHORT_WEST)
         ok_oob, _ = ik.check_pose_reachability(2.50, 2.50, 0.0, SkillKind.PEEL_LONG_FIXED)
         assert ok_nom is True
         assert ok_short is True
+        assert ok_west is True
         assert ok_oob is False
 
         spec = EpisodeSpec(
@@ -185,11 +192,16 @@ def test_end_to_end_multiprocess_batch_with_filament_export(tmp_path: Path) -> N
     cfg = BatchGenConfig(
         out_dir=tmp_path / "e2e_batch",
         station=StationKind.FRONT_95CM,
-        skills=(SkillKind.ALIGN_SOUTH_FIXED, SkillKind.PEEL_LONG_FIXED),
+        skills=(
+            SkillKind.FUNNEL_SOUTH_DROP,
+            SkillKind.PEEL_LONG_FIXED,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.PEEL_SHORT_WEST,
+        ),
         control_mode=ControlMode.MIT_PHASE4,
-        num_episodes=2,
+        num_episodes=4,
         base_seed=777,
-        pass1_workers=2,
+        pass1_workers=4,
         pass2_workers=2,
         branches_per_prefix=1,
         target_peel_seams=8,
@@ -197,8 +209,8 @@ def test_end_to_end_multiprocess_batch_with_filament_export(tmp_path: Path) -> N
         verify_replay_fraction=0.5,
     )
     report = run_full_batch(cfg)
-    assert report["pass1"]["num_accepted"] == 2
-    assert report["pass2"]["total_episodes"] == 4
+    assert report["pass1"]["num_accepted"] == 4
+    assert report["pass2"]["total_episodes"] == 8
     lerobot_dir = cfg.out_dir / "lerobot_v21"
     verify = verify_lerobot_v21_export(lerobot_dir)
     assert verify["verified"], f"LeRobot verification failed: {verify}"

@@ -31,7 +31,7 @@ import numpy as np
 
 from .config import SkillKind
 
-# Canonical ergonomic arm joint seeds for Cruzr S2 facing +Y on the front stations.
+# Canonical ergonomic arm joint seeds for Cruzr S2 (robot-base-frame invariant joint angles).
 DEFAULT_ERGO_SEED: dict[str, np.ndarray] = {
     "L": np.array(
         [0.520, -0.902, 0.502, -1.236, -2.592, -1.393, 0.324], dtype=np.float64
@@ -118,39 +118,80 @@ def rotmat_to_rotvec(R_rel: np.ndarray) -> np.ndarray:
     return (axis / denom) * ang
 
 
+def _base_frame_from_yaw(
+    byaw: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute horizontal base axes ``(u_fwd, u_left, u_up)`` from base yaw (rad)."""
+    c = math.cos(float(byaw))
+    s = math.sin(float(byaw))
+    u_fwd = np.array([c, s, 0.0], dtype=np.float64)
+    u_left = np.array([-s, c, 0.0], dtype=np.float64)
+    u_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    return u_fwd, u_left, u_up
+
+
+def _resolve_base_axes(
+    robot_fwd: np.ndarray | None = None,
+    robot_left: np.ndarray | None = None,
+    env: Any | None = None,
+    base_yaw: float | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Resolve ``(u_fwd, u_left, u_up)`` dynamically without hardcoded South-only assumptions."""
+    u_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if robot_fwd is not None:
+        rf = np.asarray(robot_fwd, dtype=np.float64)
+        u_fwd = _normalize(
+            np.array([float(rf[0]), float(rf[1]), 0.0], dtype=np.float64),
+            np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        )
+        if robot_left is not None:
+            rl = np.asarray(robot_left, dtype=np.float64)
+            u_left = _normalize(
+                np.array([float(rl[0]), float(rl[1]), 0.0], dtype=np.float64),
+                np.array([-u_fwd[1], u_fwd[0], 0.0], dtype=np.float64),
+            )
+        else:
+            u_left = np.array([-u_fwd[1], u_fwd[0], 0.0], dtype=np.float64)
+        return u_fwd, u_left, u_up
+    if env is not None and hasattr(env, "get_base_frame"):
+        _, u_fwd, u_left, u_up_env = env.get_base_frame()
+        return u_fwd, u_left, u_up_env
+    if base_yaw is not None:
+        return _base_frame_from_yaw(base_yaw)
+    return None, None, u_up
+
+
 def clamp_orientation(
     n_out: np.ndarray,
     n_sheet: np.ndarray,
     side: str,
     pitch_into_sheet_rad: float = 0.04,
     robot_fwd: np.ndarray | None = None,
+    env: Any | None = None,
+    base_yaw: float | None = None,
 ) -> np.ndarray:
-    """Compute jaw-straddle TCP orientation aligned to local flash Frenet frame.
+    """Compute robot-base-frame equivariant jaw-straddle TCP orientation.
 
     Sets ``+Z_tcp`` pointing into the flash lip (``-n_out``, gently blended into
-    the robot's forward hemisphere when ``n_out`` points strongly sideways so
-    the wrist never twists 90 deg into side obstacles) and ``Y_tcp`` along the
-    local sheet normal ``n_sheet`` with sign chosen so the protruding 8 cm side
-    silicone pad faces upward away from the tabletop:
-      - ``R`` arm: side pad is at ``+Y_pgc`` -> align ``+Y_tcp`` with ``+n_sheet`` (up).
-      - ``L`` arm: side pad is at ``-Y_pgc`` -> align ``+Y_tcp`` with ``-n_sheet`` (so ``-Y_pgc`` is up).
+    the robot's forward hemisphere ``u_fwd`` when ``robot_fwd``/``env``/``base_yaw``
+    is provided and ``n_out`` points strongly sideways so the wrist never twists
+    90 deg into side obstacles) and ``Y_tcp`` along the local sheet normal ``n_sheet``.
     """
     ns = _normalize(n_sheet, np.array([0.0, 0.0, 1.0]))
     if ns[2] < 0.0:
         ns = -ns
-    fwd = (
-        np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        if robot_fwd is None
-        else _normalize(robot_fwd, np.array([0.0, 1.0, 0.0]))
-    )
+    u_fwd, _, _ = _resolve_base_axes(robot_fwd=robot_fwd, env=env, base_yaw=base_yaw)
     z_in = np.asarray(-np.asarray(n_out, dtype=np.float64), dtype=np.float64)
     # Project approach axis onto horizontal plane so gravity-sagged lips (n_out[2] < 0)
     # never tilt the gripper backward and slam the rear wrist housing into table_top.
     z_in[2] = 0.0
-    z_in = _normalize(z_in, fwd)
+    z_in = _normalize(
+        z_in,
+        u_fwd if u_fwd is not None else np.array([1.0, 0.0, 0.0], dtype=np.float64),
+    )
     # Keep jaw approach axis in the robot's forward hemisphere (avoids 90-deg sideways twist).
-    if float(np.dot(z_in, fwd)) < 0.45:
-        z_in = _normalize(0.55 * z_in + 0.55 * fwd)
+    if u_fwd is not None and float(np.dot(z_in, u_fwd)) < 0.45:
+        z_in = _normalize(0.55 * z_in + 0.55 * u_fwd)
     z_dir = _normalize(z_in - math.sin(pitch_into_sheet_rad) * ns)
     # Align +Y_tcp with +n_sheet (+Z) matching both L_ergo and R_ergo cleanly
     # (zero 180-deg wrist flip; R side pad faces UP away from table_top).
@@ -162,8 +203,12 @@ def pad_brace_orientation(
     side: str,
     forward_hint: np.ndarray | None = None,
     jaw_lift_rad: float = 0.18,
+    robot_fwd: np.ndarray | None = None,
+    robot_left: np.ndarray | None = None,
+    env: Any | None = None,
+    base_yaw: float | None = None,
 ) -> np.ndarray:
-    """Compute silicone-pad orientation pressing flat into a tank surface.
+    """Compute robot-base-frame equivariant silicone-pad orientation pressing flat into a tank surface.
 
     On ``lpg300_latest``:
       - ``L_side_palm_pad_col`` faces ``-Y_pgc`` -> set ``+Y_pad = +surface_normal``.
@@ -172,18 +217,31 @@ def pad_brace_orientation(
     ``jaw_lift_rad`` so distal jaws and camera housing stay clear of the tank hull.
     """
     n_s = _normalize(surface_normal, np.array([0.0, 0.0, 1.0]))
-    if forward_hint is None:
-        if abs(n_s[2]) > 0.7:
-            fwd = np.array([0.15 if side == "L" else -0.15, 0.98, 0.0], dtype=np.float64)
-        else:
-            # Sidewall push: point jaws forward (+Y toward tank) projected onto wall tangent.
-            fwd = np.array([0.0, 1.0, 0.10], dtype=np.float64)
-    else:
+    u_fwd, u_left, u_up = _resolve_base_axes(
+        robot_fwd=robot_fwd, robot_left=robot_left, env=env, base_yaw=base_yaw
+    )
+    if forward_hint is not None:
         fwd = np.asarray(forward_hint, dtype=np.float64)
+        if u_fwd is None:
+            fh_xy = np.array([float(fwd[0]), float(fwd[1]), 0.0], dtype=np.float64)
+            u_fwd = _normalize(fh_xy, np.array([1.0, 0.0, 0.0], dtype=np.float64))
+            u_left = np.array([-u_fwd[1], u_fwd[0], 0.0], dtype=np.float64)
+    else:
+        if u_fwd is None or u_left is None:
+            # Degenerate fallback only when caller omits forward_hint, robot_fwd, env, and base_yaw.
+            u_fwd = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            u_left = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(n_s[2]) > 0.7:
+            # Slight inward toe-in toward robot midline (-u_left for L, +u_left for R).
+            inward_sign = -1.0 if side == "L" else 1.0
+            fwd = 0.98 * u_fwd + (0.15 * inward_sign) * u_left
+        else:
+            # Sidewall push: point jaws forward along robot u_fwd with slight upward clearance.
+            fwd = u_fwd + 0.10 * u_up
     # Project forward hint onto tangent plane, then lift slightly along +n_s.
     t_proj = fwd - float(np.dot(fwd, n_s)) * n_s
     if float(np.linalg.norm(t_proj)) < 1e-5:
-        alt = np.array([0.0, 1.0, 0.0]) if abs(n_s[1]) < 0.8 else np.array([1.0, 0.0, 0.0])
+        alt = u_fwd if abs(float(np.dot(n_s, u_fwd))) < 0.8 else (-u_left)
         t_proj = alt - float(np.dot(alt, n_s)) * n_s
     t_dir = _normalize(t_proj)
     z_dir = _normalize(math.cos(jaw_lift_rad) * t_dir + math.sin(jaw_lift_rad) * n_s)
@@ -798,6 +856,71 @@ class GuardedDiffIK:
         dq_push = (min(0.04, 1.2 * pen) / denom) * jn
         return np.clip(dq_push, -max_push_rad, max_push_rad)
 
+    def get_base_frame(
+        self, use_scratch_qpos: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return robot base frame ``(base_pos_3, u_fwd_3, u_left_3, u_up_3)``."""
+        if not use_scratch_qpos and hasattr(self.env, "get_base_frame"):
+            return self.env.get_base_frame()
+        d = self._scratch if use_scratch_qpos else self.env.data
+        bx = float(d.qpos[self._base_qadr[0]]) if self._base_qadr.size >= 1 else float(self.station_spec.base_se2[0])
+        by = float(d.qpos[self._base_qadr[1]]) if self._base_qadr.size >= 2 else float(self.station_spec.base_se2[1])
+        byaw = (
+            float(d.qpos[self._base_yaw_qadr])
+            if self._base_yaw_qadr >= 0
+            else float(self.station_spec.base_se2[2])
+        )
+        u_fwd, u_left, u_up = _base_frame_from_yaw(byaw)
+        return np.array([bx, by, 0.0], dtype=np.float64), u_fwd, u_left, u_up
+
+    def clamp_orientation(
+        self,
+        n_out: np.ndarray,
+        n_sheet: np.ndarray,
+        side: str,
+        pitch_into_sheet_rad: float = 0.04,
+        robot_fwd: np.ndarray | None = None,
+        use_scratch_qpos: bool = False,
+    ) -> np.ndarray:
+        """Equivariant ``clamp_orientation`` using live (or scratch) robot base frame."""
+        if robot_fwd is None:
+            _, u_fwd, _, _ = self.get_base_frame(use_scratch_qpos=use_scratch_qpos)
+        else:
+            u_fwd = robot_fwd
+        return clamp_orientation(
+            n_out,
+            n_sheet,
+            side,
+            pitch_into_sheet_rad=pitch_into_sheet_rad,
+            robot_fwd=u_fwd,
+        )
+
+    def pad_brace_orientation(
+        self,
+        surface_normal: np.ndarray,
+        side: str,
+        forward_hint: np.ndarray | None = None,
+        jaw_lift_rad: float = 0.18,
+        robot_fwd: np.ndarray | None = None,
+        robot_left: np.ndarray | None = None,
+        use_scratch_qpos: bool = False,
+    ) -> np.ndarray:
+        """Equivariant ``pad_brace_orientation`` using live (or scratch) robot base frame."""
+        if robot_fwd is None or robot_left is None:
+            _, u_fwd, u_left, _ = self.get_base_frame(use_scratch_qpos=use_scratch_qpos)
+            rf = u_fwd if robot_fwd is None else robot_fwd
+            rl = u_left if robot_left is None else robot_left
+        else:
+            rf, rl = robot_fwd, robot_left
+        return pad_brace_orientation(
+            surface_normal,
+            side,
+            forward_hint=forward_hint,
+            jaw_lift_rad=jaw_lift_rad,
+            robot_fwd=rf,
+            robot_left=rl,
+        )
+
     def _best_wrist_seed(
         self,
         side: str,
@@ -813,6 +936,7 @@ class GuardedDiffIK:
         if not use_scratch_qpos:
             d.qpos[:] = self.env.data.qpos
         qadr = self.arm_qpos_idx[side]
+        saved_q = d.qpos[qadr].copy()
         site = self._site_id(side, site_kind)
         best_q = self.ergo_seed[side]
         best_tr = -1e9
@@ -825,6 +949,7 @@ class GuardedDiffIK:
             if tr > best_tr:
                 best_tr = tr
                 best_q = cand
+        d.qpos[qadr] = saved_q
         return best_q
 
     def solve_arm_ik(
@@ -1142,7 +1267,8 @@ class GuardedDiffIK:
         d = self.env.data
         p_l = d.xpos[self.shoulder_body_id["L"]]
         p_r = d.xpos[self.shoulder_body_id["R"]]
-        right_axis = _normalize(p_r - p_l, np.array([1.0, 0.0, 0.0]))
+        _, _, u_left, _ = self.get_base_frame(use_scratch_qpos=False)
+        right_axis = _normalize(p_r - p_l, -u_left)
         if float(np.dot(np.asarray(p_peel) - np.asarray(p_brace), right_axis)) >= 0.0:
             return "R", "L"
         return "L", "R"
@@ -1153,21 +1279,26 @@ class GuardedDiffIK:
         tank_y: float,
         tank_yaw_rad: float,
         skill: SkillKind | str,
+        base_se2: tuple[float, float, float] | None = None,
     ) -> tuple[bool, dict[str, float]]:
-        """Evaluate dual-arm reachability & clearance in scratch ``MjData`` (<3 ms).
+        """Evaluate equivariant dual-arm reachability & clearance in scratch ``MjData`` (<3 ms).
 
-        Never mutates ``env.data``.
-        Yaw convention on front fixed-base stations (robot at ``y ~ -1.24`` facing ``+Y``):
-          - ``tank_yaw ~ 0``: long flash (``neg_y``) faces ``-Y`` toward the robot.
-          - ``tank_yaw ~ pi``: short flash (``pos_y``) faces ``-Y`` toward the robot.
+        Never mutates ``env.data``. Supports both South (``byaw = +pi/2``) and West
+        (``byaw = 0``) corridors and all ``SkillKind`` variants (peel, funnel, chained).
         """
         sk = SkillKind(skill) if isinstance(skill, str) else skill
         m = self.model
         d = self._scratch
         d.qpos[:] = self.env.data.qpos
 
-        # Reset robot to nominal station stance in scratch.
-        bx, by, byaw = self.station_spec.base_se2
+        # Reset robot to requested (or corridor-default) stance in scratch.
+        if base_se2 is not None:
+            bx, by, byaw = float(base_se2[0]), float(base_se2[1]), float(base_se2[2])
+        else:
+            bx, by, byaw = self.station_spec.get_base_se2(sk)
+        u_fwd, u_left, u_up = _base_frame_from_yaw(byaw)
+        u_right = -u_left
+
         if self._base_qadr.size == 2:
             d.qpos[self._base_qadr[0]] = float(bx)
             d.qpos[self._base_qadr[1]] = float(by)
@@ -1205,30 +1336,73 @@ class GuardedDiffIK:
         if not (tx0 + 0.15 <= tank_x <= tx1 - 0.15 and ty0 + 0.25 <= tank_y <= ty1 - 0.25):
             return False, {"reason_table_oob": 1.0}
 
-        if sk == SkillKind.ALIGN_SOUTH_FIXED:
-            # Verify BOTH L (-X vertical wall z=0.22) and R (+X vertical wall z=0.18) silicone pads
-            # can cleanly reach the true SX12-2 sidewalls for zero-normal-penalty alignment.
-            sgn = 1.0 if float(R_tank[0, 0]) >= 0.0 else -1.0
-            p_wall_l = p_tank + R_tank @ np.array([-0.228 * sgn, -0.24 * sgn, 0.22], dtype=np.float64)
-            n_wall_l = _normalize(R_tank @ np.array([-1.0 * sgn, 0.0, 0.0], dtype=np.float64))
-            p_wall_r = p_tank + R_tank @ np.array([0.215 * sgn, -0.24 * sgn, 0.18], dtype=np.float64)
-            n_wall_r = _normalize(R_tank @ np.array([1.0 * sgn, 0.0, 0.0], dtype=np.float64))
+        if sk in (
+            SkillKind.ALIGN_SOUTH_FIXED,
+            SkillKind.FUNNEL_SOUTH_DROP,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.CHAINED_SOUTH_CYCLE,
+            SkillKind.CHAINED_WEST_CYCLE,
+        ):
+            # Equivariant sidewall reachability check: pick robot-facing tank half.
+            # sgn > 0: neg_y faces robot (-u_fwd); sgn < 0: pos_y faces robot (-u_fwd).
+            sgn = 1.0 if float(np.dot(R_tank[:, 0], u_right)) >= 0.0 else -1.0
+            if sgn > 0.0:
+                p_wall_l = p_tank + R_tank @ np.array([-0.228, -0.24, 0.22], dtype=np.float64)
+                n_wall_l = _normalize(R_tank @ np.array([-1.0, 0.0, 0.0], dtype=np.float64))
+                p_wall_r = p_tank + R_tank @ np.array([0.215, -0.24, 0.18], dtype=np.float64)
+                n_wall_r = _normalize(R_tank @ np.array([1.0, 0.0, 0.0], dtype=np.float64))
+                fwd_l = _normalize(R_tank @ np.array([0.0, 1.0, 0.0], dtype=np.float64))
+                fwd_r = _normalize(R_tank @ np.array([0.0, 0.707, -0.707], dtype=np.float64))
+            else:
+                p_wall_l = p_tank + R_tank @ np.array([0.228, 0.20, 0.22], dtype=np.float64)
+                n_wall_l = _normalize(R_tank @ np.array([1.0, 0.0, 0.0], dtype=np.float64))
+                p_wall_r = p_tank + R_tank @ np.array([-0.228, 0.24, 0.20], dtype=np.float64)
+                n_wall_r = _normalize(R_tank @ np.array([-1.0, 0.0, 0.0], dtype=np.float64))
+                fwd_l = _normalize(u_fwd + 0.10 * u_up)
+                fwd_r = _normalize(u_fwd + 0.10 * u_up)
+
             p_sh_l = d.xpos[self.shoulder_body_id["L"]]
             p_sh_r = d.xpos[self.shoulder_body_id["R"]]
             dist_l = float(np.linalg.norm(p_wall_l - p_sh_l))
             dist_r = float(np.linalg.norm(p_wall_r - p_sh_r))
-            if dist_l > 0.84 or dist_r > 0.84:
+
+            is_wide_funnel = sk in (
+                SkillKind.FUNNEL_SOUTH_DROP,
+                SkillKind.FUNNEL_WEST_ALIGN,
+                SkillKind.CHAINED_SOUTH_CYCLE,
+                SkillKind.CHAINED_WEST_CYCLE,
+            )
+            max_wall_dist = 0.90 if is_wide_funnel else 0.84
+            if is_wide_funnel:
+                # Wide funnel drops may start shifted to one side so one arm reaches first.
+                if min(dist_l, dist_r) > max_wall_dist or max(dist_l, dist_r) > 1.02:
+                    return False, {"align_wall_l_dist_m": dist_l, "align_wall_r_dist_m": dist_r}
+            elif dist_l > max_wall_dist or dist_r > max_wall_dist:
                 return False, {"align_wall_l_dist_m": dist_l, "align_wall_r_dist_m": dist_r}
 
-            fwd_l = _normalize(R_tank @ np.array([0.0, 1.0 * sgn, 0.0], dtype=np.float64))
-            fwd_r = _normalize(R_tank @ np.array([0.0, 0.707 * sgn, -0.707], dtype=np.float64))
-            rot_l = pad_brace_orientation(n_wall_l, "L", forward_hint=fwd_l, jaw_lift_rad=0.18)
-            rot_r = pad_brace_orientation(n_wall_r, "R", forward_hint=fwd_r, jaw_lift_rad=0.34)
+            jaw_lift_r = 0.34 if sgn > 0.0 else 0.22
+            wall_standoff = 0.020 if sgn > 0.0 else 0.025
+            rot_l = pad_brace_orientation(
+                n_wall_l,
+                "L",
+                forward_hint=fwd_l,
+                jaw_lift_rad=0.18,
+                robot_fwd=u_fwd,
+                robot_left=u_left,
+            )
+            rot_r = pad_brace_orientation(
+                n_wall_r,
+                "R",
+                forward_hint=fwd_r,
+                jaw_lift_rad=jaw_lift_r,
+                robot_fwd=u_fwd,
+                robot_left=u_left,
+            )
             q_seed_l = self._best_wrist_seed("L", rot_l, "pad", use_scratch_qpos=True)
             q_seed_r = self._best_wrist_seed("R", rot_r, "pad", use_scratch_qpos=True)
             res_l = self.solve_arm_ik(
                 "L",
-                p_wall_l + 0.020 * n_wall_l,
+                p_wall_l + wall_standoff * n_wall_l,
                 rot_l,
                 site_kind="pad",
                 q_init=q_seed_l,
@@ -1245,7 +1419,7 @@ class GuardedDiffIK:
             d.qpos[self.arm_qpos_idx["L"]] = res_l.q
             res_r = self.solve_arm_ik(
                 "R",
-                p_wall_r + 0.020 * n_wall_r,
+                p_wall_r + wall_standoff * n_wall_r,
                 rot_r,
                 site_kind="pad",
                 q_init=q_seed_r,
@@ -1259,34 +1433,40 @@ class GuardedDiffIK:
                 use_scratch_qpos=True,
                 allow_reseed=True,
             )
-            ok = (
+            ok_l = (
                 res_l.pos_err_m <= 0.018
                 and res_l.min_clearance_m >= 0.004
                 and res_l.elbow_z_margin_m >= 0.0
-                and res_r.pos_err_m <= 0.018
+            )
+            ok_r = (
+                res_r.pos_err_m <= 0.018
                 and res_r.min_clearance_m >= 0.004
                 and res_r.elbow_z_margin_m >= 0.0
             )
+            ok = (ok_l or ok_r) if is_wide_funnel else (ok_l and ok_r)
             return bool(ok), {
                 "align_l_err_m": res_l.pos_err_m,
                 "align_l_clear_m": res_l.min_clearance_m,
                 "align_r_err_m": res_r.pos_err_m,
                 "align_r_clear_m": res_r.min_clearance_m,
+                "align_wall_l_dist_m": dist_l,
+                "align_wall_r_dist_m": dist_r,
             }
 
-        yaw_diff_pi = abs(((tank_yaw_rad - math.pi) + math.pi) % (2.0 * math.pi) - math.pi)
-        if sk == SkillKind.PEEL_SHORT_FIXED or (
-            sk == SkillKind.RECOVERY_PEEL and yaw_diff_pi < 0.5 * math.pi
-        ):
+        if sk in (SkillKind.PEEL_SHORT_FIXED, SkillKind.PEEL_SHORT_WEST):
             flash_side = "pos_y"
-        else:
+        elif sk == SkillKind.PEEL_LONG_FIXED:
             flash_side = "neg_y"
+        else:
+            # Equivariant facing check: pos_y (+Y_tank) faces robot when dot(R_tank[:, 1], u_fwd) < 0.
+            flash_side = "pos_y" if float(np.dot(R_tank[:, 1], u_fwd)) < 0.0 else "neg_y"
+
         ft = self._local_flash_targets.get(flash_side)
         bt = self._local_brace_targets.get(flash_side)
         if ft is None or bt is None:
             return False, {"reason_missing_layout": 1.0}
 
-        # Confirm the target flash faces generally toward the robot (-Y on front stations).
+        # Confirm the target flash faces generally toward the robot (-u_fwd).
         p_lip_s = p_tank + R_tank @ ft["lip_start"]
         out_s = R_tank @ ft["out_start"]
         p_lip_m = p_tank + R_tank @ ft["lip_mid"]
@@ -1297,7 +1477,7 @@ class GuardedDiffIK:
         # Robot shoulder positions in scratch.
         p_sh_l = d.xpos[self.shoulder_body_id["L"]]
         p_sh_r = d.xpos[self.shoulder_body_id["R"]]
-        right_axis = _normalize(p_sh_r - p_sh_l, np.array([1.0, 0.0, 0.0]))
+        right_axis = _normalize(p_sh_r - p_sh_l, u_right)
         if float(np.dot(p_lip_s - p_brace, right_axis)) >= 0.0:
             peel_arm, brace_arm = "R", "L"
         else:
@@ -1317,11 +1497,15 @@ class GuardedDiffIK:
             }
 
         # Solve brace pad IK (silicone pad pressing tank top/rim with lifted jaws).
-        rot_brace = pad_brace_orientation(n_brace, brace_arm, jaw_lift_rad=0.18)
-        q_seed_brace = (
-            self.ergo_seed[brace_arm]
-            if brace_arm == "L"
-            else self._best_wrist_seed(brace_arm, rot_brace, "pad", use_scratch_qpos=True)
+        rot_brace = pad_brace_orientation(
+            n_brace,
+            brace_arm,
+            jaw_lift_rad=0.18,
+            robot_fwd=u_fwd,
+            robot_left=u_left,
+        )
+        q_seed_brace = self._best_wrist_seed(
+            brace_arm, rot_brace, "pad", use_scratch_qpos=True
         )
         res_brace = self.solve_arm_ik(
             brace_arm,
@@ -1338,14 +1522,20 @@ class GuardedDiffIK:
             safe_margin=0.010,
             max_step_rad=0.22,
             use_scratch_qpos=True,
-            allow_reseed=(brace_arm != "L"),
+            allow_reseed=True,
         )
         d.qpos[self.arm_qpos_idx[brace_arm]] = res_brace.q
 
         # Solve peel grasp IK at initial lip point (matching real horizontal straddle bite).
         n_sheet = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         pitch_r = 0.08 if flash_side == "neg_y" else 0.05
-        rot_peel_s = clamp_orientation(out_s, n_sheet, peel_arm, pitch_into_sheet_rad=pitch_r)
+        rot_peel_s = clamp_orientation(
+            out_s,
+            n_sheet,
+            peel_arm,
+            pitch_into_sheet_rad=pitch_r,
+            robot_fwd=u_fwd,
+        )
         p_bite_s = p_lip_s + 0.045 * rot_peel_s[:, 2]
         p_bite_s[2] = max(float(p_bite_s[2]), self.table_height_m + 0.072)
         q_seed_peel = self._best_wrist_seed(peel_arm, rot_peel_s, "tcp", use_scratch_qpos=True)

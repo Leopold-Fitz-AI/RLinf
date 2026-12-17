@@ -95,6 +95,11 @@ def _discover_tapes(tapes_dir: Path | None, explicit_tapes: Sequence[Path]) -> l
     return unique
 
 
+DEFAULT_PRODUCTION_SKILLS = (
+    "funnel_south_drop,peel_long_fixed,funnel_west_align,peel_short_west"
+)
+
+
 def _build_batch_config(args: argparse.Namespace) -> BatchGenConfig:
     visual_dr = VisualDRSpec(
         num_dr_copies=int(getattr(args, "num_dr_copies", 2)),
@@ -103,7 +108,7 @@ def _build_batch_config(args: argparse.Namespace) -> BatchGenConfig:
         allow_backend_fallback=bool(getattr(args, "allow_backend_fallback", False)),
     )
     calib_dir = Path(getattr(args, "calib_dir", DEFAULT_CALIB_DIR))
-    skills = _parse_skills(getattr(args, "skills", "peel_long_fixed,peel_short_fixed"))
+    skills = _parse_skills(getattr(args, "skills", DEFAULT_PRODUCTION_SKILLS))
     return BatchGenConfig(
         out_dir=Path(args.out_dir),
         station=StationKind(args.station),
@@ -159,8 +164,11 @@ def _add_pass1_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--skills",
         type=str,
-        default="peel_long_fixed,peel_short_fixed",
-        help="Comma-separated SkillKind names to sample.",
+        default=DEFAULT_PRODUCTION_SKILLS,
+        help=(
+            "Comma-separated SkillKind names to sample "
+            f"(available: {', '.join(s.value for s in SkillKind)})."
+        ),
     )
     parser.add_argument("--num-episodes", type=int, default=32, help="Target number of accepted Pass-1 tapes.")
     parser.add_argument("--base-seed", type=int, default=20261216, help="Base deterministic RNG seed.")
@@ -350,6 +358,12 @@ def _format_benchmark_table(summary: dict[str, Any]) -> str:
         ("Peak RAM (MB)", f"{summary['peak_ram_mb']:.1f} MB"),
         ("Parent Split Leakage", str(summary["parent_leakage_count"])),
     ]
+    per_skill_yield = summary.get("per_skill_yield") or {}
+    for sk_name, sk_info in sorted(per_skill_yield.items()):
+        acc = int(sk_info.get("accepted", 0))
+        att = int(sk_info.get("attempted", 0))
+        ypct = float(sk_info.get("yield_pct", 0.0))
+        rows.append((f"Yield [{sk_name}]", f"{acc}/{att} ({ypct:.1f}%)"))
     key_w = max(len(k) for k, _ in rows) + 2
     val_w = max(len(v) for _, v in rows) + 2
     border = f"+{'-' * (key_w + 2)}+{'-' * (val_w + 2)}+"
@@ -402,6 +416,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         "pass1_attempted": attempted,
         "pass1_yield_pct": round(yield_pct, 2),
         "pass1_episodes_per_min": round(ep_per_min, 2),
+        "per_skill_yield": p1.get("per_skill_yield", {}),
         "pass2_total_episodes": int(p2.get("total_episodes", 0)),
         "pass2_train_episodes": int(p2.get("train_episodes", 0)),
         "pass2_val_episodes": int(p2.get("val_episodes", 0)),
