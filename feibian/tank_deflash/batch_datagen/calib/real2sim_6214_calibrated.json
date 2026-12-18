@@ -86,10 +86,12 @@
     0.178825566681343
   ],
   "head_cam_opt": {
-    "fovy": 82.5,
+    "stereo_calib_source": "stereo_params_0980.json + stereo_transform_0980.yaml",
+    "native_wh": [1920, 1536],
+    "fovy": 90.06,
     "rpy_delta_deg": [
-      -10.2,
-      -0.0,
+      0.0,
+      0.0,
       0.0
     ],
     "base_xy_m": [
@@ -99,11 +101,11 @@
   },
   "wrist_cam_opt": {
     "L_wrist_cam": {
-      "fovy": 54.4,
+      "fovy": 62.82,
       "pos_delta_mm": [
-        0.2,
-        -0.2,
-        0.1
+        0.0,
+        0.0,
+        0.0
       ],
       "rpy_delta_deg": [
         0.0,
@@ -112,16 +114,16 @@
       ]
     },
     "R_wrist_cam": {
-      "fovy": 50.46,
+      "fovy": 62.82,
       "pos_delta_mm": [
-        -0.1,
-        10.2,
-        0.1
+        0.0,
+        0.0,
+        0.0
       ],
       "rpy_delta_deg": [
-        6.27,
         0.0,
-        -0.0
+        0.0,
+        0.0
       ]
     }
   },
@@ -171,8 +173,9 @@
       "L_wrist_cam",
       "R_wrist_cam"
     ],
-    "stereo_top_crop_frac": 0.28,
-    "stereo_side_crop_frac": 0.298,
+    "stereo_top_crop_frac": 0.15,
+    "stereo_bottom_crop_frac": 0.10,
+    "stereo_side_crop_frac": 0.0,
     "ft_tare_window_s": 0.5,
     "causal_camera_alignment": true,
     "state_dim": 56,
@@ -513,34 +516,34 @@
     ],
     "wrist_cams": {
       "L_wrist_cam": {
-        "fovy_deg": 58.0,
+        "fovy_deg": 62.82,
         "pos_delta_m": [
           0.0,
-          -0.0084,
+          0.0,
           0.0
         ],
         "pos_delta_mm": [
           0.0,
-          -8.4,
+          0.0,
           0.0
         ],
         "rpy_delta_deg": [
-          -3.0,
+          0.0,
           0.0,
           0.0
         ]
       },
       "R_wrist_cam": {
-        "fovy_deg": 58.0,
+        "fovy_deg": 62.82,
         "pos_delta_m": [
-          0.00015,
-          0.00723,
-          0.00013
+          0.0,
+          0.0,
+          0.0
         ],
         "pos_delta_mm": [
-          0.15,
-          7.23,
-          0.13
+          0.0,
+          0.0,
+          0.0
         ],
         "rpy_delta_deg": [
           0.0,

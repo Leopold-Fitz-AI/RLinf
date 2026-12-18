@@ -28,6 +28,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import mujoco
 import numpy as np
 
 from .config import EpisodeSpec, RecoveryKind, SkillKind, SkillPhase
@@ -196,67 +197,112 @@ def _untuck_arms_to_ready(
     """
     th = float(env.station_spec.table_height_m)
     base_pos, u_fwd, u_left, _ = env.get_base_frame()
-    q_cmd = {s: env.get_arm_qpos(s).copy() for s in ("L", "R")}
+    q_start = {s: env.get_arm_qpos(s).copy() for s in ("L", "R")}
     p_hi = {
-        "L": base_pos + 0.282 * u_fwd + 0.28 * u_left,
-        "R": base_pos + 0.282 * u_fwd - 0.28 * u_left,
+        "L": base_pos + 0.30 * u_fwd + 0.22 * u_left,
+        "R": base_pos + 0.30 * u_fwd - 0.16 * u_left,
     }
-    p_hi["L"][2] = th + 0.50
-    p_hi["R"][2] = th + 0.50
+    p_hi["L"][2] = th + 0.48
+    p_hi["R"][2] = th + 0.48
 
-    # Stage 1: position-only lift into high clear workspace.
-    for _ in range(28):
-        done = True
-        for s in ("L", "R"):
-            p_cur, _ = env.get_site_pose(env.tcp_site_id[s])
-            err = p_hi[s] - p_cur
-            dist = float(np.linalg.norm(err))
-            if dist > 0.015:
-                done = False
-                v = (err / dist) * min(0.65, 6.0 * dist)
-            else:
-                v = np.zeros(3, dtype=np.float64)
-            q_next = ik.step_differential_ik(
-                s,
-                v,
-                None,
-                site_kind="tcp",
-                dt=0.02,
-                max_dq_rad=0.08,
-                check_clearance=True,
-                q_cur=q_cmd[s],
-                safe_margin=0.018,
-            )
-            env.command_arm(s, q_next)
-            env.command_gripper(s, 1.0)
-            q_cmd[s] = q_next
-        step_cb(SkillPhase.APPROACH)
-        if done:
-            break
-
-    # Stage 2: align wrists into ergonomic branch while keeping elbows high & clear.
-    q_w: dict[str, np.ndarray] = {}
+    # Solve ergonomic ready posture directly via IK (identical across POSITION_FF and MIT_PHASE4)
+    # and pick a scratch-verified >= 45 mm clearance path (direct or 1-midpoint inward tuck).
+    d_sc = ik._scratch
+    wps_arm: dict[str, list[np.ndarray]] = {}
     for s in ("L", "R"):
         lo, hi = ik.arm_limits[s]
-        qw = q_cmd[s].copy()
-        qw[3] = float(np.clip(max(float(qw[3]), -1.25), lo[3], hi[3]))
-        qw[4] = -2.50 if s == "L" else -0.55
-        qw[5] = -1.20
-        qw[6] = 0.20 if s == "L" else -0.15
-        q_w[s] = np.clip(qw, lo, hi)
+        qh = q_start[s]
+        res = ik.solve_arm_ik(
+            s,
+            p_hi[s],
+            None,
+            site_kind="tcp",
+            q_init=ik.ergo_seed[s],
+            max_iters=32,
+            check_clearance=True,
+            safe_margin=0.025,
+        )
+        q_tgt = res.q.copy()
+        q_tgt[3] = float(np.clip(max(float(q_tgt[3]), -1.25), lo[3], hi[3]))
+        q_tgt[4] = -2.50 if s == "L" else -0.55
+        q_tgt[5] = -1.20
+        q_tgt[6] = 0.20 if s == "L" else -0.15
+        q_tgt = np.clip(q_tgt, lo, hi)
 
-    qs = {s: q_cmd[s].copy() for s in ("L", "R")}
-    n_steps = 26
-    for k in range(1, n_steps + 1):
-        a = _q5(k / float(n_steps))
-        for s in ("L", "R"):
-            qk = qs[s] + (q_w[s] - qs[s]) * a
-            env.command_arm(s, qk)
-            env.command_gripper(s, 1.0)
-        step_cb(SkillPhase.APPROACH)
+        def _score_seg(seg_wps: list[np.ndarray]) -> float:
+            mc = 1.0
+            prev = qh
+            for wp in seg_wps:
+                for a in (0.2, 0.4, 0.6, 0.8, 1.0):
+                    d_sc.qpos[:] = env.data.qpos
+                    d_sc.qpos[ik.arm_qpos_idx[s]] = prev + (wp - prev) * a
+                    mujoco.mj_kinematics(env.model, d_sc)
+                    c = ik.min_clearance(d_sc, s, allow_tank_contact=False)
+                    if c < mc:
+                        mc = c
+                prev = wp
+            return mc
+
+        best_wps = [q_tgt]
+        best_c = _score_seg(best_wps)
+        if best_c < 0.045:
+            sgn = 1.0 if s == "L" else -1.0
+            for q0 in (1.6 * sgn, 1.2 * sgn, 0.8 * sgn):
+                for q1 in (-1.05, -0.85, -1.25):
+                    for q2 in (-0.2 * sgn, 0.2 * sgn):
+                        for q3 in (-1.65, -1.35):
+                            qm = np.clip(
+                                np.array(
+                                    [
+                                        q0,
+                                        q1,
+                                        q2,
+                                        q3,
+                                        0.5 * (qh[4] + q_tgt[4]),
+                                        -0.4,
+                                        -0.6 * sgn,
+                                    ],
+                                    dtype=np.float64,
+                                ),
+                                lo,
+                                hi,
+                            )
+                            c = _score_seg([qm, q_tgt])
+                            if c > best_c:
+                                best_c = c
+                                best_wps = [qm, q_tgt]
+                                if best_c >= 0.080:
+                                    break
+                        if best_c >= 0.080:
+                            break
+                    if best_c >= 0.080:
+                        break
+                if best_c >= 0.080:
+                    break
+        wps_arm[s] = best_wps
+
+    # Synchronize both arms across 1 or 2 waypoint stages so L and R unfold smoothly together.
+    n_stages = max(len(wps_arm["L"]), len(wps_arm["R"]))
+    for s in ("L", "R"):
+        if len(wps_arm[s]) < n_stages:
+            wps_arm[s] = [0.5 * (q_start[s] + wps_arm[s][0]), wps_arm[s][0]]
+
+    q_prev = {s: q_start[s].copy() for s in ("L", "R")}
+    for st_idx in range(n_stages):
+        q_next_wp = {s: wps_arm[s][st_idx] for s in ("L", "R")}
+        max_dq = max(float(np.max(np.abs(q_next_wp[s] - q_prev[s]))) for s in ("L", "R"))
+        n_steps = max(20, int(math.ceil(max_dq / 0.065)))
+        for k in range(1, n_steps + 1):
+            a = _q5(k / float(n_steps))
+            for s in ("L", "R"):
+                qk = q_prev[s] + (q_next_wp[s] - q_prev[s]) * a
+                env.command_arm(s, qk)
+                env.command_gripper(s, 1.0)
+            step_cb(SkillPhase.APPROACH)
+        q_prev = {s: q_next_wp[s].copy() for s in ("L", "R")}
     for _ in range(4):
         for s in ("L", "R"):
-            env.command_arm(s, q_w[s])
+            env.command_arm(s, q_prev[s])
             env.command_gripper(s, 1.0)
         step_cb(SkillPhase.APPROACH)
 

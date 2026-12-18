@@ -943,6 +943,7 @@ class TankDeflashTask:
                     "spatula",
                     "wave_rib",
                     "fkm_liner",
+                    "_silicone_",
                 )
             ):
                 self.soft_pad_geom_ids.add(gi)

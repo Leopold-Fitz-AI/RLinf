@@ -345,7 +345,7 @@ class CalibratedDeflashEnv:
 
     # ------------------------------------------------------------------ setup helpers
     def _solve_station_home(self) -> dict[str, np.ndarray]:
-        """Compute clean elbow-down ready joint posture matched to ``station_spec.torso_work_q``."""
+        """Compute clean elbow-down ergonomic IK seed matched to ``station_spec.torso_work_q``."""
         self.task.torso_work_q = np.asarray(self.station_spec.torso_work_q, dtype=np.float64).copy()
         hq = self.task._solve_home()
         out: dict[str, np.ndarray] = {}
@@ -356,14 +356,9 @@ class CalibratedDeflashEnv:
         return out
 
     def _home_q_for_skill(self, skill: Any) -> dict[str, np.ndarray]:
-        """Use wide-open data_collect_pose_left for West funnel/chained starts and station home elsewhere."""
-        from .config import SkillKind
-
-        sk = skill if isinstance(skill, SkillKind) else SkillKind(skill)
-        if self.station_spec.kind in (StationKind.FRONT_95CM, StationKind.LATEST_MOBILE) and sk in (
-            SkillKind.FUNNEL_WEST_ALIGN,
-            SkillKind.CHAINED_WEST_CYCLE,
-        ):
+        """Use wide-open ``data_collect_pose_left`` for all 95 cm / mobile skills."""
+        _ = skill
+        if self.station_spec.kind in (StationKind.FRONT_95CM, StationKind.LATEST_MOBILE):
             return {
                 "L": np.array([2.052, -1.390, 0.543, -1.009, -2.609, -0.420, -1.117], dtype=np.float64),
                 "R": np.array([-2.052, -1.390, -0.543, -1.009, 2.609, 0.420, -1.117], dtype=np.float64),
@@ -393,13 +388,21 @@ class CalibratedDeflashEnv:
 
         head_cid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
         if head_cid >= 0:
-            fy = float((stereo.get("publish_params") or {}).get("fy", 0.0))
+            hopt = r2s.get("head_cam_opt") or {}
+            pub = stereo.get("publish_params") or {}
+            fy = float(pub.get("fy", 0.0))
+            native_wh = hopt.get("native_wh")
+            if native_wh and len(native_wh) >= 2 and float(native_wh[1]) > 1.0:
+                img_h = float(native_wh[1])
+            elif float(pub.get("cy", 0.0)) > 500.0:
+                img_h = 2.0 * float(pub["cy"])
+            else:
+                img_h = 720.0
             if fy > 1.0:
                 self.model.cam_fovy[head_cid] = float(
-                    np.rad2deg(2.0 * math.atan(720.0 / (2.0 * fy)))
+                    np.rad2deg(2.0 * math.atan(img_h / (2.0 * fy)))
                 )
             if not self._scene_has_baked_calib:
-                hopt = r2s.get("head_cam_opt") or {}
                 if hopt.get("fovy") is not None and fy <= 1.0:
                     self.model.cam_fovy[head_cid] = float(hopt["fovy"])
                 rpy_deg = hopt.get("rpy_delta_deg")

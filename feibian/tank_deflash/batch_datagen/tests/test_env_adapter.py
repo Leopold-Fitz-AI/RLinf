@@ -31,6 +31,10 @@ from feibian.tank_deflash.batch_datagen.config import (
     StationKind,
 )
 from feibian.tank_deflash.batch_datagen.env_adapter import CalibratedDeflashEnv
+from feibian.tank_deflash.batch_datagen.ik_solver import (
+    GuardedDiffIK,
+    pad_brace_orientation,
+)
 from feibian.tank_deflash.tank_deflash_task import tool_rot
 
 
@@ -156,10 +160,10 @@ def test_public_contract_and_post_reset_dr_idempotency(
     serr_gid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, "L_jaw1_serrated_pad_col")
     assert env.model.geom_friction[serr_gid, 0] >= 1.5
 
-    # Verify calibrated camera FOVs
+    # Verify calibrated camera FOVs (0980 head stereo 90.06 deg, D405 wrist 62.82 deg)
     head_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
     lw_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "L_wrist_cam")
-    assert 78.0 <= float(env.model.cam_fovy[head_cid]) <= 83.0
+    assert 88.0 <= float(env.model.cam_fovy[head_cid]) <= 92.0
     assert 60.0 <= float(env.model.cam_fovy[lw_cid]) <= 65.0
 
     # Verify arm_mass_scale idempotency across repeated reset_episode() calls
@@ -283,9 +287,12 @@ def test_ft_wrench_free_air_tank_press_and_flex_pull() -> None:
             (-1.2, -0.4, 1.5),
             (1.1, 0.5, -0.8),
         ]
+        # Open-air shoulder/elbow posture clear of table, torso, and PLC cabinet for arbitrary wrist rolls
+        q_L_air = np.array([0.65, -1.25, 0.25, -1.05, 0.0, 0.0, 0.0], dtype=np.float64)
+        q_R_air = np.array([-0.65, -1.25, -0.25, -1.05, 0.0, 0.0, 0.0], dtype=np.float64)
         for ey_off, wp, wr in wrist_orientations:
-            q_L = env.home_q["L"].copy()
-            q_R = env.home_q["R"].copy()
+            q_L = q_L_air.copy()
+            q_R = q_R_air.copy()
             q_L[4] = np.clip(
                 q_L[4] + ey_off,
                 env.task.arm_limits["L"][0][4] + 0.15,
@@ -330,7 +337,7 @@ def test_ft_wrench_free_air_tank_press_and_flex_pull() -> None:
                     int(aid),
                     float(env.station_spec.torso_work_q[k] + g_bias[env._lifter_dofadr[k]] / kp_l),
                 )
-            for _ in range(15):
+            for _ in range(30):
                 env.step_control(n_substeps=10, phase=SkillPhase.IDLE)
 
             for s in ("L", "R"):
@@ -345,19 +352,31 @@ def test_ft_wrench_free_air_tank_press_and_flex_pull() -> None:
 
         # (b) Tank press: descend L silicone pad onto neg_y_front_edge -> reports true ~30-45 N normal force
         env.reset_episode(spec)
+        ik_press = GuardedDiffIK(env)
         frenet_l = env.get_crack_tip_frenet("neg_y", from_end="neg_x")
         bt = env.get_brace_target("neg_y", frenet_l["pos_3"])
         assert bt["valid"] is True
         p_press = bt["pos_3"]
-        R_press = tool_rot([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
-        tcp_offset = R_press @ np.array([-0.035, 0.08, 0.0934], dtype=np.float64)
+        n_press = np.asarray(bt["normal_3"], dtype=np.float64)
+        _, u_fwd_p, _, _ = env.get_base_frame()
+        R_press = pad_brace_orientation(n_press, "L", robot_fwd=u_fwd_p)
         dz = 0.025
-        q_press = env.task.ik("L", p_press + tcp_offset + np.array([0.0, 0.0, dz]), R_press, iters=200)
+        q_press = ik_press.solve_arm_ik(
+            "L",
+            p_press + np.array([0.0, 0.0, dz]),
+            R_press,
+            site_kind="pad",
+            q_init=ik_press.ergo_seed["L"],
+            max_iters=60,
+            check_clearance=False,
+            allow_tank_contact=True,
+        ).q
         env.data.qpos[env.arm_qpos_idx["L"]] = q_press
         env.data.qvel[:] = 0.0
         mujoco.mj_forward(env.model, env.data)
         env.command_arm("L", q_press)
-        env.command_arm("R", env.home_q["R"])
+        env.command_gripper("L", 0.0)
+        env.command_arm("R", env.get_arm_qpos("R"))
         env._reset_peak_trackers()
         for _ in range(60):
             fn = float(np.linalg.norm(env.read_canonical_ft_wrench("L")[:3]))
@@ -365,9 +384,16 @@ def test_ft_wrench_free_air_tank_press_and_flex_pull() -> None:
                 dz -= 0.0020
             elif fn > 43.0:
                 dz += 0.0012
-            q_press = env.task.ik(
-                "L", p_press + tcp_offset + np.array([0.0, 0.0, dz]), R_press, iters=40
-            )
+            q_press = ik_press.solve_arm_ik(
+                "L",
+                p_press + np.array([0.0, 0.0, dz]),
+                R_press,
+                site_kind="pad",
+                q_init=q_press,
+                max_iters=24,
+                check_clearance=False,
+                allow_tank_contact=True,
+            ).q
             env.command_arm("L", q_press)
             env.step_control(n_substeps=10, phase=SkillPhase.BRACE_PRESS)
 
@@ -392,7 +418,7 @@ def test_ft_wrench_free_air_tank_press_and_flex_pull() -> None:
         env.data.qpos[env.arm_qpos_idx["R"]] = q_grasp
         env.data.qvel[:] = 0.0
         mujoco.mj_forward(env.model, env.data)
-        env.command_arm("L", env.home_q["L"])
+        env.command_arm("L", env.get_arm_qpos("L"))
         env.command_arm("R", q_grasp)
         env.command_gripper("R", 0.0)
         for _ in range(25):

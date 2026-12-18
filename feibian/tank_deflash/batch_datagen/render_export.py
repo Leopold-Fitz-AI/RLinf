@@ -242,6 +242,37 @@ def restore_cameras(
         model.cam_fovy[cid] = fovy
 
 
+def set_c2b_wrist_bracket_variant(
+    model: mujoco.MjModel,
+    variant: str = "pacf",
+) -> None:
+    """Switch C2b wrist camera bracket mesh/material between ``pacf`` and ``al6061``."""
+    v = variant.strip().lower()
+    if v in ("pacf", "c2b_pacf", "c2b_pacf_3dprint"):
+        mesh_name, mat_name = "lg_cam_bracket_c2b_pacf", "lg_pacf_mat"
+    elif v in ("al6061", "c2b_al6061", "c2b_al6061_cnc"):
+        mesh_name, mat_name = "lg_cam_bracket_c2b_al6061", "lg_flange_mat"
+    else:
+        raise ValueError(f"Expected C2b bracket variant 'pacf' or 'al6061', got {variant!r}")
+    mesh_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, mesh_name)
+    mat_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MATERIAL, mat_name)
+    if mesh_id < 0:
+        raise ValueError(f"Mesh {mesh_name!r} not found in MjModel")
+    for side in ("L", "R"):
+        vis_gid = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_lg_cam_bracket_c2b_vis"
+        )
+        if vis_gid >= 0:
+            model.geom_dataid[vis_gid] = mesh_id
+            if mat_id >= 0:
+                model.geom_matid[vis_gid] = mat_id
+        col_gid = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_GEOM, f"{side}_base_cam_bracket_col"
+        )
+        if col_gid >= 0 and model.geom_type[col_gid] == mujoco.mjtGeom.mjGEOM_MESH:
+            model.geom_dataid[col_gid] = mesh_id
+
+
 # ---------------------------------------------------------------------------
 # 1. Causal Camera Delay Ring Buffer
 # ---------------------------------------------------------------------------
@@ -851,7 +882,7 @@ class SharedSceneRenderer:
         backend: str = "filament",
         allow_backend_fallback: bool = False,
         calib: dict[str, Any] | None = None,
-        head_render_wh: tuple[int, int] = (512, 288),
+        head_render_wh: tuple[int, int] = (480, 384),
         wrist_render_wh: tuple[int, int] = (320, 240),
     ) -> None:
         self.model = model
@@ -865,6 +896,7 @@ class SharedSceneRenderer:
         self.cameras = tuple(self.contract.cameras)
         self.out_w, self.out_h = int(self.contract.image_size[0]), int(self.contract.image_size[1])
         self.stereo_top_crop_frac = float(self.contract.stereo_top_crop_frac)
+        self.stereo_bottom_crop_frac = float(self.contract.stereo_bottom_crop_frac)
         self.stereo_side_crop_frac = float(self.contract.stereo_side_crop_frac)
 
         vc = (calib or {}).get("visual_closure", {})
@@ -1023,15 +1055,24 @@ class SharedSceneRenderer:
             pass
 
     def _postprocess_camera(self, cam: str, rgb_native: np.ndarray) -> np.ndarray:
-        """Apply calibrated head_cam top/side ROI crop and resize to output (W, H) via PIL."""
+        """Apply calibrated head_cam top/bottom/side ROI crop (0980 5:3 Option A) and resize."""
         arr = rgb_native
-        if cam == "head_cam" and (self.stereo_top_crop_frac > 0.0 or self.stereo_side_crop_frac > 0.0):
+        if cam == "head_cam" and (
+            self.stereo_top_crop_frac > 0.0
+            or self.stereo_bottom_crop_frac > 0.0
+            or self.stereo_side_crop_frac > 0.0
+        ):
             h, w = arr.shape[:2]
             y0 = int(round(h * self.stereo_top_crop_frac)) if self.stereo_top_crop_frac > 0.0 else 0
+            y1 = (
+                int(round(h * (1.0 - self.stereo_bottom_crop_frac)))
+                if self.stereo_bottom_crop_frac > 0.0
+                else h
+            )
             x0 = int(round(w * self.stereo_side_crop_frac)) if self.stereo_side_crop_frac > 0.0 else 0
             x1 = int(round(w * (1.0 - self.stereo_side_crop_frac))) if self.stereo_side_crop_frac > 0.0 else w
-            if 0 <= y0 < h and 0 <= x0 < x1 <= w:
-                arr = arr[y0:h, x0:x1, :]
+            if 0 <= y0 < y1 <= h and 0 <= x0 < x1 <= w:
+                arr = arr[y0:y1, x0:x1, :]
         if arr.shape[1] == self.out_w and arr.shape[0] == self.out_h:
             return np.ascontiguousarray(arr, dtype=np.uint8)
         pil_img = Image.fromarray(arr, mode="RGB").resize(

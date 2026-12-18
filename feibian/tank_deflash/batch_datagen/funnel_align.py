@@ -163,8 +163,8 @@ def _untuck_arms_equivariant(
             near_fl[s] = True
 
     p_hi = {
-        "L": p_base_xy + 0.24 * u_fwd + 0.26 * u_left + (th + 0.52) * u_up,
-        "R": p_base_xy + 0.24 * u_fwd - 0.26 * u_left + (th + 0.52) * u_up,
+        "L": p_base_xy + 0.28 * u_fwd + 0.22 * u_left + (th + 0.52) * u_up,
+        "R": p_base_xy + 0.28 * u_fwd - 0.18 * u_left + (th + 0.52) * u_up,
     }
 
     if any(near_fl.values()):
@@ -228,7 +228,7 @@ def _untuck_arms_equivariant(
             step_cb(SkillPhase.APPROACH)
         return q_cmd
 
-    for _ in range(28):
+    for _ in range(40):
         done = True
         for s in ("L", "R"):
             p_cur, _ = env.get_site_pose(env.tcp_site_id[s])
@@ -284,8 +284,10 @@ def _untuck_arms_equivariant(
         q_w[s] = qw if curl_ok else q_cmd[s].copy()
 
     qs = {s: q_cmd[s].copy() for s in ("L", "R")}
-    for k in range(1, 25):
-        a = _q5(k / 24.0)
+    max_dq_w = max(float(np.max(np.abs(q_w[s] - qs[s]))) for s in ("L", "R"))
+    n_steps = max(24, int(math.ceil(max_dq_w / 0.065)))
+    for k in range(1, n_steps + 1):
+        a = _q5(k / float(n_steps))
         for s in ("L", "R"):
             qk = qs[s] + (q_w[s] - qs[s]) * a
             env.command_arm(s, qk)

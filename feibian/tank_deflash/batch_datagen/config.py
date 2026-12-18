@@ -250,12 +250,12 @@ def resolve_station_spec(
             table_height_m=0.817,
             table_x_range=(0.40, 1.40),
             table_y_range=(-0.82, 0.98),
-            base_se2=(0.90, -1.242, math.pi / 2.0),
-            torso_work_q=(-0.42, 0.38, 0.04),
+            base_se2=(0.90, -1.180, math.pi / 2.0),
+            torso_work_q=(-0.002, -0.001, -0.175),
             waist_yaw_rad=0.0,
             nominal_tank_xy_yaw=(0.90, -0.24, 0.0),
             elbow_floor_margin_m=0.06,
-            west_base_se2=(-0.022, 0.0, 0.0),
+            west_base_se2=(-0.005, 0.0, 0.0),
             west_nominal_tank_xy_yaw=(0.96, 0.0, math.pi / 2.0),
         )
     if kind == StationKind.FRONT_77CM:
@@ -326,8 +326,9 @@ class VlaContractConfig:
     state_dim_compact: int = 28
     action_dim: int = 16
     image_size: tuple[int, int] = (224, 224)
-    stereo_top_crop_frac: float = 0.28
-    stereo_side_crop_frac: float = 0.298
+    stereo_top_crop_frac: float = 0.15
+    stereo_bottom_crop_frac: float = 0.10
+    stereo_side_crop_frac: float = 0.0
     cameras: tuple[str, ...] = ("head_cam", "L_wrist_cam", "R_wrist_cam")
     openpi_camera_map: dict[str, str] = field(
         default_factory=lambda: {
@@ -361,12 +362,12 @@ class PhysicsDRSpec:
     tank_x_range: tuple[float, float] = (0.80, 1.00)
     tank_y_range: tuple[float, float] = (-0.31, -0.19)
     tank_yaw_deg_range: tuple[float, float] = (-15.0, 15.0)
-    funnel_south_x_range: tuple[float, float] = (0.76, 1.04)
-    funnel_south_y_range: tuple[float, float] = (-0.38, -0.10)
-    funnel_south_yaw_deg_range: tuple[float, float] = (-20.0, 24.0)
-    funnel_west_x_range: tuple[float, float] = (0.89, 1.00)
-    funnel_west_y_range: tuple[float, float] = (-0.14, 0.14)
-    funnel_west_yaw_deg_range: tuple[float, float] = (72.0, 108.0)
+    funnel_south_x_range: tuple[float, float] = (0.80, 1.00)
+    funnel_south_y_range: tuple[float, float] = (-0.36, -0.17)
+    funnel_south_yaw_deg_range: tuple[float, float] = (-15.0, 15.0)
+    funnel_west_x_range: tuple[float, float] = (0.89, 0.98)
+    funnel_west_y_range: tuple[float, float] = (-0.11, 0.10)
+    funnel_west_yaw_deg_range: tuple[float, float] = (78.0, 100.0)
     peel_basin_half_xy_m: float = 0.038
     peel_basin_half_yaw_deg: float = 4.5
     thermal_states: tuple[str, ...] = ("warm", "cooled")
@@ -537,7 +538,8 @@ def load_calibration_bundle(calib_dir: Path | None = None) -> dict[str, Any]:
         ("real2sim", "real2sim_6214_calibrated.json"),
         ("ft_gravity", "ft_gravity_6214.json"),
         ("wrist_intrinsics", "wrist_intrinsics_6214.json"),
-        ("stereo_params", "stereo_params.json"),
+        ("stereo_params", "stereo_params_0980.json"),
+        ("stereo_params_6214", "stereo_params.json"),
         ("factory_priors", "line2_factory_priors.json"),
     ):
         fpath = cdir / fname
@@ -573,6 +575,9 @@ def load_vla_contract_config(calib_dir: Path | None = None) -> VlaContractConfig
         action_dim=int(vla.get("action_dim", base.action_dim)),
         image_size=image_size,
         stereo_top_crop_frac=float(vla.get("stereo_top_crop_frac", base.stereo_top_crop_frac)),
+        stereo_bottom_crop_frac=float(
+            vla.get("stereo_bottom_crop_frac", base.stereo_bottom_crop_frac)
+        ),
         stereo_side_crop_frac=float(vla.get("stereo_side_crop_frac", base.stereo_side_crop_frac)),
         cameras=tuple(vla.get("cameras", base.cameras)),
         openpi_camera_map=dict(base.openpi_camera_map),

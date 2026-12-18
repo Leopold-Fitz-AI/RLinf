@@ -83,15 +83,22 @@ def _move_cartesian_guarded(
     hold_other_arm_q: np.ndarray | None = None,
     use_terminal_trim: bool | None = None,
     stop_on_seam_break_side: str | None = None,
+    q_init: np.ndarray | None = None,
 ) -> np.ndarray:
     """Zero-windup clearance-guarded Cartesian servo (terminal trim for POSITION_FF)."""
     site_id = env.tcp_site_id[arm] if site_kind == "tcp" else env.pad_site_id[arm]
     other = "R" if arm == "L" else "L"
     tgt_p = np.asarray(target_pos, dtype=np.float64)
-    q_cmd = env.get_arm_qpos(arm).copy()
+    q_cmd = env.get_arm_qpos(arm).copy() if q_init is None else np.asarray(q_init, dtype=np.float64).copy()
     d_sc = ik._scratch
     qadr = ik.arm_qpos_idx[arm]
     err_int = np.zeros(3, dtype=np.float64)
+    if env.control_mode == ControlMode.MIT_PHASE4 and q_init is not None:
+        d_sc.qpos[:] = env.data.qpos
+        d_sc.qpos[qadr] = q_cmd
+        mujoco.mj_kinematics(env.model, d_sc)
+        p_live0, _ = env.get_site_pose(site_id)
+        err_int[2] = float(np.clip(float(d_sc.site_xpos[site_id][2]) - float(p_live0[2]), 0.0, 0.038))
     init_broken = (
         int(env.get_seam_state(stop_on_seam_break_side)["broken"])
         if stop_on_seam_break_side is not None
@@ -122,14 +129,27 @@ def _move_cartesian_guarded(
 
         if (
             trim_on
-            and d_p_live < 0.035
-            and float(np.linalg.norm(tgt_p - p_ref)) < 0.035
+            and d_p_live < 0.048
+            and float(np.linalg.norm(tgt_p - p_ref)) < 0.040
         ):
-            err_int = np.clip(
-                err_int + 0.12 * np.clip(tgt_p - p_live, -0.012, 0.012),
-                -0.008,
-                0.008,
+            xy_cap = 0.022 if env.control_mode == ControlMode.MIT_PHASE4 else 0.012
+            err_int[:2] = np.clip(
+                err_int[:2] + 0.16 * np.clip(tgt_p[:2] - p_live[:2], -0.012, 0.012),
+                -xy_cap,
+                xy_cap,
             )
+            if env.control_mode != ControlMode.MIT_PHASE4:
+                err_int[2] = float(
+                    np.clip(err_int[2] + 0.12 * float(np.clip(tgt_p[2] - p_live[2], -0.012, 0.012)), -0.008, 0.008)
+                )
+        if env.control_mode == ControlMode.MIT_PHASE4 and abs(float(tgt_p[2] - p_ref[2])) < 0.045:
+            # Always compensate MIT_PHASE4 static gravity droop (+Z up to 38 mm) so low TCP
+            # clamp slides track the live lip Z within +-3 mm instead of sagging 30 mm underneath.
+            dz_err = float(tgt_p[2] - p_live[2])
+            if dz_err > 0.0:
+                err_int[2] = float(np.clip(err_int[2] + 0.22 * min(dz_err, 0.025), 0.0, 0.038))
+            else:
+                err_int[2] = max(0.0, err_int[2] + 0.12 * max(dz_err, -0.015))
         err_p = (tgt_p + err_int) - p_ref
         d_p = float(np.linalg.norm(err_p))
         if target_rot is not None:
@@ -187,11 +207,11 @@ class TwoStageShortConfig:
     # Proactive split target for Stage 1 (right end):
     # - POSITION_FF: 10 seams (stops cleanly before reach stall -> clmp=1.00)
     # - MIT_PHASE4: 13 seams (lifts remaining col 19 lip +22 mm into L's wide-clearance zone)
-    stage1_split_seams: int = 10
+    stage1_split_seams: int = 11
     stage1_split_seams_mit: int = 13
-    stage1_max_steps: int = 240
+    stage1_max_steps: int = 300
     stage2_max_steps: int = 480
-    stage2_max_regrasps: int = 0
+    stage2_max_regrasps: int = 1
 
     # Coordinated wrist flip angular rate (rad/s) and max cumulative curl (rad)
     wrist_flip_rate_radps: float = 0.38
@@ -199,11 +219,11 @@ class TwoStageShortConfig:
 
     # Speed and force envelopes (preserving real2sim 6214 safety caps)
     peel_speed_warm_mps: float = 0.150
-    peel_speed_cooled_mps: float = 0.1125
+    peel_speed_cooled_mps: float = 0.135
     f_soft_warm_n: float = 46.0
     f_cap_warm_n: float = 60.0
-    f_soft_cooled_n: float = 48.0
-    f_cap_cooled_n: float = 58.0
+    f_soft_cooled_n: float = 50.0
+    f_cap_cooled_n: float = 64.0
 
     # Final Left-hand carry-out offset after 21/21 full detachment
     carry_lift_z_m: float = 0.15
@@ -271,8 +291,8 @@ class TwoStageShortFlashPeeler:
         q_arm = self.env.get_arm_qpos(arm).copy()
         open_frac = 1.0
         dz_corr = 0.0
-        bite_depth = 0.048
-        min_tcp_z = self.env.station_spec.table_height_m + 0.0685
+        bite_depth = 0.032
+        min_tcp_z = self.env.station_spec.table_height_m + 0.076
 
         _, u_fwd, _, _ = self._get_base_frame()
         for attempt in range(max_retries + 1):
@@ -295,7 +315,7 @@ class TwoStageShortFlashPeeler:
             p_pre = p_lip - 0.105 * z_ax + np.array([0.0, 0.0, dz_corr + 0.004])
             p_pre[2] = max(float(p_pre[2]), min_tcp_z + 0.006)
             p_sh_arm = self.env.data.xpos[self.ik.shoulder_body_id[arm]]
-            p_hover = p_pre + np.array([0.0, 0.0, 0.13])
+            p_hover = p_pre + np.array([0.0, 0.0, 0.22])
             fwd_off = float(np.dot(p_hover - p_sh_arm, u_fwd))
             if fwd_off < 0.28:
                 p_hover = p_hover + (0.28 - fwd_off) * u_fwd
@@ -355,17 +375,23 @@ class TwoStageShortFlashPeeler:
                     brace_hold_cb=self.brace.hold_step,
                 )
 
-            q_arm = _safe_move_joint_guarded(
+            q_arm = _move_cartesian_guarded(
                 self.env,
                 self.ik,
                 arm,
-                ik_pre.q,
+                p_pre,
+                rot_clamp,
+                "tcp",
                 1.0,
                 cur_phase,
                 step_cb,
-                max_step_rad=0.045,
+                max_speed_mps=0.22,
+                pos_tol_m=0.010,
+                rot_tol_rad=0.12,
+                max_steps=95,
+                max_dq_rad=0.045,
                 allow_tank_contact=False,
-                avoid_flash_zone=False,
+                safe_margin=0.014,
                 brace_hold_cb=self.brace.hold_step,
             )
             q_arm = _move_cartesian_guarded(
@@ -387,6 +413,7 @@ class TwoStageShortFlashPeeler:
                 safe_margin=0.014,
                 stop_on_force_n=34.0,
                 brace_hold_cb=self.brace.hold_step,
+                q_init=q_arm,
             )
 
             open_frac = 1.0
@@ -599,14 +626,14 @@ class TwoStageShortFlashPeeler:
         seam_init = self.env.get_seam_state("pos_y")
         last_broken = int(seam_init["broken"])
 
-        # Pre-seat full jaw force before peel pull (essential for 93 ms MIT gripper lag).
-        if spec.control_mode == ControlMode.MIT_PHASE4:
-            for _ in range(5):
-                open_frac = max(0.0, open_frac - 0.08)
-                self.env.command_arm(arm, q_arm)
-                self.env.command_gripper(arm, open_frac)
-                self.brace.hold_step()
-                step_cb(SkillPhase.CLAMP)
+        # Pre-seat full jaw force before peel pull in BOTH control modes so 5 mm silicone
+        # jaw liners maintain >=180 N dual-sided straddle on every broken seam.
+        for _ in range(5):
+            open_frac = max(0.0, open_frac - 0.08)
+            self.env.command_arm(arm, q_arm)
+            self.env.command_gripper(arm, open_frac)
+            self.brace.hold_step()
+            step_cb(SkillPhase.CLAMP)
 
         for tick in range(max_steps):
             seam = self.env.get_seam_state("pos_y")
@@ -617,10 +644,10 @@ class TwoStageShortFlashPeeler:
             if broken >= stop_broken_target:
                 return True, q_arm, open_frac, regrasps
             # Proactive mid-sheet tear guard in Stage-1 (pos_y tears at span > 0.34 m).
-            if arm == "R" and broken >= 10:
+            if arm == "R" and broken >= 11:
                 frenet_chk = self.env.get_crack_tip_frenet("pos_y", from_end=from_end, col_offset=0)
                 p_tcp_chk, _ = self.env.get_site_pose(self.env.tcp_site_id[arm])
-                if float(np.linalg.norm(p_tcp_chk - np.asarray(frenet_chk["pos_3"], dtype=np.float64))) >= 0.322:
+                if float(np.linalg.norm(p_tcp_chk - np.asarray(frenet_chk["pos_3"], dtype=np.float64))) >= 0.334:
                     return True, q_arm, open_frac, regrasps
 
             if broken > last_broken:
@@ -656,8 +683,9 @@ class TwoStageShortFlashPeeler:
             max_reach_m = 0.87 if intact <= 4 else 0.80
             if allow_regrasps <= 0:
                 # Single-stroke stage: never abort early on span/reach while still clamped
-                # and actively popping seams; only stop if grip truly slips or stalls!
-                need_regrasp = low_force_ticks >= 24 or stall_ticks >= 190
+                # and actively popping seams; give stiff cooled+heavy crack-init 250 ticks.
+                stall_lim = 250 if (broken == 0 and straddled and fn_jaw >= 120.0) else 190
+                need_regrasp = low_force_ticks >= 24 or stall_ticks >= stall_lim
             else:
                 need_regrasp = (
                     low_force_ticks >= 12
@@ -735,7 +763,14 @@ class TwoStageShortFlashPeeler:
                 #    so L tracks the crack tip at short span (~0.20 m) instead of climbing to
                 #    1.29 m and ripping the sheet out of its jaws!
                 active_set = seam["active_cols"]
-                if float(p_tcp[2]) < th + 0.145 or (20 in active_set):
+                if intact <= 2:
+                    # Final 1-2 seams: pop straight UP + slightly outward instead of dragging
+                    # horizontally at z=1.14 m across the tank crown (fixes 20/21 stalls).
+                    peel_dir = _normalize(
+                        np.array([0.0, 0.0, 0.92]) + 0.35 * out_robot,
+                        np.array([0.0, 0.0, 1.0]),
+                    )
+                elif float(p_tcp[2]) < th + 0.145 or (20 in active_set):
                     peel_dir = _normalize(
                         np.array([0.0, 0.0, 0.88]) - 0.30 * t_seam + 0.10 * out_robot,
                         np.array([0.0, 0.0, 1.0]),
@@ -786,17 +821,37 @@ class TwoStageShortFlashPeeler:
             else:
                 v_target = (-0.35 if is_cooled else -0.32) * min(1.0, (f_mag - f_cap) / (10.0 if is_cooled else 12.0))
 
-            tau_soft = 14.5 if is_cooled else 18.0
+            tau_soft = 17.5 if is_cooled else 18.0
             if t_mag > tau_soft:
                 v_target = min(v_target, max(0.20, 1.0 - 0.78 * (t_mag - tau_soft) / 3.0))
-            if tilt_deg > (1.7 if is_cooled else 2.0):
+            if tilt_deg > (1.5 if is_cooled else 1.7):
                 v_target = min(v_target, 0.12 if is_cooled else 0.15)
 
             v_scale = 0.55 * v_scale_prev + 0.45 * v_target if v_target >= 0.0 else v_target
             v_scale_prev = v_scale
 
             if v_scale >= 0.0:
-                speed_boost = 1.25 if (arm == "L" and intact <= 2) else (1.15 if (arm == "L" and intact <= 4) else 1.0)
+                if (
+                    arm == "R"
+                    and spec.control_mode == ControlMode.MIT_PHASE4
+                    and abs(float(u_fwd[0])) > 0.7
+                ):
+                    # Strong initial pull on broken==0 breaks cooled+heavy crack initiation cleanly
+                    # in West corridor; taper to 0.50x near handoff so Stage 1 never cascades.
+                    if broken == 0:
+                        speed_boost = 1.35
+                    elif broken >= stop_broken_target - 4:
+                        speed_boost = 0.50
+                    else:
+                        speed_boost = 0.85
+                elif arm == "R":
+                    speed_boost = 0.82
+                else:
+                    speed_boost = (
+                        1.25
+                        if (arm == "L" and intact <= 2)
+                        else (1.15 if (arm == "L" and intact <= 4) else 1.0)
+                    )
                 v_cmd = (v_base * speed_boost * v_scale) * peel_dir
             else:
                 # Never drive downward into the tank hull during force-cap relief (prevents
@@ -886,7 +941,8 @@ class TwoStageShortFlashPeeler:
         f_w0, _ = _ext_wrench_world(self.env, arm)
         f_mag0 = float(np.linalg.norm(f_w0))
         if not is_mit:
-            p_slack = p_t0 - np.array([0.0, 0.0, 0.025], dtype=np.float64)
+            dz_posff = 0.045 if (intact_rel > 0 or f_mag0 > 8.0) else 0.025
+            p_slack = p_t0 - np.array([0.0, 0.0, dz_posff], dtype=np.float64)
             p_slack[2] = max(float(p_slack[2]), self.env.station_spec.table_height_m + 0.095)
             q_arm = _move_cartesian_guarded(
                 self.env,
@@ -901,11 +957,20 @@ class TwoStageShortFlashPeeler:
                 max_speed_mps=0.14,
                 pos_tol_m=0.010,
                 rot_tol_rad=0.20,
-                max_steps=8,
+                max_steps=14 if (intact_rel > 0 or f_mag0 > 8.0) else 8,
                 allow_tank_contact=False,
                 safe_margin=0.014,
                 brace_hold_cb=self.brace.hold_step,
             )
+            if intact_rel > 0 or f_mag0 > 8.0:
+                for _ in range(6):
+                    f_chk, _ = _ext_wrench_world(self.env, arm)
+                    if float(np.linalg.norm(f_chk)) < 6.0:
+                        break
+                    self.env.command_arm(arm, q_arm)
+                    self.env.command_gripper(arm, open_frac)
+                    self.brace.hold_step()
+                    step_cb(SkillPhase.RETREAT)
         elif live_clr_0 >= 0.028:
             # Gentle tension-relief drop while jaws remain closed (strictly clearance-checked,
             # never moving inward toward hull_7): cap drop to preserve >=18 mm clearance so
@@ -1092,12 +1157,12 @@ class TwoStageShortFlashPeeler:
         arm = "L"
         q_arm = self.env.get_arm_qpos(arm).copy()
         is_mit = spec.control_mode == ControlMode.MIT_PHASE4
-        entry_open = 0.80 if is_mit else 0.90
+        entry_open = 1.0
         open_frac = entry_open
-        min_tcp_z = self.env.station_spec.table_height_m + (0.080 if is_mit else 0.078)
-        min_pre_z = self.env.station_spec.table_height_m + (0.086 if is_mit else 0.082)
-        dz_corr = -0.011
-        bite_depth = 0.050
+        min_tcp_z = self.env.station_spec.table_height_m + (0.068 if is_mit else 0.078)
+        min_pre_z = self.env.station_spec.table_height_m + (0.070 if is_mit else 0.082)
+        dz_corr = -0.012 if is_mit else -0.002
+        bite_depth = 0.032 if is_mit else 0.022
 
         task = self.env.task
         fmeta = task.flex_sides["pos_y"]
@@ -1153,7 +1218,7 @@ class TwoStageShortFlashPeeler:
                 p_pre_c[2] = z_pre
                 p_bite_c = p_lip + bite_depth * z_ax_c
                 p_bite_c[2] = z_bite
-                p_hov_c = p_pre_c + np.array([0.0, 0.0, 0.11])
+                p_hov_c = p_pre_c + np.array([0.0, 0.0, 0.18 if is_mit else 0.11])
 
                 q_seed_c = (
                     self.ik._best_wrist_seed(arm, rot_c, "tcp", use_scratch_qpos=False)
@@ -1201,94 +1266,135 @@ class TwoStageShortFlashPeeler:
                 return False, q_arm, 1.0
 
             ph = SkillPhase.APPROACH if attempt == 0 else SkillPhase.RECOVERY
+            is_west_corridor = abs(float(u_fwd[0])) > 0.7
             if attempt == 0:
-                if is_mit and abs(float(ik_hover.q[4] - q_arm[4])) > 1.0:
-                    # Unwind large wrist-branch flips (e.g. q[4] -2.5 -> +1.5) high in open air
-                    # in front of the robot, choosing the candidate with highest full-path clearance
-                    # so L_base_cam_bracket_col never sweeps table_top or left_conv_rail_right.
-                    d_sc = self.ik._scratch
-                    qadr_l = self.ik.arm_qpos_idx[arm]
-                    q_start_l = self.env.get_arm_qpos(arm).copy()
+                if is_mit and is_west_corridor:
+                    # High-air Cartesian transit (z >= 1.24 m -> p_hov) eliminates the joint-space
+                    # swing through left_conv_rail_right (z=0.84 m, y=+0.68 m) in West stance.
+                    p_l0, _ = self.env.get_site_pose(self.env.tcp_site_id[arm])
+                    th_lift = float(self.env.station_spec.table_height_m)
+                    p_sky_cart = base_pos + 0.42 * u_fwd + 0.16 * u_left
+                    p_sky_cart[2] = max(float(p_l0[2]), th_lift + 0.46)
+                    q_arm = _move_cartesian_guarded(
+                        self.env,
+                        self.ik,
+                        arm,
+                        p_sky_cart,
+                        rot_clamp,
+                        "tcp",
+                        entry_open,
+                        ph,
+                        step_cb,
+                        max_speed_mps=0.34,
+                        pos_tol_m=0.025,
+                        rot_tol_rad=0.22,
+                        max_steps=85,
+                        allow_tank_contact=False,
+                        safe_margin=0.024,
+                        brace_hold_cb=self.brace.hold_step,
+                    )
+                    p_hov_t = p_pre + np.array([0.0, 0.0, 0.18], dtype=np.float64)
+                    q_arm = _move_cartesian_guarded(
+                        self.env,
+                        self.ik,
+                        arm,
+                        p_hov_t,
+                        rot_clamp,
+                        "tcp",
+                        entry_open,
+                        ph,
+                        step_cb,
+                        max_speed_mps=0.28,
+                        pos_tol_m=0.018,
+                        rot_tol_rad=0.18,
+                        max_steps=75,
+                        allow_tank_contact=False,
+                        safe_margin=0.020,
+                        brace_hold_cb=self.brace.hold_step,
+                    )
+                else:
+                    if is_mit and abs(float(ik_hover.q[4] - q_arm[4])) > 1.0:
+                        d_sc = self.ik._scratch
+                        qadr_l = self.ik.arm_qpos_idx[arm]
+                        q_start_l = self.env.get_arm_qpos(arm).copy()
 
-                    def _score_sky_transit(q_sky: np.ndarray) -> float:
-                        mc = 1.0
-                        # Score full entry segment q_start -> q_sky and descent interior q_sky -> ik_hover
-                        # (excluding fixed endpoint ik_hover at a=1.0 so tight hover poses still unwind high).
-                        for a in (0.15, 0.30, 0.50, 0.70, 0.85, 1.0):
-                            d_sc.qpos[:] = self.env.data.qpos
-                            d_sc.qpos[qadr_l] = q_start_l + (q_sky - q_start_l) * a
-                            mujoco.mj_kinematics(self.env.model, d_sc)
-                            c = self.ik.min_clearance(d_sc, arm, allow_tank_contact=False)
-                            if c < mc:
-                                mc = c
-                        for a in (0.20, 0.40, 0.60, 0.80):
-                            d_sc.qpos[:] = self.env.data.qpos
-                            d_sc.qpos[qadr_l] = q_sky + (ik_hover.q - q_sky) * a
-                            mujoco.mj_kinematics(self.env.model, d_sc)
-                            c = self.ik.min_clearance(d_sc, arm, allow_tank_contact=False)
-                            if c < mc:
-                                mc = c
-                        return mc
+                        def _score_sky_transit(q_sky: np.ndarray) -> float:
+                            mc = 1.0
+                            for a in (0.15, 0.30, 0.50, 0.70, 0.85, 1.0):
+                                d_sc.qpos[:] = self.env.data.qpos
+                                d_sc.qpos[qadr_l] = q_start_l + (q_sky - q_start_l) * a
+                                mujoco.mj_kinematics(self.env.model, d_sc)
+                                c = self.ik.min_clearance(d_sc, arm, allow_tank_contact=False)
+                                if c < mc:
+                                    mc = c
+                            for a in (0.20, 0.40, 0.60, 0.80):
+                                d_sc.qpos[:] = self.env.data.qpos
+                                d_sc.qpos[qadr_l] = q_sky + (ik_hover.q - q_sky) * a
+                                mujoco.mj_kinematics(self.env.model, d_sc)
+                                c = self.ik.min_clearance(d_sc, arm, allow_tank_contact=False)
+                                if c < mc:
+                                    mc = c
+                            return mc
 
-                    th_l = float(self.env.station_spec.table_height_m)
-                    best_sky_q: np.ndarray | None = None
-                    best_sky_clr = -1.0
-                    for f_sky, l_sky, z_off in (
-                        (0.36, 0.24, 0.46),
-                        (0.42, 0.22, 0.44),
-                        (0.34, 0.16, 0.46),
-                        (0.42, 0.30, 0.44),
-                    ):
-                        p_sky_l = base_pos + f_sky * u_fwd + l_sky * u_left
-                        p_sky_l[2] = th_l + z_off
-                        cand_sky = self.ik.solve_arm_ik(
-                            arm,
-                            p_sky_l,
-                            rot_clamp,
-                            site_kind="tcp",
-                            q_init=ik_hover.q,
-                            rot_weight=0.35,
-                            max_iters=28,
-                            check_clearance=True,
-                            allow_tank_contact=False,
-                            safe_margin=0.024,
-                            allow_reseed=False,
-                        )
-                        if cand_sky.min_clearance_m < 0.020:
-                            continue
-                        c_path = _score_sky_transit(cand_sky.q)
-                        if c_path > best_sky_clr:
-                            best_sky_clr = c_path
-                            best_sky_q = cand_sky.q
-                        if c_path >= 0.032:
-                            break
-                    if best_sky_q is not None and best_sky_clr >= 0.010:
-                        q_arm = _safe_move_joint_guarded(
-                            self.env,
-                            self.ik,
-                            arm,
-                            best_sky_q,
-                            entry_open,
-                            ph,
-                            step_cb,
-                            max_step_rad=0.060,
-                            allow_tank_contact=False,
-                            avoid_flash_zone=True,
-                            brace_hold_cb=self.brace.hold_step,
-                        )
-                q_arm = _safe_move_joint_guarded(
-                    self.env,
-                    self.ik,
-                    arm,
-                    ik_hover.q,
-                    entry_open,
-                    ph,
-                    step_cb,
-                    max_step_rad=0.060,
-                    allow_tank_contact=False,
-                    avoid_flash_zone=True,
-                    brace_hold_cb=self.brace.hold_step,
-                )
+                        th_l = float(self.env.station_spec.table_height_m)
+                        best_sky_q: np.ndarray | None = None
+                        best_sky_clr = -1.0
+                        for f_sky, l_sky, z_off in (
+                            (0.36, 0.24, 0.46),
+                            (0.42, 0.22, 0.44),
+                            (0.34, 0.16, 0.46),
+                            (0.42, 0.30, 0.44),
+                        ):
+                            p_sky_l = base_pos + f_sky * u_fwd + l_sky * u_left
+                            p_sky_l[2] = th_l + z_off
+                            cand_sky = self.ik.solve_arm_ik(
+                                arm,
+                                p_sky_l,
+                                rot_clamp,
+                                site_kind="tcp",
+                                q_init=ik_hover.q,
+                                rot_weight=0.35,
+                                max_iters=28,
+                                check_clearance=True,
+                                allow_tank_contact=False,
+                                safe_margin=0.024,
+                                allow_reseed=False,
+                            )
+                            if cand_sky.min_clearance_m < 0.020:
+                                continue
+                            c_path = _score_sky_transit(cand_sky.q)
+                            if c_path > best_sky_clr:
+                                best_sky_clr = c_path
+                                best_sky_q = cand_sky.q
+                            if c_path >= 0.032:
+                                break
+                        if best_sky_q is not None and best_sky_clr >= 0.010:
+                            q_arm = _safe_move_joint_guarded(
+                                self.env,
+                                self.ik,
+                                arm,
+                                best_sky_q,
+                                entry_open,
+                                ph,
+                                step_cb,
+                                max_step_rad=0.060,
+                                allow_tank_contact=False,
+                                avoid_flash_zone=True,
+                                brace_hold_cb=self.brace.hold_step,
+                            )
+                    q_arm = _safe_move_joint_guarded(
+                        self.env,
+                        self.ik,
+                        arm,
+                        ik_hover.q,
+                        entry_open,
+                        ph,
+                        step_cb,
+                        max_step_rad=0.060,
+                        allow_tank_contact=False,
+                        avoid_flash_zone=True,
+                        brace_hold_cb=self.brace.hold_step,
+                    )
             # Gentle vertical Cartesian descent hover -> pre (0.12 m/s + 4 settle ticks)
             # eliminates MIT downward inertial overshoot into table_top!
             q_arm = _move_cartesian_guarded(
@@ -1340,10 +1446,20 @@ class TwoStageShortFlashPeeler:
                 max_steps=75,
                 max_dq_rad=0.035,
                 allow_tank_contact=False,
-                safe_margin=0.012,
+                safe_margin=0.008,
                 stop_on_force_n=36.0,
                 brace_hold_cb=self.brace.hold_step,
-                stop_on_seam_break_side="pos_y" if (is_mit and len(active) <= 6) else None,
+                use_terminal_trim=True,
+                stop_on_seam_break_side=(
+                    "pos_y"
+                    if (
+                        is_mit
+                        and len(active) <= 6
+                        and float(p_lip_l[2]) < float(self.env.station_spec.table_height_m) + 0.14
+                    )
+                    else None
+                ),
+                q_init=q_arm,
             )
 
             open_frac = entry_open
@@ -1409,7 +1525,7 @@ class TwoStageShortFlashPeeler:
             if attempt < max_retries:
                 # When >=17/21 seams are already broken (<=4 intact), skip risky recovery retries
                 # on the loose dangling tail so we preserve zero contacts and clmp >= 0.70.
-                if is_mit and len(active) <= 4:
+                if is_mit and len(active) <= 1:
                     break
                 rec_open_cap = entry_open if is_mit else 1.0
                 for _ in range(14):
@@ -2161,8 +2277,13 @@ class TwoStageShortFlashPeeler:
                 )
                 total_regrasps += rg2
 
-                # Left hand carries detached short flash outward/upward and releases
-                # while Right keeps tank steady!
+                # Once 21/21 seams are detached, release R brace FIRST before L carry-out so
+                # R pad never drifts off the crown edge while L carries the detached flash.
+                if int(self.env.get_seam_state("pos_y")["intact"]) == 0:
+                    self.brace.release(step_cb, hold_other_arm_q=q_L)
+                q_R_hold_carry = self.env.get_arm_qpos("R").copy() if not self.brace.active else None
+
+                # Left hand carries detached short flash outward/upward and releases.
                 p_tcp_L, r_tcp_L = self.env.get_site_pose(self.env.tcp_site_id["L"])
                 _, u_fwd, u_left, _ = self._get_base_frame()
                 out_robot = -u_fwd
@@ -2188,10 +2309,12 @@ class TwoStageShortFlashPeeler:
                     rot_tol_rad=0.25,
                     max_steps=36,
                     allow_tank_contact=False,
-                    brace_hold_cb=self.brace.hold_step,
+                    brace_hold_cb=self.brace.hold_step if self.brace.active else None,
+                    hold_other_arm_q=q_R_hold_carry,
                 )
                 q_L = self._release_and_lift_peel_arm("L", q_L, open_L, step_cb)
-                self.brace.release(step_cb, hold_other_arm_q=q_L)
+                if self.brace.active:
+                    self.brace.release(step_cb, hold_other_arm_q=q_L)
 
         seam_final = self.env.get_seam_state("pos_y")
         if int(seam_final["intact"]) > 0:
