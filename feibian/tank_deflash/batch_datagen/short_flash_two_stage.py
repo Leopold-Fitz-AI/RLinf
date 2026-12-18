@@ -1454,17 +1454,30 @@ class TwoStageShortFlashPeeler:
                     "pos_y"
                     if (
                         is_mit
-                        and len(active) <= 6
-                        and float(p_lip_l[2]) < float(self.env.station_spec.table_height_m) + 0.14
+                        and (
+                            len(active) == 1
+                            or (
+                                len(active) <= 6
+                                and float(p_lip_l[2])
+                                < float(self.env.station_spec.table_height_m) + 0.14
+                            )
+                        )
                     )
                     else None
                 ),
                 q_init=q_arm,
             )
 
+            if int(self.env.get_seam_state("pos_y")["intact"]) == 0:
+                return True, q_arm, entry_open
+
             open_frac = entry_open
             one_sided_ticks = 0
             for _ in range(60):
+                if int(self.env.get_seam_state("pos_y")["intact"]) == 0:
+                    return True, q_arm, open_frac
+                if float(self.env.task._filtered_tank_fn.get(arm, 0.0)) > 36.0:
+                    break
                 jaw = self.env.get_jaw_straddle(arm, "pos_y")
                 straddled = bool(jaw["straddled"])
                 n1, n2 = int(jaw["jaw1_contacts"]), int(jaw["jaw2_contacts"])
@@ -2277,9 +2290,10 @@ class TwoStageShortFlashPeeler:
                 )
                 total_regrasps += rg2
 
-                # Once 21/21 seams are detached, release R brace FIRST before L carry-out so
-                # R pad never drifts off the crown edge while L carries the detached flash.
+                # Once 21/21 seams are detached, bleed L's residual MIT spring windup and release
+                # R brace FIRST before L carry-out so neither arm slaps the tank on unload.
                 if int(self.env.get_seam_state("pos_y")["intact"]) == 0:
+                    q_L = self.env.get_arm_qpos("L").copy()
                     self.brace.release(step_cb, hold_other_arm_q=q_L)
                 q_R_hold_carry = self.env.get_arm_qpos("R").copy() if not self.brace.active else None
 
@@ -2288,12 +2302,22 @@ class TwoStageShortFlashPeeler:
                 _, u_fwd, u_left, _ = self._get_base_frame()
                 out_robot = -u_fwd
                 r_left = u_left
-                p_carry = (
-                    p_tcp_L
-                    + self.cfg.carry_out_m * out_robot
-                    + 0.08 * r_left
-                    + np.array([0.0, 0.0, self.cfg.carry_lift_z_m])
-                )
+                if abs(float(u_fwd[0])) > 0.7:
+                    # West corridor: carry Left & High away from torso_link so the detached
+                    # flash strip never swings back onto torso_link during carry/drop.
+                    p_carry = (
+                        p_tcp_L
+                        + 0.02 * out_robot
+                        + 0.14 * r_left
+                        + np.array([0.0, 0.0, self.cfg.carry_lift_z_m + 0.03])
+                    )
+                else:
+                    p_carry = (
+                        p_tcp_L
+                        + self.cfg.carry_out_m * out_robot
+                        + 0.08 * r_left
+                        + np.array([0.0, 0.0, self.cfg.carry_lift_z_m])
+                    )
                 q_L = _move_cartesian_guarded(
                     self.env,
                     self.ik,

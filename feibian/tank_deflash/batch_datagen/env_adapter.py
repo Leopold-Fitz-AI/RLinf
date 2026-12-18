@@ -1369,6 +1369,12 @@ class CalibratedDeflashEnv:
             "total_force_n": float(fn_sum),
         }
 
+    def get_arm_mit_kp(self, arm: str) -> np.ndarray:
+        """Return calibrated 7-DOF MIT proportional gains for ``arm``."""
+        if arm not in _ARM_SIDES:
+            raise ValueError(f"Expected arm in {_ARM_SIDES}, got {arm!r}")
+        return np.asarray(self.mit_params.kp_arm_7, dtype=np.float64).copy()
+
     def get_safety_metrics(self) -> dict[str, Any]:
         """Return consolidated episode safety, contact, and seam-fracture metrics."""
         s_neg = self.get_seam_state("neg_y")
@@ -1411,6 +1417,10 @@ class CalibratedDeflashEnv:
             "total_pos_y": total_pos,
             "ear_premature_break": bool(self.task._ear_premature_break),
             "pos_y_sheet_tear": bool(self.task._pos_y_sheet_torn),
+            "camera_flash_peak_n": {
+                str(k): round(float(v), 3)
+                for k, v in getattr(self.task.metrics, "camera_flash_peak_n", {}).items()
+            },
             "sim_time_s": round(float(self.data.time), 4),
             "safety_envelope_ok": safety_ok,
         }

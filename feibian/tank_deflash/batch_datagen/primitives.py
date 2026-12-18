@@ -800,19 +800,20 @@ class BimanualBrace:
         n_s = self.normal
         f_n = abs(float(np.dot(f_w, n_s)))
         f_mag = float(np.linalg.norm(f_w))
+        tfn = float(self.env.task._filtered_tank_fn.get(self.arm, 0.0))
         _, _, _, tilt_deg = self.env.get_tank_pose_se2()
 
         # Increase press smoothly if tank begins tilting, while strictly honoring <= 48 N cap.
         if tilt_deg > 1.0:
             f_des = min(43.0, f_des + 5.0 * min(1.0, tilt_deg - 1.0))
 
-        # Smooth upward relief above 43.5 N normal / 45.5 N total (or if metal/jaw
-        # clearance tightens below 9 mm) so brace stays rock-solid at 32-44 N while
-        # NEVER exceeding the 52 N quality gate or touching tank metal.
+        # Smooth upward relief above 43.5 N normal / 45.5 N total / 46.5 N direct tank contact
+        # (or if metal/jaw clearance tightens below 9 mm) so brace stays rock-solid at 32-44 N
+        # while NEVER exceeding the 52 N quality gate or touching tank metal.
         live_clr = self.ik.min_clearance(self.env.data, self.arm, allow_tank_contact=True)
-        relieving = f_n > 43.5 or f_mag > 45.5 or live_clr < 0.009
+        relieving = f_n > 43.5 or f_mag > 45.5 or tfn > 46.5 or live_clr < 0.009
         if relieving:
-            over = max(f_n - 42.5, f_mag - 44.5, 0.0)
+            over = max(f_n - 42.5, f_mag - 44.5, tfn - 45.5, 0.0)
             v_n = min(0.085, 0.008 * over)
             if live_clr < 0.009:
                 v_n = max(v_n, 0.045)
@@ -849,9 +850,9 @@ class BimanualBrace:
         )
         # Mild PD windup bleed above 46.0 N guarantees peak_brace_force <= 50 N without
         # collapsing brace preload during high-tension peel.
-        if f_n > 46.0 or f_mag > 47.0:
+        if f_n > 46.0 or f_mag > 47.0 or tfn > 47.0:
             q_live = self.env.get_arm_qpos(self.arm)
-            bleed = float(np.clip(0.25 + 0.06 * max(f_n - 46.0, f_mag - 47.0), 0.25, 0.65))
+            bleed = float(np.clip(0.25 + 0.06 * max(f_n - 46.0, f_mag - 47.0, tfn - 47.0), 0.25, 0.65))
             q_next = q_next + bleed * (q_live - q_next)
         self.q_cmd = q_next
         self.env.command_arm(self.arm, q_next)

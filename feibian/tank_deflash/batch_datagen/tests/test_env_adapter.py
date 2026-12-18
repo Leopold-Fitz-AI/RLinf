@@ -506,6 +506,7 @@ def test_geometry_queries_and_safety_metrics() -> None:
             "total_pos_y",
             "ear_premature_break",
             "pos_y_sheet_tear",
+            "camera_flash_peak_n",
             "sim_time_s",
             "safety_envelope_ok",
         }

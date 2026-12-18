@@ -104,15 +104,15 @@ class TwoStageLongConfig:
     max_world_x_ear_m: float = 1.54
     max_world_x_seam_m: float = 1.46
 
-    # Stage-2 guarded handoff parameters (右压左撕 — R braces flat mid-crown well clear of L).
+    # Stage-2 guarded handoff parameters (右压左撕 — R braces same-side -X left shoulder).
     enable_stage2: bool = True
-    stage2_brace_xy_local: tuple[float, float] = (0.04, -0.24)
-    stage2_brace_force_warm_n: float = 28.0
-    stage2_brace_force_cooled_n: float = 30.0
+    stage2_brace_xy_local: tuple[float, float] = (-0.06, -0.22)
+    stage2_brace_force_warm_n: float = 34.0
+    stage2_brace_force_cooled_n: float = 36.0
     stage2_min_plan_clearance_m: float = 0.010
     stage2_max_plan_pos_err_m: float = 0.018
-    stage2_peel_speed_warm_mps: float = 0.24
-    stage2_peel_speed_cooled_mps: float = 0.19
+    stage2_peel_speed_warm_mps: float = 0.28
+    stage2_peel_speed_cooled_mps: float = 0.22
 
     # Final carry-out offset after full detachment.
     carry_lift_z_m: float = 0.14
@@ -134,6 +134,12 @@ class TwoStageLongFlashPeeler:
         self.brace = BimanualBrace(env, ik)
         self.brace.hold_step = self._hold_brace_step  # type: ignore[method-assign]
         self._brace_anchor_local_xy: tuple[float, float] | None = None
+        self._brace_contact_q: np.ndarray | None = None
+        self._brace_wrist_lock: np.ndarray | None = None
+        self._brace_tank_xy0: np.ndarray | None = None
+        self._brace_anchor_world_xy: np.ndarray | None = None
+        self._brace_anchor_local_3: np.ndarray | None = None
+        self._brace_force_cmd: float = 36.0
 
     def _true_metal_clearance(self, arm: str, data: mujoco.MjData | None = None) -> float:
         """Return exact minimum distance between all 29 ``metal_hand_geom_ids`` of ``arm`` and tank."""
@@ -239,8 +245,14 @@ class TwoStageLongFlashPeeler:
         return np.zeros(3, dtype=np.float64), np.array([0.0, 0.0, 1.0], dtype=np.float64), False
 
     # ------------------------------------------------------------------ brace control
-    def _hold_brace_step(self, target_force_n: float | None = None) -> float:
-        """Closed-loop brace normal force + shear hold strictly capped below 46 N."""
+    def _hold_brace_step(
+        self,
+        target_force_n: float | None = None,
+        *,
+        oppose_dir_xy: np.ndarray | None = None,
+        peel_force_n: float = 0.0,
+    ) -> float:
+        """Closed-loop brace normal force + anti-slip shear counter capped below 46 N."""
         b = self.brace
         if not b.active:
             return 0.0
@@ -278,6 +290,88 @@ class TwoStageLongFlashPeeler:
         over_thr = 39.5 if b.arm == "R" else 42.5
         over_force = f_norm_eff > over_thr or f_mag > (over_thr + 6.0)
         relieving = over_force or d_clr_b < 0.008 or off_crown
+
+        # Jacobian-transpose MIT stiffness force preload + anti-slip XY shear counter
+        # (absorbed from BimanualCoupledPress) for Stage-2 R left-shoulder brace:
+        # maps desired 3D pad force directly to dq = J^T F / kp with anchored contact_q.
+        if (
+            is_mit
+            and b.arm == "R"
+            and target_force_n is None
+            and d_clr_b >= 0.010
+            and not off_crown
+            and self._brace_contact_q is not None
+            and self._brace_wrist_lock is not None
+            and self._brace_tank_xy0 is not None
+            and self._brace_anchor_world_xy is not None
+            and self._brace_anchor_local_3 is not None
+        ):
+            live_anchor = p_tk + r_tk @ self._brace_anchor_local_3
+            if peel_force_n > 0.0:
+                drift_xy = p_tk[:2] - self._brace_tank_xy0
+                corr_xy = -np.clip(0.70 * drift_xy, -0.024, 0.024)
+                shift_xy = corr_xy
+                if oppose_dir_xy is not None and peel_force_n > 14.0:
+                    od = np.asarray(oppose_dir_xy[:2], dtype=np.float64)
+                    od_n = float(np.linalg.norm(od))
+                    if od_n > 1e-6:
+                        alpha = float(np.clip((peel_force_n - 14.0) / 36.0, 0.0, 1.0))
+                        shift_xy = corr_xy + (od / od_n) * (0.012 * alpha)
+                p_xy_tgt = live_anchor[:2] + np.clip(
+                    self._brace_anchor_world_xy + shift_xy - live_anchor[:2], -0.014, 0.014
+                )
+                f_cmd_hi = 41.0
+            else:
+                # During APPROACH / CLAMP: zero lateral push so the tank never shifts before bite.
+                p_xy_tgt = live_anchor[:2]
+                f_cmd_hi = 36.0
+            f_cmd_tgt = min(f_des, f_cmd_hi)
+            if over_force:
+                f_cmd_tgt = max(18.0, f_cmd_tgt - 12.0)
+            self._brace_force_cmd = float(
+                np.clip(
+                    self._brace_force_cmd + np.clip(f_cmd_tgt - self._brace_force_cmd, -3.5, 1.5),
+                    18.0,
+                    f_cmd_hi,
+                )
+            )
+            jac = np.zeros((3, self.env.model.nv), dtype=np.float64)
+            mujoco.mj_jacSite(
+                self.env.model, self.env.data, jac, None, self.env.pad_site_id[b.arm]
+            )
+            err_xy = p_xy_tgt - p_pad[:2]
+            xy_cap = 8.0 if peel_force_n > 0.0 else 4.0
+            f_vec = np.array(
+                [
+                    float(np.clip(800.0 * err_xy[0], -xy_cap, xy_cap)),
+                    float(np.clip(800.0 * err_xy[1], -xy_cap, xy_cap)),
+                    -self._brace_force_cmd,
+                ],
+                dtype=np.float64,
+            )
+            kp = self.env.get_arm_mit_kp(b.arm)
+            dq_f = (jac[:, self.env.arm_dof_idx[b.arm]].T @ f_vec) / kp
+            q_act = self.env.get_arm_qpos(b.arm)
+            if b.arm == "L":
+                self._brace_contact_q = self._brace_contact_q + np.clip(
+                    q_act - self._brace_contact_q, -0.0008, 0.0008
+                )
+            desired = self._brace_contact_q + dq_f
+            q_next = b.q_cmd + np.clip(desired - b.q_cmd, -0.008, 0.008)
+            w_cap = 11.5 if b.arm == "R" else 9.5
+            q_next[4:] = q_act[4:] + np.clip(
+                self._brace_wrist_lock - q_act[4:], -w_cap / kp[4:], w_cap / kp[4:]
+            )
+            bleed_fn_thr = 40.0 if b.arm == "R" else 42.5
+            if f_norm_eff > bleed_fn_thr or f_mag > bleed_fn_thr + 4.0:
+                bleed = float(
+                    np.clip(0.50 + 0.07 * max(f_norm_eff - bleed_fn_thr, f_mag - bleed_fn_thr - 4.0), 0.50, 0.85)
+                )
+                q_next = q_next + bleed * (q_act - q_next)
+            b.q_cmd = q_next
+            self.env.command_arm(b.arm, q_next)
+            self.env.command_gripper(b.arm, 0.0)
+            return f_eff
         if d_clr_b < 0.008:
             v_n = 0.055 if d_clr_b < 0.004 else 0.042
         elif off_crown:
@@ -372,7 +466,7 @@ class TwoStageLongFlashPeeler:
             if fwd_d < 0.725:
                 ly = min(-0.14, ly + (0.725 - fwd_d))
         p_br, n_surf, ok_ray = self._raycast_tank_crown(
-            lx, ly, fallback_xy=fallback_xy, use_surface_normal=(arm == "L")
+            lx, ly, fallback_xy=fallback_xy, use_surface_normal=True
         )
         if not ok_ray:
             return False
@@ -383,9 +477,9 @@ class TwoStageLongFlashPeeler:
 
         _, u_fwd, u_left, _ = self.env.get_base_frame()
         if arm == "R":
-            fwd_hint = _normalize(0.94 * u_fwd + 0.34 * u_left)
+            fwd_hint = _normalize(0.85 * u_fwd + 0.52 * u_left)
             rot_br = pad_brace_orientation(
-                n_surf, "R", forward_hint=fwd_hint, jaw_lift_rad=0.24, env=self.env
+                n_surf, "R", forward_hint=fwd_hint, jaw_lift_rad=0.00, env=self.env
             )
         else:
             fwd_hint = _normalize(0.92 * u_fwd - 0.38 * u_left)
@@ -429,7 +523,7 @@ class TwoStageLongFlashPeeler:
             if (
                 ik_h.pos_err_m > 0.025
                 or ik_h.min_clearance_m < self.cfg.stage2_min_plan_clearance_m
-                or ik_t.min_clearance_m < 0.012
+                or ik_t.min_clearance_m < 0.014
             ):
                 return False
 
@@ -558,11 +652,19 @@ class TwoStageLongFlashPeeler:
             self.env.command_arm(other, hold_other_q)
             step_cb(SkillPhase.BRACE_PRESS)
 
-        b.anchor_pos = self.env.get_site_pose(self.env.pad_site_id[arm])[0].copy()
+        p_pad_end, _ = self.env.get_site_pose(self.env.pad_site_id[arm])
+        p_tk_end, r_tk_end = self._tank_pose()
+        b.anchor_pos = p_pad_end.copy()
         b.normal = n_br.copy()
         b.rot_target = rot_br.copy()
         b.active = True
         b._last_reposition_time = float(self.env.data.time)
+        self._brace_contact_q = self.env.get_arm_qpos(arm).copy()
+        self._brace_wrist_lock = b.q_cmd[4:].copy()
+        self._brace_tank_xy0 = p_tk_end[:2].copy()
+        self._brace_anchor_world_xy = p_pad_end[:2].copy()
+        self._brace_anchor_local_3 = r_tk_end.T @ (p_pad_end - p_tk_end)
+        self._brace_force_cmd = float(b.target_force_n)
         # Settle preload firmly for 8 ticks before peel arm moves so tank is pinned.
         for _ in range(8):
             self._hold_brace_step()
@@ -629,6 +731,11 @@ class TwoStageLongFlashPeeler:
         )
         b.active = False
         self._brace_anchor_local_xy = None
+        self._brace_contact_q = None
+        self._brace_wrist_lock = None
+        self._brace_tank_xy0 = None
+        self._brace_anchor_world_xy = None
+        self._brace_anchor_local_3 = None
 
     def _release_and_lift_peel_arm(
         self,
@@ -648,8 +755,17 @@ class TwoStageLongFlashPeeler:
             self._true_metal_clearance(arm),
         )
         if clr0 >= 0.036:
+            _, r_tk_sl = self._tank_pose()
+            ex_tk_sl = r_tk_sl @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            # Slacken slightly North-East (toward table) so the hanging flash catenary
+            # drops away from torso_link and R_shoulder_roll_link instead of swinging South.
+            shift_sl = (0.05 * u_fwd + 0.04 * ex_tk_sl) if arm == "R" else np.zeros(3)
             p_slack = np.array(
-                [float(p0[0]), float(p0[1]), max(float(p0[2]) - 0.045, th + 0.14)],
+                [
+                    float(p0[0] + shift_sl[0]),
+                    float(p0[1] + shift_sl[1]),
+                    max(float(p0[2]) - 0.035, th + 0.14),
+                ],
                 dtype=np.float64,
             )
             q_arm = _move_cartesian_guarded(
@@ -700,9 +816,9 @@ class TwoStageLongFlashPeeler:
         p1, _ = self.env.get_site_pose(self.env.tcp_site_id[arm])
         _, r_tk_ret = self._tank_pose()
         ex_tk_ret = r_tk_ret @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        out_x = 0.06 * ex_tk_ret if (arm == "R" and float(p1[2]) < th + 0.28) else np.zeros(3)
-        p_back = p1 - 0.12 * u_fwd + out_x
-        p_back[2] = max(float(p1[2]) + 0.06, th + 0.18)
+        out_x = 0.11 * ex_tk_ret if arm == "R" else -0.055 * ex_tk_ret
+        p_back = p1 - (0.09 if arm == "R" else 0.12) * u_fwd + out_x
+        p_back[2] = max(float(p1[2]) + 0.08, th + 0.20)
         q_arm = _move_cartesian_guarded(
             self.env,
             self.ik,
@@ -1136,9 +1252,9 @@ class TwoStageLongFlashPeeler:
                 if arm == "R":
                     p_tgt[0] = min(float(p_tgt[0]), x_cap)
                     if wp_idx >= 1:
-                        # Hard world-Y safety wall north of torso_link so R_base_cam_bracket_col
-                        # never strikes torso even if the tank slides South during Stage 1.
-                        y_min_torso = float(self.env.get_base_frame()[0][1]) + 0.42
+                        # Hard world-Y safety wall north of torso_link so neither R_base_cam_bracket_col
+                        # nor the hanging peeled flash skirt ever strikes torso_link.
+                        y_min_torso = float(self.env.get_base_frame()[0][1]) + 0.46
                         p_tgt[1] = max(float(p_tgt[1]), y_min_torso)
                 d_sh = float(np.linalg.norm(p_tcp - p_sh))
                 d_sh_tgt = float(np.linalg.norm(p_tgt - p_sh))
@@ -1163,7 +1279,7 @@ class TwoStageLongFlashPeeler:
 
                 is_mit_sw = self.env.control_mode == ControlMode.MIT_PHASE4
                 if arm == "L":
-                    tilt_hold_eff, tilt_throt_eff = 1.05, 0.70
+                    tilt_hold_eff, tilt_throt_eff = 1.55, 1.00
                 elif wp_idx == 0:
                     tilt_hold_eff, tilt_throt_eff = (1.28, 0.85) if is_mit_sw else (2.05, 1.35)
                 else:
@@ -1291,6 +1407,18 @@ class TwoStageLongFlashPeeler:
                         np.clip(0.25 + 0.25 * (tilt - (self.cfg.max_tilt_hold_deg + 0.20)), 0.25, 0.55)
                     )
                     q_next = q_next + bleed_t * (self.env.get_arm_qpos(arm) - q_next)
+                if is_mit_sw and arm == "L":
+                    # Joint-space MIT wrist-torque spring clamp on Stage-2 L peel
+                    # (absorbed from real_action_replay): bounds L wrist torque cleanly.
+                    kp_sw = self.env.get_arm_mit_kp(arm)
+                    q_act_sw = self.env.get_arm_qpos(arm)
+                    tau_w_live = float(
+                        np.max(np.abs(self.env.data.qfrc_actuator[self.env.arm_dof_idx[arm]][4:]))
+                    )
+                    w_lim = 2.8 if tau_w_live > 13.0 else 7.2
+                    q_next[4:] = q_act_sw[4:] + np.clip(
+                        q_next[4:] - q_act_sw[4:], -w_lim / kp_sw[4:], w_lim / kp_sw[4:]
+                    )
                 q_arm = q_next
 
                 # Maintain firm dual-jaw grip without locking stiff cooled ears into roll torque.
@@ -1303,9 +1431,15 @@ class TwoStageLongFlashPeeler:
                 elif fn < 255.0:
                     open_frac = max(0.0, min(open_frac - 0.020, g_m - 0.055))
 
+                opp_loc = (
+                    np.array([-0.30, 0.95, 0.0], dtype=np.float64)
+                    if arm == "R"
+                    else np.array([0.55, 0.83, 0.0], dtype=np.float64)
+                )
+                opp_xy = (r_tk @ opp_loc)[:2]
                 self.env.command_arm(arm, q_arm)
                 self.env.command_gripper(arm, open_frac)
-                self._hold_brace_step()
+                self._hold_brace_step(oppose_dir_xy=opp_xy, peel_force_n=fm)
                 step_cb(phase_fn())
 
         return q_arm, open_frac
@@ -1687,6 +1821,12 @@ class TwoStageLongFlashPeeler:
                 "brace_f": float(brace_f_s1),
                 "brace_state": self.brace.snapshot_controller_state(),
                 "brace_anchor_local_xy": self._brace_anchor_local_xy,
+                "brace_contact_q": None if self._brace_contact_q is None else self._brace_contact_q.copy(),
+                "brace_wrist_lock": None if self._brace_wrist_lock is None else self._brace_wrist_lock.copy(),
+                "brace_tank_xy0": None if self._brace_tank_xy0 is None else self._brace_tank_xy0.copy(),
+                "brace_anchor_world_xy": None if self._brace_anchor_world_xy is None else self._brace_anchor_world_xy.copy(),
+                "brace_anchor_local_3": None if self._brace_anchor_local_3 is None else self._brace_anchor_local_3.copy(),
+                "brace_force_cmd": float(self._brace_force_cmd),
                 "prefix_steps": list(steps),
                 "init_qpos": init_qpos.copy(),
                 "init_qvel": init_qvel.copy(),
@@ -1741,6 +1881,22 @@ class TwoStageLongFlashPeeler:
         self._brace_anchor_local_xy = (
             (float(anchor_xy[0]), float(anchor_xy[1])) if anchor_xy is not None else None
         )
+        self._brace_contact_q = (
+            None if meta.get("brace_contact_q") is None else np.asarray(meta["brace_contact_q"], dtype=np.float64).copy()
+        )
+        self._brace_wrist_lock = (
+            None if meta.get("brace_wrist_lock") is None else np.asarray(meta["brace_wrist_lock"], dtype=np.float64).copy()
+        )
+        self._brace_tank_xy0 = (
+            None if meta.get("brace_tank_xy0") is None else np.asarray(meta["brace_tank_xy0"], dtype=np.float64).copy()
+        )
+        self._brace_anchor_world_xy = (
+            None if meta.get("brace_anchor_world_xy") is None else np.asarray(meta["brace_anchor_world_xy"], dtype=np.float64).copy()
+        )
+        self._brace_anchor_local_3 = (
+            None if meta.get("brace_anchor_local_3") is None else np.asarray(meta["brace_anchor_local_3"], dtype=np.float64).copy()
+        )
+        self._brace_force_cmd = float(meta.get("brace_force_cmd", 36.0))
 
         def step_cb(phase: SkillPhase) -> None:
             steps.append(self.env.step_control(n_substeps=10, phase=phase))
@@ -1800,10 +1956,10 @@ class TwoStageLongFlashPeeler:
         # while giving >70 deg out-of-plane peel angle (dir_mult=1.0, f_eff=38 N on Clip 1).
         s1_wps = (
             (np.array([0.33, -0.36, 0.22], dtype=np.float64), v_ear, f_soft + 2.0, f_cap + 2.0),
-            (np.array([0.22, -0.55, 0.36], dtype=np.float64), v_apron, f_soft + 2.0, f_cap),
-            (np.array([0.12, -0.57, 0.44], dtype=np.float64), v_apron, f_soft + 2.0, f_cap),
-            (np.array([0.04, -0.58, 0.50], dtype=np.float64), 0.95 * v_apron, f_soft + 2.0, f_cap),
-            (np.array([0.00, -0.58, 0.54], dtype=np.float64), 0.90 * v_apron, f_soft, f_cap - 2.0),
+            (np.array([0.26, -0.51, 0.36], dtype=np.float64), v_apron, f_soft + 2.0, f_cap),
+            (np.array([0.20, -0.52, 0.44], dtype=np.float64), v_apron, f_soft + 2.0, f_cap),
+            (np.array([0.16, -0.52, 0.50], dtype=np.float64), 0.95 * v_apron, f_soft + 2.0, f_cap),
+            (np.array([0.14, -0.52, 0.54], dtype=np.float64), 0.90 * v_apron, f_soft, f_cap - 2.0),
         )
         q_R, open_R = self._sweep_tank_waypoints(
             "R",
@@ -1877,9 +2033,9 @@ class TwoStageLongFlashPeeler:
                 hold_other_arm_q=q_L_held,
             )
             plan_l = None
-            target_col = min(11, max(active_mid))
+            target_col = min(12, max(active_mid))
             cand_cols_s2 = [
-                c for c in (8, 7, 6, 5, 4, 3, 9) if c in active_mid
+                c for c in (12, 13, 11, 10, 9, 8, 7, 6) if c in active_mid
             ]
             if not cand_cols_s2:
                 cand_cols_s2 = [active_mid[-1]]
@@ -1924,10 +2080,10 @@ class TwoStageLongFlashPeeler:
                 ok_br2 = False
                 for cx2, cy2 in (
                     (lx2, ly2),
-                    (0.06, -0.26),
-                    (0.02, -0.22),
-                    (0.06, -0.22),
-                    (0.00, -0.24),
+                    (-0.02, -0.20),
+                    (0.02, -0.20),
+                    (-0.04, -0.22),
+                    (0.00, -0.22),
                 ):
                     ok_br2 = self._engage_crown_brace(
                         "R",
@@ -1936,7 +2092,7 @@ class TwoStageLongFlashPeeler:
                         brace_f_s2,
                         step_cb,
                         q_L,
-                        fallback_xy=(0.04, -0.24),
+                        fallback_xy=(-0.02, -0.20),
                         require_strict_plan=True,
                     )
                     if ok_br2:
@@ -1952,7 +2108,7 @@ class TwoStageLongFlashPeeler:
                     sm_post = self.env.get_seam_state("neg_y")
                     active_post = list(sm_post["active_cols"])
                     plan_live = None
-                    for tc in [c for c in (8, 7, 6, 5, 4, 3, 9) if c in active_post] or active_post[-1:]:
+                    for tc in [c for c in (12, 13, 11, 10, 9, 8, 7, 6) if c in active_post] or active_post[-1:]:
                         plan_live = self._plan_stage2_left_clamp(tc)
                         if plan_live is not None:
                             target_col = tc
@@ -1969,15 +2125,15 @@ class TwoStageLongFlashPeeler:
                             if is_cooled
                             else self.cfg.stage2_peel_speed_warm_mps
                         ) * spd_scale
-                        # Stroke 2 (右压左撕): pull straight UP (+Z, x=-0.27, y=-0.34 => zero CCW yaw torque
-                        # around R brace!) gently at 0.36*v_s2 to cap tilt < 2.6 deg & br < 50 N,
-                        # then sweep straight North-Up along col 7..0 to 33/33 + 3/3 clips!
+                        # Stroke 2 (右压左撕 — absorbed SE(2) West-South-Up arc from real_action_replay):
+                        # stays inside L's fixed-torso reachable sphere while maintaining >65 deg peel
+                        # angle to unlock Clips 2 & 3 and unzip seams 14 -> 0 toward 33/33!
                         s2_wps = (
-                            (np.array([-0.27, -0.34, 0.36], dtype=np.float64), 0.36 * v_s2, f_soft - 8.0, f_cap - 6.0),
-                            (np.array([-0.29, -0.24, 0.46], dtype=np.float64), 0.55 * v_s2, f_soft - 4.0, f_cap - 2.0),
-                            (np.array([-0.31, -0.04, 0.52], dtype=np.float64), 0.75 * v_s2, f_soft, f_cap + 2.0),
-                            (np.array([-0.29, 0.16, 0.54], dtype=np.float64), 0.85 * v_s2, f_soft + 2.0, f_cap + 2.0),
-                            (np.array([-0.26, 0.30, 0.56], dtype=np.float64), 0.85 * v_s2, f_soft + 2.0, f_cap + 2.0),
+                            (np.array([-0.28, -0.44, 0.42], dtype=np.float64), 0.72 * v_s2, f_soft + 4.0, f_cap + 4.0),
+                            (np.array([-0.36, -0.36, 0.54], dtype=np.float64), 0.85 * v_s2, f_soft + 4.0, f_cap + 4.0),
+                            (np.array([-0.42, -0.28, 0.64], dtype=np.float64), 0.95 * v_s2, f_soft + 4.0, f_cap + 4.0),
+                            (np.array([-0.46, -0.22, 0.72], dtype=np.float64), 1.00 * v_s2, f_soft + 4.0, f_cap + 4.0),
+                            (np.array([-0.42, -0.26, 0.78], dtype=np.float64), 1.00 * v_s2, f_soft + 4.0, f_cap + 4.0),
                         )
                         q_L, open_L = self._sweep_tank_waypoints(
                             "L",
