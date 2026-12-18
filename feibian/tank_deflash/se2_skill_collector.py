@@ -11,26 +11,24 @@ randomization and exports policy-ready HDF5 datasets.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import asdict
+import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import pickle
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import h5py
 import mujoco
 import numpy as np
 
-_THIS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _THIS_DIR.parents[1]
-for _p in (str(_REPO_ROOT), str(_THIS_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from feibian.tank_deflash import peel_primitives as pp
 from feibian.tank_deflash.pose_solver import (
@@ -51,6 +49,7 @@ from feibian.tank_deflash.traj_schema import (
     EPISODE_REQUIRED_GROUPS,
     PRIVILEGED_OBS_FORBIDDEN_SUBSTRINGS,
     SCHEMA_VERSION,
+    STATION_SKILLS,
     SUBSTEPS_PER_TAPE_STEP,
     TAPE_REQUIRED_GROUPS,
     CollectionConfig,
@@ -67,6 +66,9 @@ from feibian.tank_deflash.traj_schema import (
     write_physics_tape_h5,
     write_rendered_episode_h5,
 )
+
+_THIS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _THIS_DIR.parents[1]
 
 
 def _q5(s: float) -> float:
@@ -111,6 +113,24 @@ class StepTapeRecorder:
         self.phase: SkillPhase = initial_phase
         self._auto_clamp_arm = auto_clamp_arm
         self._preserve_step_substeps = bool(preserve_step_substeps)
+        self._raw = {
+            k: []
+            for k in (
+                "time",
+                "target",
+                "dq_target",
+                "applied",
+                "ctrl",
+                "tau",
+                "q",
+                "dq",
+                "ft",
+            )
+        }
+        self._steps = []
+        self._arm_acts = np.r_[task.arm_act["L"], task.arm_act["R"]]
+        self._arm_q = np.r_[task.arm_qadr["L"], task.arm_qadr["R"]]
+        self._arm_v = np.r_[task.arm_dofadr["L"], task.arm_dofadr["R"]]
         self._active = False
         self._orig_methods: dict[str, Any] = {}
         self._last_50hz_wrench = {
@@ -181,12 +201,16 @@ class StepTapeRecorder:
             self._prev_act6[s] = np.zeros(6, dtype=np.float64)
             self._stall_steps[s] = 0
 
+        self._saved_observer = t.substep_observer
         self._orig_methods = {
             "step": t.step,
             "set_arm": t.set_arm,
             "set_gripper": t.set_gripper,
             "set_base_se2": t.set_base_se2,
             "set_base": t.set_base,
+        }
+        self._overrides = {
+            name: t.__dict__[name] for name in self._orig_methods if name in t.__dict__
         }
         orig_step = self._orig_methods["step"]
         orig_set_arm = self._orig_methods["set_arm"]
@@ -221,25 +245,35 @@ class StepTapeRecorder:
             self._base_cmd[1] = float(t.data.ctrl[t.base_act[1]])
             self._base_cmd[2] = float(t.data.ctrl[t.base_yaw_act]) if t.has_base_yaw else 0.0
 
+        def _observe(task: TankDeflashTask) -> None:
+            if self._saved_observer is not None:
+                self._saved_observer(task)
+            d = task.data
+            if len(self._raw["time"]) % SUBSTEPS_PER_TAPE_STEP == 0:
+                self._record_pre_frame()
+                self._advance_proprio_history()
+            self._raw["time"].append(float(d.time))
+            self._raw["target"].append(
+                np.concatenate((task.q_target, task.grip_target))
+            )
+            self._raw["dq_target"].append(task.dq_target.copy())
+            if task.held_action is not None:
+                self._raw.setdefault("policy_action", []).append(task.held_action.copy())
+            if task.mit:
+                self._raw["applied"].append(task.mit.applied.copy())
+            self._raw["ctrl"].append(d.ctrl.copy())
+            self._raw["tau"].append(d.actuator_force[self._arm_acts])
+            self._raw["q"].append(d.qpos[self._arm_q])
+            self._raw["dq"].append(d.qvel[self._arm_v])
+            self._raw["ft"].append(task.wrist_sensors())
+
         def _wrapped_step(n_substeps: int | None = None):
-            if self._preserve_step_substeps:
-                self._record_pre_frame()
-                out = orig_step(n_substeps)
-                self._last_50hz_wrench["L"] = t._filtered_wrench["L"].copy()
-                self._last_50hz_wrench["R"] = t._filtered_wrench["R"].copy()
-                self._advance_proprio_history()
-                return out
-            n = int(n_substeps or t.cfg.control_decim)
-            n_frames = max(1, int(math.ceil(n / float(SUBSTEPS_PER_TAPE_STEP))))
-            out = t.metrics
-            for _ in range(n_frames):
-                self._record_pre_frame()
-                out = orig_step(SUBSTEPS_PER_TAPE_STEP)
-                self._last_50hz_wrench["L"] = t._filtered_wrench["L"].copy()
-                self._last_50hz_wrench["R"] = t._filtered_wrench["R"].copy()
-                self._advance_proprio_history()
+            self._steps.append(int(n_substeps or t.cfg.control_decim))
+            out = orig_step(n_substeps)
+            self._last_50hz_wrench = {s: t._filtered_wrench[s].copy() for s in "LR"}
             return out
 
+        t.substep_observer = _observe
         t.set_arm = _wrapped_set_arm
         t.set_gripper = _wrapped_set_gripper
         t.set_base_se2 = _wrapped_set_base_se2
@@ -250,9 +284,20 @@ class StepTapeRecorder:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self._active:
+            if self._raw["time"]:
+                data = self.task.data
+                for key, last in (
+                    ("tau", data.actuator_force[self._arm_acts]),
+                    ("q", data.qpos[self._arm_q]),
+                    ("dq", data.qvel[self._arm_v]),
+                    ("ft", self.task.wrist_sensors()),
+                ):
+                    self._raw["response_" + key] = [*self._raw[key][1:], last.copy()]
             for name in self._orig_methods:
                 if name in self.task.__dict__:
                     del self.task.__dict__[name]
+            self.task.__dict__.update(self._overrides)
+            self.task.substep_observer = self._saved_observer
             self._active = False
 
     def _record_pre_frame(self) -> None:
@@ -262,6 +307,10 @@ class StepTapeRecorder:
         self.qvel.append(t.data.qvel.copy())
         self.ctrl.append(t.data.ctrl.copy())
         self.eq_active.append(t.data.eq_active.astype(np.uint8).copy())
+        self._q_cmd = {s: t.arm_target(s) for s in "LR"}
+        self._grip_cmd = t.finger_closed + t.grip_target * (
+            t.finger_open - t.finger_closed
+        )
         self.q_cmd_L.append(self._q_cmd["L"].copy())
         self.q_cmd_R.append(self._q_cmd["R"].copy())
         self.grip_cmd.append(self._grip_cmd.copy())
@@ -294,9 +343,14 @@ class StepTapeRecorder:
 
         tk_pos = t.data.xpos[t.tank_body]
         self.tank_pose_se2.append(
-            np.array([float(tk_pos[0]), float(tk_pos[1]), float(t.tank_yaw())], dtype=np.float64)
+            np.array(
+                [float(tk_pos[0]), float(tk_pos[1]), float(t.tank_yaw())],
+                dtype=np.float64,
+            )
         )
-        self.phase_id.append(int(self.phase))
+        self.phase_id.append(
+            int(self.phase if t.skill_phase is None else t.skill_phase)
+        )
 
     def _advance_proprio_history(self) -> None:
         t = self.task
@@ -323,6 +377,15 @@ class StepTapeRecorder:
             return _make_empty_tape(t, meta, init_state_bytes)
         return PhysicsTape(
             meta=meta,
+            substeps=np.minimum(10, len(self._raw["time"]) - np.arange(n) * 10),
+            raw={
+                **{
+                    k: np.asarray(v)
+                    for k, v in self._raw.items()
+                    if v and (k != "policy_action" or len(v) == len(self._raw["time"]))
+                },
+                "step_lengths": np.asarray(self._steps),
+            },
             sim_time=np.asarray(self.sim_time, dtype=np.float64),
             qpos=np.asarray(self.qpos, dtype=np.float64),
             qvel=np.asarray(self.qvel, dtype=np.float64),
@@ -810,6 +873,8 @@ def _place_robot_at_station(
     task.set_arm("R", q_r)
     task.set_gripper("L", float(task.finger_open), slam_guard=False)
     task.set_gripper("R", float(task.finger_open), slam_guard=False)
+    if task.mit:
+        task.mit.reset()
     for _ in range(3):
         task.set_arm("L", q_l)
         task.set_arm("R", q_r)
@@ -879,6 +944,7 @@ def _run_clamp_peel_sequence(
         target_fn=165.0,
         max_fn=190.0,
         min_verts_per_jaw=2,
+        policy_decimation=20,
         max_retries=1,
         press_cb=lambda: task.set_arm(other, q_other),
     )
@@ -1068,20 +1134,19 @@ def evaluate_episode_gate(
 ) -> tuple[bool, str]:
     """Strict safety and skill-specific acceptance gate."""
     m = task.metrics
-    if float(m.peak_single_arm_force_n) > cfg.max_single_arm_force_n:
-        return False, f"force_exceeded({m.peak_single_arm_force_n:.1f}N)"
-    if float(m.max_tank_tilt_deg) > cfg.max_tank_tilt_deg:
-        return False, f"tank_tilt_exceeded({m.max_tank_tilt_deg:.2f}deg)"
-    if cfg.require_zero_collisions:
-        if int(m.non_hand_tank_contacts) > 0:
-            return False, f"non_hand_tank_contact({m.non_hand_tank_contacts})"
-        if int(m.non_pad_metal_tank_contacts) > 0:
-            return False, f"metal_tank_contact({m.non_pad_metal_tank_contacts})"
-        if int(m.robot_table_contacts) > 0:
-            return False, f"robot_table_contact({m.robot_table_contacts})"
-    if bool(m.ear_premature_break):
-        return False, "ear_premature_break"
-
+    failures = dict.fromkeys((*m.first_failures_s, *task.safety_failures()))
+    if m.peak_single_arm_force_n > cfg.max_single_arm_force_n:
+        failures["wrist"] = None
+    if m.max_tank_tilt_deg > cfg.max_tank_tilt_deg:
+        failures["tilt"] = None
+    if cfg.skill in STATION_SKILLS:
+        if not skill_info.get("success"):
+            failures.update(
+                dict.fromkeys(skill_info.get("failures_s") or ["missing_outcome"])
+            )
+        return not failures, ",".join(failures)
+    if failures:
+        return False, ",".join(failures)
     if cfg.skill == SkillId.CLAMP_PEEL:
         if not bool(skill_info.get("clamped", False)):
             return False, "clamp_failed"
@@ -1144,6 +1209,30 @@ def evaluate_episode_gate(
 def _snapshot_metrics_dict(task: TankDeflashTask, extra: dict[str, Any]) -> dict[str, Any]:
     m = task.metrics
     out: dict[str, Any] = {
+        "first_failures_s": dict(m.first_failures_s),
+        "events": list(task.stage_events),
+        "controller_mode": task.cfg.controller_mode,
+        "arrival": task.arrival,
+        "camera_flash_peak_n": dict(m.camera_flash_peak_n),
+        "table_friction": float(task.model.geom("table_top").friction[0]),
+        "node_break_n": float(task.episode_node_break),
+        "whole_body_peak_tank_force_n": float(m.whole_body_peak_tank_force_n),
+        "peak_rail_roll_moment_nm": float(m.peak_rail_roll_moment_nm),
+        "peak_tank_pressure_kpa": float(m.peak_tank_pressure_kpa),
+        "clamped_break_ratio_neg_y": float(m.clamped_break_ratio_neg_y),
+        "clamped_break_ratio_pos_y": float(m.clamped_break_ratio_pos_y),
+        "pos_y_sheet_tear_impulse_ns": float(m.pos_y_sheet_tear_impulse_ns),
+        "pos_y_max_clamp_span_m": float(m.pos_y_max_clamp_span_m),
+        "mit": None
+        if not task.mit
+        else {
+            "kp": task.mit.kp.tolist(),
+            "kd": task.mit.kd.tolist(),
+            "feedforward": "scaled_model_bias",
+            "params": asdict(task.mit.params),
+            "limits": task.model.actuator_ctrlrange[task.mit.b.arm_act_id].tolist(),
+            "tare": task.ft_tare.tolist(),
+        },
         "broken": int(m.broken),
         "total": int(m.total),
         "broken_neg_y": int(m.broken_neg_y),
@@ -1274,7 +1363,9 @@ def _run_demo_phase2_rotate(demo: Any, thermal_state: str) -> dict[str, Any]:
                 if (low_yaw_p2 and thermal_state == "warm")
                 else (3.60 if thermal_state == "cooled" else 3.55)
             )
-            sfn_p2 = lambda sv=stop_target_p2: float(np.rad2deg(task.tank_yaw())) >= sv
+
+            def sfn_p2(sv=stop_target_p2):
+                return float(np.rad2deg(task.tank_yaw())) >= sv
         elif plan_p2.stop_axis == "yaw_ccw":
             bx_p2 = float(np.clip(float(p_hit_3d[0]) - (0.68 if is_adh_p2 else 0.62), -0.26, -0.02))
             by_p2 = float(np.clip(float(p_hit_3d[1]) + 0.18, -0.70, 0.12))
@@ -1282,19 +1373,26 @@ def _run_demo_phase2_rotate(demo: Any, thermal_state: str) -> dict[str, Any]:
             bx_bnds = (-0.26, -0.02)
             by_bnds = (-0.50, 0.14) if p_cur_tk.y > -0.36 else (-0.72, 0.14)
             bf_p2 = (0.65, 0.70)
-            sfn_p2 = lambda sv=plan_p2.stop_value: float(np.rad2deg(task.tank_yaw())) >= sv
+
+            def sfn_p2(sv=plan_p2.stop_value):
+                return float(np.rad2deg(task.tank_yaw())) >= sv
         elif plan_p2.stop_axis == "yaw_cw":
             bx_p2, by_p2, bw_p2 = plan_p2.bx, plan_p2.by, plan_p2.bw
             bx_bnds, by_bnds = plan_p2.base_x_bounds, plan_p2.base_y_bounds
             bf_p2 = (0.65, 0.70)
-            sfn_p2 = lambda sv=plan_p2.stop_value: float(np.rad2deg(task.tank_yaw())) <= sv
+
+            def sfn_p2(sv=plan_p2.stop_value):
+                return float(np.rad2deg(task.tank_yaw())) <= sv
         else:
             bx_p2 = float(np.clip(float(p_hit_3d[0]) - 0.64, -0.28, -0.02))
             by_p2 = float(np.clip(float(p_hit_3d[1]) + 0.16, -0.60, 0.12))
             bw_p2 = plan_p2.bw
             bx_bnds, by_bnds = plan_p2.base_x_bounds, plan_p2.base_y_bounds
             bf_p2 = (0.65, 0.70)
-            sfn_p2 = lambda sv=plan_p2.stop_value: float(task.data.xpos[task.tank_body][0]) >= sv
+
+            def sfn_p2(sv=plan_p2.stop_value):
+                return float(task.data.xpos[task.tank_body][0]) >= sv
+
         demo.safe._lpg300_sidewall_stroke(
             plan_p2.arm,
             bx_p2,
@@ -1580,6 +1678,575 @@ def _execute_full_se2_deflash_episode(
     return rec.to_tape(meta, init_state_bytes)
 
 
+def _collection_task_config(
+    cfg: CollectionConfig, calibration: str | None
+) -> TaskConfig:
+    return TaskConfig(
+        gripper_mode=cfg.gripper_mode,
+        controller_mode="mit_phase4"
+        if cfg.skill in STATION_SKILLS or calibration
+        else "xml_default",
+        calibration_path=calibration,
+        table_friction_range=cfg.table_friction_range,
+    )
+
+
+def prepare_station_episode(
+    task: TankDeflashTask,
+    safe: SafeMotionController,
+    cfg: CollectionConfig,
+    seed: int,
+    thermal: str,
+    rng: np.random.Generator,
+) -> tuple:
+    """Reset the same fixed station and incoming pose for expert and policy."""
+    from feibian.tank_deflash import fixed_base_deflash_controller as fixed
+
+    if not task.mit:
+        raise ValueError(
+            "Station skills require TaskConfig(controller_mode='mit_phase4')"
+        )
+    station = fixed.FixedBaseDeflashConfig(
+        thermal_state=thermal,
+        south_base_se2=cfg.south_base_se2
+        or fixed.FixedBaseDeflashConfig.south_base_se2,
+        west_base_se2=cfg.west_base_se2 or fixed.FixedBaseDeflashConfig.west_base_se2,
+    )
+    west = cfg.skill == SkillId.PEEL_SHORT_FIXED
+    peel = west or cfg.skill == SkillId.PEEL_LONG_FIXED
+    side = ("pos_y" if west else "neg_y") if peel else ""
+    base = station.west_base_se2 if west else station.south_base_se2
+    task.initial_base_se2 = base
+    task.home_q = {
+        arm: fixed.compact_ready_arm_q(task, safe, arm, base) for arm in "LR"
+    }
+    if not peel:
+        from feibian.tank_deflash.front_pull_controller import FrontPullController
+
+        task.home_q = FrontPullController(task)._high_ready_q(base)
+    pose = None
+    if peel:
+        box = fixed.WEST_BOX
+        bounds = (
+            ((box.x_min, box.x_max), (box.y_min, box.y_max), (87.0, 93.0))
+            if west
+            else ((0.838, 0.862), (-0.55, -0.51), (13.8, 15.2))
+        )
+        ranges = (cfg.tank_x_range_m, cfg.tank_y_range_m, cfg.tank_yaw_range_deg)
+        x, y, yaw = [
+            rng.uniform(*(custom or pair))
+            if cfg.spawn_mode != TankSpawnMode.FIXED
+            else np.mean(custom or pair)
+            for pair, custom in zip(bounds, ranges)
+        ]
+        pose = (float(x), float(y), math.radians(yaw))
+    task.reset(
+        seed=seed,
+        randomize=cfg.randomize_physics,
+        thermal_state=thermal,
+        tank_pose=pose,
+        tank_spawn=None if peel else _build_spawn_spec(cfg),
+    )
+    if not peel and cfg.spawn_mode == TankSpawnMode.CHUTE_RANDOM:
+        task.wait_for_tank_slide_down()
+    task.locked_base = base
+    return station, base, side
+
+
+def _execute_station_episode(
+    task: TankDeflashTask,
+    safe: SafeMotionController,
+    cfg: CollectionConfig,
+    seed: int,
+    thermal: str,
+    rng: np.random.Generator,
+) -> PhysicsTape:
+    prepared = prepare_station_episode(task, safe, cfg, seed, thermal, rng)
+    task.tare_wrists()
+    state = pickle.dumps(task.save_state())
+    if not cfg.timed_peel:
+        return _record_station_attempt(task, safe, cfg, seed, thermal, prepared, state)
+
+    from feibian.tank_deflash.timed_peel import (
+        candidate_trials,
+        shared_failure_profiles,
+    )
+
+    # Offline search only. Each candidate has its own full clock, recorder and audit.
+    wall = time.perf_counter()
+    attempts = []
+    best = None
+    best_rank = (-1, -1)
+    skipped: set[str] = set()
+    for variant in candidate_trials(prepared[2], thermal, skipped):
+        if attempts:
+            task.load_state(pickle.loads(state))
+        tape = _record_station_attempt(
+            task, safe, cfg, seed, thermal, prepared, state, variant
+        )
+        meta = tape.meta
+        outcome = meta.metrics["outcome"]
+        progress = outcome["broken_" + prepared[2]]
+        attempts.append(
+            {
+                "profile": variant,
+                "broken": progress,
+                "sim_duration_s": outcome["sim_duration_s"],
+                "failures_s": outcome["failures_s"],
+                "accepted": meta.accepted,
+                "recovery": meta.perturbed_recovery,
+                "reason": meta.reject_reason,
+            }
+        )
+        if meta.accepted and not meta.perturbed_recovery:
+            break
+        skipped.update(
+            shared_failure_profiles(prepared[2], variant, progress, meta.metrics["events"])
+        )
+        rank = (int(meta.accepted), progress)
+        if rank > best_rank:
+            best_rank = rank
+            best = (
+                tape,
+                task.save_state(),
+                task.diagnostic_checkpoint,
+                task.diagnostic_onset,
+            )
+    else:
+        tape, final, task.diagnostic_checkpoint, task.diagnostic_onset = best
+        task.load_state(final)
+    tape.meta.metrics["planning_attempts"] = attempts
+    tape.meta.metrics["planning_wall_s"] = time.perf_counter() - wall
+    return tape
+
+
+def record_correction_and_peel(
+    task: TankDeflashTask,
+    safe: SafeMotionController,
+    cfg: CollectionConfig,
+    seed: int,
+    thermal: str,
+    *,
+    variant: str | None = None,
+) -> PhysicsTape:
+    """Record the live, off-window tank from the first corrective command to carry-out."""
+    from feibian.tank_deflash import fixed_base_deflash_controller as fixed
+    from feibian.tank_deflash.timed_peel import candidate_trials
+
+    if (
+        not cfg.timed_peel
+        or safe.task is not task
+        or task.episode_thermal_state != thermal
+    ):
+        raise ValueError(
+            "Expected a timed 25 Hz peel with matching simulator and material"
+        )
+    station = fixed.FixedBaseDeflashConfig(thermal_state=thermal)
+    west = cfg.skill == SkillId.PEEL_SHORT_FIXED
+    base = (
+        (cfg.west_base_se2 or station.west_base_se2)
+        if west
+        else (cfg.south_base_se2 or station.south_base_se2)
+    )
+    if base != task.locked_base:
+        raise ValueError(f"Expected locked station {base}, found {task.locked_base}")
+    side = "pos_y" if west else "neg_y"
+    profile = variant or next(candidate_trials(side, thermal, set()))
+    return _record_station_attempt(
+        task,
+        safe,
+        cfg,
+        seed,
+        thermal,
+        (station, base, side),
+        pickle.dumps(task.save_state()),
+        profile,
+        correct=True,
+    )
+
+
+def _save_motion(
+    path: Path, recorder: StepTapeRecorder, events: list[dict[str, Any]]
+) -> None:
+    """Persist variable integration intervals and events alongside the native commands."""
+    np.savez_compressed(
+        path,
+        **recorder._raw,
+        step_lengths=np.asarray(recorder._steps, dtype=np.int32),
+        events=json.dumps(events),
+    )
+
+
+@dataclass(frozen=True)
+class TablePoseRanges:
+    """Uniform tank placement intervals before the two-arm south correction."""
+
+    x_m: tuple[float, float] = (0.895, 0.905)
+    y_m: tuple[float, float] = (-0.500, -0.490)
+    yaw_deg: tuple[float, float] = (13.5, 14.5)
+
+    def south_config(self, thermal: str) -> CollectionConfig:
+        """Restrict every sampled pose to the two-arm controller's workspace."""
+        from feibian.tank_deflash import fixed_base_deflash_controller as fixed
+        from feibian.tank_deflash.station_benchmark import config
+
+        cfg = replace(
+            config("south", thermal),
+            tank_x_range_m=self.x_m,
+            tank_y_range_m=self.y_m,
+            tank_yaw_range_deg=self.yaw_deg,
+        )
+        bounds = (cfg.tank_x_range_m, cfg.tank_y_range_m, cfg.tank_yaw_range_deg)
+        if all(lo == hi for lo, hi in bounds):
+            raise ValueError(
+                "Expected a nonzero sampling range, use --south-pose for a fixed pose"
+            )
+        for x, y, yaw in zip(*bounds):
+            if not fixed.in_south_draw_window(TankPoseSE2(x, y, math.radians(yaw))):
+                raise ValueError(
+                    f"Expected bounds inside the two-arm draw window, got {bounds}"
+                )
+        return cfg
+
+
+def prepare_random_table_pair(
+    task: TankDeflashTask,
+    safe: SafeMotionController,
+    cfg: CollectionConfig,
+    seed: int,
+    thermal: str,
+) -> tuple:
+    """Reset with a separate pose RNG and return the station and reproducible initial state."""
+    # Reset uses seed for friction and fracture. Reusing that sequence for
+    # placement would tie the incoming y and yaw to those physical parameters.
+    station, base, _ = prepare_station_episode(
+        task, safe, cfg, seed, thermal, np.random.default_rng([seed, 1])
+    )
+    pose = task.last_spawn_pose
+    if task.arrival is not None or pose is None:
+        raise ValueError("Expected a direct placement on the table")
+    return station, {
+        "seed": seed,
+        "thermal": thermal,
+        "bounds": {
+            "x_m": list(cfg.tank_x_range_m),
+            "y_m": list(cfg.tank_y_range_m),
+            "yaw_deg": list(cfg.tank_yaw_range_deg),
+        },
+        "pose": [*pose.pos[:2], math.degrees(pose.yaw_rad)],
+        "reset_duration_s": float(task.data.time),
+        "south_base_se2": list(base),
+        "home_q": {arm: task.home_q[arm].tolist() for arm in "LR"},
+    }
+
+
+def run_paired_station(
+    out_dir: Path,
+    seed: int,
+    south_pose: TablePoseRanges | tuple[float, float, float] | None = TablePoseRanges(),
+    thermal: str = "warm",
+) -> dict[str, Any]:
+    """Run both stations on one tank. Chute episodes include delivery and return.
+
+    Args:
+        out_dir: New directory for this physical trajectory.
+        seed: Incoming material and table randomization seed.
+        south_pose: Random tabletop bounds, an explicit pose in metres and degrees,
+            or None for a chute release.
+        thermal: Material state on the table.
+
+    Returns:
+        Station and transport outcomes. Only completed independent replays pass.
+    """
+    from feibian.tank_deflash import fixed_base_deflash_controller as fixed
+    from feibian.tank_deflash.stage_bench import UnsafeStage
+    from feibian.tank_deflash.station_benchmark import config
+
+    random_table = isinstance(south_pose, TablePoseRanges)
+    if random_table:
+        south = south_pose.south_config(thermal)
+        source = "table_random"
+    elif south_pose is None:
+        south = replace(config("south", thermal), spawn_mode=TankSpawnMode.CHUTE_RANDOM)
+        source = "chute"
+    else:
+        source = "table_offset"
+        x, y, yaw = south_pose
+        south = replace(
+            config("south", thermal),
+            tank_x_range_m=(x, x),
+            tank_y_range_m=(y, y),
+            tank_yaw_range_deg=(yaw, yaw),
+        )
+    west = config("west", thermal)
+    versions = {
+        name: collection_versions(c) for name, c in (("south", south), ("west", west))
+    }
+    out_dir.mkdir(exist_ok=False, parents=True)
+    result: dict[str, Any] = {
+        "seed": seed,
+        "source": source,
+        "thermal": thermal,
+        "passed": False,
+    }
+    with TankDeflashTask(_collection_task_config(south, None)) as task:
+        safe = SafeMotionController(task)
+        if south_pose is None:
+            from feibian.tank_deflash.chute_reception import (
+                brake_home,
+                receive_at_south,
+            )
+
+            station = fixed.FixedBaseDeflashConfig(thermal_state=thermal)
+            task.initial_base_se2 = station.south_base_se2
+            task.home_q = brake_home(task, station.south_base_se2)
+            task.reset(
+                seed=seed,
+                randomize=south.randomize_physics,
+                thermal_state=thermal,
+                tank_spawn=_build_spawn_spec(south),
+            )
+            task.locked_base = station.south_base_se2
+            with StepTapeRecorder(task) as recorder:
+                reception = receive_at_south(task, safe)
+            result["arrival"] = reception
+            result["versions"] = versions["south"]
+            _save_motion(out_dir / "arrival.npz", recorder, task.stage_events)
+            if not reception["accepted"]:
+                result["failures_s"] = dict(task.metrics.first_failures_s)
+                result["failure"] = "failed_arrival"
+                _atomic_write_json(out_dir / "result.json", result)
+                return result
+        elif random_table:
+            station, spawn = prepare_random_table_pair(task, safe, south, seed, thermal)
+            result["table_spawn"] = spawn
+            result["versions"] = versions["south"]
+            _atomic_write_json(out_dir / "table_spawn.json", spawn)
+        else:
+            station, _, _ = prepare_station_episode(
+                task, safe, south, seed, thermal, np.random.default_rng(seed)
+            )
+        with StepTapeRecorder(task) as zero:
+            task.tare_wrists()
+        if source != "table_offset":
+            _save_motion(out_dir / "tare.npz", zero, [])
+        root = hashlib.sha256(pickle.dumps(task.save_state())).hexdigest()
+        started = float(task.data.time)
+        result["root_episode_id"] = root
+        try:
+            if random_table and not fixed.in_south_draw_window(
+                TankPoseSE2.from_task(task)
+            ):
+                raise UnsafeStage("outside_two_arm_window")
+            for name, cfg in (("south", south), ("west", west)):
+                directory = out_dir / name
+                directory.mkdir()
+                if random_table and name == "west":
+                    result["west_entry"] = {
+                        "base_se2": [*task.base_xy(), task.base_yaw()],
+                        "arm_q": {
+                            a: task.data.qpos[task.arm_qadr[a]].tolist() for a in "LR"
+                        },
+                    }
+                tape = record_correction_and_peel(task, safe, cfg, seed, thermal)
+                meta = tape.meta
+                metrics = meta.metrics
+                if metrics["versions"] != versions[name]:
+                    raise ValueError(
+                        f"Controller or calibration changed while recording {name}"
+                    )
+                metrics["root_episode_id"] = root
+                metrics["entry_sha256"] = hashlib.sha256(
+                    tape.init_state_bytes
+                ).hexdigest()
+                _atomic_write_json(directory / "meta.json", asdict(meta))
+                result[name] = {
+                    "alignment": metrics["alignment"],
+                    "outcome": metrics["outcome"],
+                    "recovery": meta.perturbed_recovery,
+                }
+                if not meta.accepted or meta.perturbed_recovery:
+                    if len(tape.sim_time):
+                        write_physics_tape_h5(directory / "diagnostic.h5", tape)
+                    raise UnsafeStage(meta.reject_reason or "recovery")
+                path = directory / "pair.h5"
+                write_physics_tape_h5(path, tape)
+                report = verify_tape_replay(path, control_hz=25)
+                _atomic_write_json(directory / "replay.json", asdict(report))
+                result[name]["replay"] = report.passed
+                if not report.passed:
+                    raise UnsafeStage(f"{name}_replay")
+                if name == "south":
+                    start = float(task.data.time)
+                    offset = len(task.stage_events)
+                    with StepTapeRecorder(task) as transfer:
+                        fixed.deliver_long_and_lock_west(
+                            task, safe, metrics["transport_grip_command"], station
+                        )
+                    _save_motion(
+                        out_dir / "transfer.npz", transfer, task.stage_events[offset:]
+                    )
+                    result["transfer"] = {
+                        "duration_s": float(task.data.time - start),
+                        "deposited": task.metrics.conveyor_deposited_neg_y,
+                        "clean": task.metrics.pad_release_clean_neg_y,
+                        "travel_m": task.metrics.conveyor_travel_neg_y_m,
+                        "short_breaks": task.metrics.broken_pos_y,
+                    }
+                elif south_pose is None:
+                    start = float(task.data.time)
+                    offset = len(task.stage_events)
+                    with StepTapeRecorder(task) as delivery:
+                        fixed.deliver_short_and_return(
+                            task, safe, metrics["transport_grip_command"], station
+                        )
+                    _save_motion(
+                        out_dir / "return.npz", delivery, task.stage_events[offset:]
+                    )
+                    result["return"] = {
+                        "duration_s": float(task.data.time - start),
+                        "deposited": task.metrics.conveyor_deposited_pos_y,
+                        "clean": task.metrics.pad_release_clean_pos_y,
+                        "travel_m": task.metrics.conveyor_travel_pos_y_m,
+                        "base": [*task.base_xy(), task.base_yaw()],
+                    }
+            if source != "table_offset":
+                from feibian.tank_deflash.station_replay import verify_station_cycle
+
+                result["cycle_time_s"] = float(task.data.time)
+                if south_pose is None:
+                    result["takt_time_ok"] = task.metrics.takt_time_ok
+                    result["task_success"] = task.metrics.success
+                result["cycle_replay"] = verify_station_cycle(out_dir, seed, thermal)
+                _atomic_write_json(
+                    out_dir / "cycle_replay.json", result["cycle_replay"]
+                )
+                if not result["cycle_replay"]["passed"]:
+                    raise UnsafeStage("cycle_replay_failed")
+            result["passed"] = True
+        except UnsafeStage as exc:
+            result["failure"] = str(exc)
+        result["failures_s"] = dict(task.metrics.first_failures_s)
+        result["duration_s"] = float(
+            task.data.time - (started if source == "table_offset" else 0.0)
+        )
+        _atomic_write_json(out_dir / "result.json", result)
+    return result
+
+
+def _record_station_attempt(
+    task: TankDeflashTask,
+    safe: SafeMotionController,
+    cfg: CollectionConfig,
+    seed: int,
+    thermal: str,
+    prepared: tuple,
+    state: bytes,
+    variant: str = "nominal",
+    *,
+    correct: bool = False,
+) -> PhysicsTape:
+    from feibian.tank_deflash import fixed_base_deflash_controller as fixed
+    from feibian.tank_deflash.stage_bench import StageProbe, UnsafeStage
+
+    station, base, side = prepared
+    peel = bool(side)
+    west = side == "pos_y"
+    initial = TankPoseSE2.from_task(task)
+    start, wall = task.data.time, time.perf_counter()
+    previous_observer = task.post_step_observer
+    event_start = len(task.stage_events)
+    alignment = None
+    audit = (
+        fixed.PeelSubstepAudit(
+            side,
+            task.stage_events,
+            timed=cfg.timed_peel and not correct,
+            event_start=event_start,
+        )
+        if peel
+        else None
+    )
+    with (
+        StepTapeRecorder(task) as recorder,
+        StageProbe(task, stop_on_failure=True) as probe,
+    ):
+        try:
+            if task.metrics.first_failures_s:
+                raise UnsafeStage("invalid_start")
+            if correct:
+                alignment = fixed.CorrectionAudit(task, audit)
+                outcome, grip = fixed.correct_and_peel_fixed(
+                    task, safe, alignment, variant
+                )
+            elif peel:
+                task.post_step_observer = audit.observe
+                if cfg.timed_peel:
+                    from feibian.tank_deflash.timed_peel import solve_timed_peel
+
+                    outcome, _ = solve_timed_peel(task, safe, side, variant=variant)
+                else:
+                    controller = (
+                        fixed.peel_short_side_fixed
+                        if west
+                        else fixed.peel_long_side_fixed
+                    )
+                    outcome, _ = controller(task, safe, station)
+            elif cfg.skill == SkillId.ALIGN_SOUTH_FIXED:
+                outcome = fixed.align_south_fixed(task, station)
+            else:
+                outcome = fixed.run_full_station_cycle(task, safe, station)
+        except UnsafeStage as exc:
+            outcome = fixed._build_outcome(
+                cfg.skill.value, task, start, wall, base, False, str(exc), []
+            )
+        finally:
+            task.post_step_observer = previous_observer
+    task.diagnostic_checkpoint = probe.checkpoint
+    task.diagnostic_onset = probe.onset
+    accepted, reason = evaluate_episode_gate(task, cfg, outcome.to_dict())
+    if not recorder.sim_time:
+        accepted, reason = False, reason or "empty_skill"
+    from feibian.tank_deflash.timed_peel import is_recovery
+
+    events = task.stage_events[event_start:]
+    recovered = accepted and is_recovery(events)
+    metrics = _snapshot_metrics_dict(
+        task, {"outcome": outcome.to_dict(), "base": base, "probe": probe.events[-25:]}
+    )
+    metrics["events"] = events
+    if correct:
+        metrics["alignment"] = alignment.report if alignment else {}
+        if accepted:
+            metrics["transport_grip_command"] = float(grip)
+        metrics["total_duration_s"] = float(task.data.time - start)
+        metrics["versions"] = collection_versions(cfg, task.cfg.calibration_path)
+    if cfg.timed_peel:
+        metrics["timed_peel"] = True
+        metrics["peel_profile"] = variant
+    if audit is not None:
+        metrics["substep_audit"] = audit.summary()
+    meta = TapeMetadata(
+        SCHEMA_VERSION,
+        seed,
+        cfg.gripper_mode,
+        cfg.skill.value,
+        "correction" if correct else "aligned" if peel else cfg.spawn_mode.value,
+        thermal,
+        task.cfg.adhesion_level,
+        outcome.held_arm or "both",
+        side,
+        "west" if west else "south",
+        (initial.x, initial.y),
+        initial.yaw_deg,
+        accepted,
+        reason,
+        recovered,
+        metrics,
+    )
+    return recorder.to_tape(meta, state)
+
+
 def execute_se2_skill_episode(
     task: TankDeflashTask,
     safe: SafeMotionController,
@@ -1597,6 +2264,8 @@ def execute_se2_skill_episode(
     if cfg.table_friction_range is not None:
         task.cfg.table_friction_range = cfg.table_friction_range
     try:
+        if cfg.skill in STATION_SKILLS:
+            return _execute_station_episode(task, safe, cfg, seed, thermal_state, rng)
         if cfg.skill == SkillId.FULL_SE2_DEFLASH:
             return _execute_full_se2_deflash_episode(task, cfg, seed, thermal_state, adhesion_level)
 
@@ -1652,6 +2321,8 @@ def execute_se2_skill_episode(
                 q_start_l,
                 q_start_r,
             )
+            if task.mit:
+                task.tare_wrists()
             init_state_bytes = pickle.dumps(task.save_state())
             perturbed = bool(
                 cfg.perturb_recovery_prob > 0.0 and float(rng.random()) < cfg.perturb_recovery_prob
@@ -1764,26 +2435,113 @@ def execute_se2_skill_episode(
         task.cfg.table_friction_range = orig_fric
 
 
-def _pass1_worker_chunk(args: tuple[CollectionConfig, list[int], str, bool, bool]) -> list[dict[str, Any]]:
-    cfg, seeds, tapes_dir_str, overwrite, save_rejected = args
+def collection_versions(
+    cfg: CollectionConfig, calibration: str | None = None
+) -> dict[str, str]:
+    """Identify the physical scene, control code and resolved rollout settings."""
+    from feibian.tank_deflash.real2sim.mit_controller import (
+        DEFAULT_CALIBRATION,
+        FT_CALIBRATION,
+    )
+
+    task_cfg = _collection_task_config(cfg, calibration)
+    scene = _REPO_ROOT / task_cfg.scene_xml
+    files = [scene, _REPO_ROOT / task_cfg.layout_json]
+    files.extend(sorted(scene.parent.glob("cruzr*.xml")))
+    modules = [
+        "tank_deflash_task",
+        "tank_spawn",
+        "chute_reception",
+        "pose_solver",
+        "safe_motion",
+        "peel_primitives",
+        "fixed_base_deflash_controller",
+        "timed_peel",
+        "front_pull_controller",
+        "se2_skill_collector",
+        "traj_schema",
+        "real2sim/mit_controller",
+        "real2sim/vla_contract",
+        "real2sim/sim_collector_bridge",
+    ]
+    config = asdict(cfg)
+    for key in (
+        "control_hz",
+        "cameras",
+        "image_size",
+        "render_backend",
+        "visual_dr_copies",
+    ):
+        config.pop(key)
+    return {
+        "schema": SCHEMA_VERSION,
+        "mujoco": mujoco.__version__,
+        "scene": hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest(),
+        "wrist_calibration": hashlib.sha256(FT_CALIBRATION.read_bytes()).hexdigest()
+        if task_cfg.controller_mode == "mit_phase4"
+        else "xml_default",
+        "calibration": hashlib.sha256(
+            Path(calibration or DEFAULT_CALIBRATION).read_bytes()
+        ).hexdigest()
+        if task_cfg.controller_mode == "mit_phase4"
+        else "xml_default",
+        "controller": hashlib.sha256(
+            b"".join((_THIS_DIR / (m + ".py")).read_bytes() for m in modules)
+        ).hexdigest(),
+        "config": hashlib.sha256(
+            json.dumps(config, sort_keys=True).encode()
+        ).hexdigest(),
+    }
+
+
+def _validate_versions(h5f: h5py.File, expected: dict[str, str]) -> None:
+    metrics = json.loads(h5f.attrs.get("metrics_json", "{}"))
+    if (
+        metrics.get("versions") != expected
+        or h5f.attrs.get("schema_version") != SCHEMA_VERSION
+    ):
+        raise ValueError(
+            f"Stale or incompatible episode {h5f.filename}, use a new collection directory"
+        )
+
+
+def _pass1_worker_chunk(
+    args: tuple[CollectionConfig, list[int], str, bool, bool, str | None],
+) -> list[dict[str, Any]]:
+    cfg, seeds, tapes_dir_str, overwrite, save_rejected, real2sim_calib_str = args
     tapes_dir = Path(tapes_dir_str)
+    versions = collection_versions(cfg, real2sim_calib_str)
     results: list[dict[str, Any]] = []
 
     pending_seeds: list[int] = []
     for seed in seeds:
-        ep_path = tapes_dir / f"ep_{seed:06d}.h5"
+        name = f"ep_{seed:06d}.h5"
+        candidates = [
+            tapes_dir / name,
+            tapes_dir.parent / "recovery" / name,
+            tapes_dir.parent / "validation" / name,
+        ]
+        if save_rejected or cfg.skill in STATION_SKILLS:
+            candidates.append(tapes_dir.parent / "diagnostics" / name)
+        ep_path = next((p for p in candidates if p.is_file()), candidates[0])
         if (not overwrite) and is_valid_h5_episode(ep_path, TAPE_REQUIRED_GROUPS):
             with h5py.File(ep_path, "r") as h5f:
+                _validate_versions(h5f, versions)
                 xy = np.asarray(h5f.attrs["initial_tank_xy"], dtype=np.float64)
+                metrics = json.loads(h5f.attrs["metrics_json"])
                 results.append(
                     {
                         "seed": int(seed),
                         "accepted": bool(h5f.attrs["accepted"]),
                         "reject_reason": str(h5f.attrs["reject_reason"]),
                         "skipped": True,
+                        "adhesion": str(h5f.attrs["adhesion_level"]),
+                        "table_friction": metrics.get("table_friction"),
                         "num_steps": int(h5f.attrs.get("num_steps", 0)),
                         "initial_tank_xy": [float(xy[0]), float(xy[1])],
-                        "initial_tank_yaw_deg": float(h5f.attrs["initial_tank_yaw_deg"]),
+                        "initial_tank_yaw_deg": float(
+                            h5f.attrs["initial_tank_yaw_deg"]
+                        ),
                         "thermal_state": str(h5f.attrs["thermal_state"]),
                         "active_side": str(h5f.attrs["active_side"]),
                         "active_arm": str(h5f.attrs["active_arm"]),
@@ -1796,20 +2554,38 @@ def _pass1_worker_chunk(args: tuple[CollectionConfig, list[int], str, bool, bool
     if not pending_seeds:
         return results
 
-    with TankDeflashTask(TaskConfig(gripper_mode=cfg.gripper_mode)) as task:
+    with TankDeflashTask(_collection_task_config(cfg, real2sim_calib_str)) as task:
         safe = SafeMotionController(task)
         bounds = WorkspaceBounds.from_layout(task.layout)
         for seed in pending_seeds:
             tape = execute_se2_skill_episode(task, safe, bounds, cfg, seed)
-            ep_path = tapes_dir / f"ep_{seed:06d}.h5"
-            if tape.meta.accepted or save_rejected:
+            tape.meta.metrics["versions"] = versions
+            category = (
+                "diagnostics"
+                if not tape.meta.accepted
+                else "validation"
+                if cfg.skill == SkillId.STATION_CYCLE_V2
+                else "recovery"
+                if tape.meta.perturbed_recovery
+                else "tapes"
+            )
+            ep_path = tapes_dir.parent / category / f"ep_{seed:06d}.h5"
+            if tape.meta.accepted or save_rejected or cfg.skill in STATION_SKILLS:
                 write_physics_tape_h5(ep_path, tape)
+            if category == "diagnostics" and cfg.skill in STATION_SKILLS:
+                from feibian.tank_deflash.stage_bench import save_failure_diagnostics
+
+                save_failure_diagnostics(
+                    task, tape, ep_path.with_suffix(""), task.diagnostic_checkpoint
+                )
             results.append(
                 {
                     "seed": int(seed),
                     "accepted": bool(tape.meta.accepted),
                     "reject_reason": str(tape.meta.reject_reason),
                     "skipped": False,
+                    "adhesion": tape.meta.adhesion_level,
+                    "table_friction": tape.meta.metrics.get("table_friction"),
                     "num_steps": int(len(tape.sim_time)),
                     "initial_tank_xy": list(tape.meta.initial_tank_xy),
                     "initial_tank_yaw_deg": float(tape.meta.initial_tank_yaw_deg),
@@ -1820,6 +2596,30 @@ def _pass1_worker_chunk(args: tuple[CollectionConfig, list[int], str, bool, bool
                 }
             )
     return results
+
+
+def _success_by_condition(records: list[dict[str, Any]]) -> dict:
+    groups = {}
+    for row in records:
+        x, y = row["initial_tank_xy"]
+        friction = row["table_friction"]
+        for key, value in (
+            ("thermal", row["thermal_state"]),
+            ("adhesion", row["adhesion"]),
+            (
+                "table_friction",
+                f"{friction:.2f}" if friction is not None else "unknown",
+            ),
+            ("x_m", f"{x:.2f}"),
+            ("y_m", f"{y:.2f}"),
+            ("yaw_deg", f"{row['initial_tank_yaw_deg']:.0f}"),
+        ):
+            bucket = groups.setdefault(key, {}).setdefault(
+                value, {"attempts": 0, "successes": 0}
+            )
+            bucket["attempts"] += 1
+            bucket["successes"] += int(row["accepted"])
+    return groups
 
 
 def _compute_spatial_coverage(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1846,24 +2646,43 @@ def run_pass1_physics(
     workers: int | None = None,
     overwrite: bool = False,
     save_rejected: bool = False,
+    real2sim_calib_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run headless parallel Pass-1 physics rollouts and write ``manifest_pass1.json``."""
     out_path = Path(out_dir)
     tapes_dir = out_path / "tapes"
     tapes_dir.mkdir(parents=True, exist_ok=True)
     seed_list = [int(s) for s in seeds]
+    if len(set(seed_list)) != len(seed_list):
+        raise ValueError("Each episode seed must be unique in a pass")
     n_workers = max(1, int(workers) if workers is not None else _default_workers())
     n_workers = min(n_workers, max(1, len(seed_list)))
+    calib_str = str(real2sim_calib_path) if real2sim_calib_path is not None else None
 
+    versions = collection_versions(cfg, calib_str)
+    version_file = out_path / "physics_version.json"
+    if version_file.exists():
+        if json.loads(version_file.read_text())["versions"] != versions:
+            raise ValueError(
+                f"Incompatible physics or controller version in {out_path}, use a new directory"
+            )
+    elif any(out_path.glob("*/ep_*.h5")):
+        raise ValueError(
+            f"Unversioned physics tapes in {out_path}, use a new directory"
+        )
+    else:
+        _atomic_write_json(version_file, {"versions": versions, "config": asdict(cfg)})
+    if len(set(seed_list)) != len(seed_list):
+        raise ValueError("Expected distinct rollout seeds")
     t0 = time.perf_counter()
     all_results: list[dict[str, Any]] = []
     if n_workers == 1 or len(seed_list) <= 1:
-        all_results = _pass1_worker_chunk((cfg, seed_list, str(tapes_dir), overwrite, save_rejected))
+        all_results = _pass1_worker_chunk((cfg, seed_list, str(tapes_dir), overwrite, save_rejected, calib_str))
     else:
         chunks = [seed_list[i::n_workers] for i in range(n_workers) if seed_list[i::n_workers]]
         with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
             futs = [
-                pool.submit(_pass1_worker_chunk, (cfg, ch, str(tapes_dir), overwrite, save_rejected))
+                pool.submit(_pass1_worker_chunk, (cfg, ch, str(tapes_dir), overwrite, save_rejected, calib_str))
                 for ch in chunks
             ]
             for fut in as_completed(futs):
@@ -1880,6 +2699,14 @@ def run_pass1_physics(
             reject_hist[key] = reject_hist.get(key, 0) + 1
 
     manifest = {
+        "versions": versions,
+        "bytes_on_disk": sum(
+            p.stat().st_size
+            for category in ("tapes", "recovery", "diagnostics", "validation")
+            for p in (out_path / category).rglob("*")
+            if p.is_file()
+        ),
+        "simulated_per_min": round(60 * (len(seed_list) - skipped_cnt) / wall_s, 2),
         "schema_version": SCHEMA_VERSION,
         "config": {
             **asdict(cfg),
@@ -1891,10 +2718,13 @@ def run_pass1_physics(
         "skipped_existing_count": skipped_cnt,
         "yield_pct": round(100.0 * len(accepted_recs) / max(len(seed_list), 1), 2),
         "reject_reason_histogram": reject_hist,
+        "success_by_condition": _success_by_condition(all_results),
         "coverage_all": _compute_spatial_coverage(all_results),
         "coverage_accepted": _compute_spatial_coverage(accepted_recs),
         "wall_s": round(wall_s, 3),
-        "accepted_per_min": round(60.0 * len(accepted_recs) / wall_s, 2),
+        "accepted_per_min": round(
+            60.0 * sum(not r["skipped"] for r in accepted_recs) / wall_s, 2
+        ),
         "workers": n_workers,
     }
     _atomic_write_json(out_path / "manifest_pass1.json", manifest)
@@ -1935,28 +2765,72 @@ def run_pass2_render(
     num_shards: int = 1,
     real2sim_calib_path: Path | None = None,
     export_vla_contract: bool = False,
+    rich_dr_ratio: float = 0.70,
+    recovery: bool = False,
 ) -> dict[str, Any]:
     """Replay Pass-1 ``qpos`` via ``mj_forward`` (zero ``mj_step``) and render multi-camera RGB."""
     if num_shards < 1 or shard_id < 0 or shard_id >= num_shards:
         raise ValueError(f"Invalid shard ({shard_id}/{num_shards})")
     out_path = Path(out_dir)
-    tapes_dir = out_path / "tapes"
-    dataset_dir = out_path / "dataset"
+    tapes_dir = out_path / ("recovery" if recovery else "tapes")
+    output = out_path / "recovery" if recovery else out_path
+    physics = json.loads((out_path / "physics_version.json").read_text())
+    source = CollectionConfig(**physics["config"])
+    calibration = str(real2sim_calib_path) if real2sim_calib_path else None
+    versions = collection_versions(source, calibration)
+    if versions != physics["versions"] or source.gripper_mode != cfg.gripper_mode:
+        raise ValueError("Pass-2 configuration does not match recorded physics")
+    if source.skill == SkillId.STATION_CYCLE_V2:
+        raise ValueError("Full station runs are validation only")
+    if source.skill in STATION_SKILLS and cfg.control_hz != 25:
+        raise ValueError("Station demonstrations require 25 Hz replay")
+    if export_vla_contract:
+        from feibian.tank_deflash.real2sim.vla_contract import VlaContractSpec
+
+        spec = VlaContractSpec()
+        if cfg.image_size != spec.image_size or cfg.cameras != spec.cameras:
+            raise ValueError(
+                f"Expected the station camera set {spec.cameras} at {spec.image_size}"
+            )
+    if export_vla_contract and (
+        cfg.control_hz != 25 or versions["calibration"] == "xml_default"
+    ):
+        raise ValueError("VLA export requires 25 Hz and MIT-calibrated physics")
+    render_version = {
+        "physics": versions,
+        "visual_dr_copies": cfg.visual_dr_copies,
+        "control_hz": cfg.control_hz,
+        "image_size": list(cfg.image_size),
+        "backend": cfg.render_backend,
+        "cameras": list(cfg.cameras),
+        "rich_dr_ratio": rich_dr_ratio,
+    }
+    render_path = out_path / "render_version.json"
+    if render_path.exists() and json.loads(render_path.read_text()) != render_version:
+        raise ValueError(f"Incompatible render settings in {out_path}")
+    _atomic_write_json(render_path, render_version)
+    dataset_dir = output / "dataset"
     dataset_dir.mkdir(parents=True, exist_ok=True)
-    vla_dir = out_path / "vla_contract_25hz"
+    vla_dir = output / "vla_contract_25hz"
     if export_vla_contract:
         vla_dir.mkdir(parents=True, exist_ok=True)
 
     r2s_profile: dict[str, Any] | None = None
-    if real2sim_calib_path is not None or export_vla_contract:
+    if (
+        real2sim_calib_path is not None
+        or export_vla_contract
+        or source.skill in STATION_SKILLS
+    ):
         from feibian.tank_deflash.real2sim.sim_collector_bridge import (
             DEFAULT_CALIB_JSON,
             apply_calibrated_cameras_to_model,
+            apply_imaging_dr,
+            apply_rich_visual_dr_to_model,
             export_pass1_tape_to_vla_contract_h5,
             load_real2sim_profile,
             render_calibrated_camera,
             restore_cameras_on_model,
-            sample_factory_photometric_dr,
+            restore_rich_visual_dr_on_model,
         )
 
         r2s_profile = load_real2sim_profile(
@@ -1969,6 +2843,7 @@ def run_pass2_render(
         if not is_valid_h5_episode(tf, TAPE_REQUIRED_GROUPS):
             continue
         with h5py.File(tf, "r") as h5f:
+            _validate_versions(h5f, versions)
             if bool(h5f.attrs.get("accepted", False)) and int(h5f.attrs.get("num_steps", 0)) > 0:
                 accepted_tapes.append(tf)
 
@@ -1979,12 +2854,14 @@ def run_pass2_render(
 
     t0 = time.perf_counter()
     width, height = cfg.image_size
+    replay_failed = []
     rendered_count = 0
+    rendered_frames = 0
     skipped_count = 0
     total_frames = 0
 
     if accepted_tapes:
-        with TankDeflashTask(TaskConfig(gripper_mode=cfg.gripper_mode)) as task:
+        with TankDeflashTask(_collection_task_config(source, calibration)) as task:
             cam_backup = (
                 apply_calibrated_cameras_to_model(task.model, r2s_profile["calib"])
                 if r2s_profile is not None
@@ -1997,25 +2874,67 @@ def run_pass2_render(
             try:
                 for tape_path in accepted_tapes:
                     tape = read_physics_tape_h5(tape_path)
+                    if task.mit:
+                        report = verify_tape_replay(
+                            tape_path,
+                            control_hz=cfg.control_hz,
+                            check_tool_cmd=False,
+                            real2sim_calib=real2sim_calib_path,
+                        )
+                        _atomic_write_json(
+                            out_path / "replay" / (tape_path.stem + ".json"),
+                            asdict(report),
+                        )
+                        if not report.passed:
+                            replay_failed.append(tape.meta.seed)
+                            continue
+                        tape.meta.metrics["replay_passed"] = True
                     actions = derive_actions_from_tape(tape, task, control_hz=cfg.control_hz)
                     idx = actions.step_indices
                     k_len = int(len(idx))
 
                     for dr_idx in range(cfg.visual_dr_copies):
                         ep_out = dataset_dir / f"ep_{tape.meta.seed:06d}_dr{dr_idx}.h5"
-                        if (not overwrite) and is_valid_h5_episode(ep_out, EPISODE_REQUIRED_GROUPS):
+                        vla_out = (
+                            vla_dir / f"ep_{tape.meta.seed:06d}_dr{dr_idx}_vla25hz.h5"
+                        )
+                        vla_done = not export_vla_contract or is_valid_h5_episode(
+                            vla_out, ("obs/state", "action/mit_cmd")
+                        )
+                        if export_vla_contract and vla_done and not overwrite:
+                            with h5py.File(vla_out, "r") as existing:
+                                vla_done = json.loads(
+                                    existing.attrs.get("versions", "{}")
+                                ) == versions and bool(
+                                    existing.attrs.get("replay_passed", False)
+                                )
+                        if (
+                            not overwrite
+                            and vla_done
+                            and is_valid_h5_episode(ep_out, EPISODE_REQUIRED_GROUPS)
+                        ):
+                            with h5py.File(ep_out, "r") as h5f:
+                                _validate_versions(h5f, versions)
                             skipped_count += 1
                             total_frames += k_len
                             continue
 
                         dr_meta = _sample_visual_dr_params(tape.meta.seed, dr_idx)
+                        rich_backup: dict[str, Any] | None = None
+                        img_rng = np.random.default_rng(int(tape.meta.seed) * 2027 + int(dr_idx) * 131 + 7)
                         if r2s_profile is not None:
-                            f_dr = sample_factory_photometric_dr(
-                                tape.meta.seed, dr_idx, r2s_profile["priors"]
+                            f_dr, rich_backup = apply_rich_visual_dr_to_model(
+                                task.model,
+                                seed=int(tape.meta.seed),
+                                dr_idx=int(dr_idx),
+                                priors=r2s_profile["priors"],
+                                rich_dr_ratio=float(rich_dr_ratio),
                             )
+                            dr_meta["visual_mode"] = f_dr["visual_mode"]
                             dr_meta["factory_photometric_dr"] = f_dr
                             rgb_gain = np.asarray(f_dr["rgb_gain"], dtype=np.float32).reshape(1, 1, 3)
                         else:
+                            dr_meta["visual_mode"] = "clean" if dr_idx == 0 else "legacy_dr"
                             rgb_gain = np.asarray(dr_meta["rgb_gain"], dtype=np.float32).reshape(1, 1, 3)
                         rgb_by_cam = {
                             cam: np.empty((k_len, height, width, 3), dtype=np.uint8)
@@ -2023,11 +2942,12 @@ def run_pass2_render(
                         }
 
                         try:
-                            task.brightness = float(dr_meta["brightness"])
-                            task.model.light_diffuse[:] = base_light_diffuse * float(dr_meta["light_scale"])
-                            task.model.light_pos[:] = base_light_pos + np.asarray(
-                                dr_meta["light_pos_jitter"], dtype=np.float64
-                            )
+                            if rich_backup is None:
+                                task.brightness = float(dr_meta["brightness"])
+                                task.model.light_diffuse[:] = base_light_diffuse * float(dr_meta["light_scale"])
+                                task.model.light_pos[:] = base_light_pos + np.asarray(
+                                    dr_meta["light_pos_jitter"], dtype=np.float64
+                                )
                             for k, step_i in enumerate(idx):
                                 task.data.qpos[:] = tape.qpos[int(step_i)]
                                 task.data.qvel[:] = 0.0
@@ -2042,19 +2962,28 @@ def run_pass2_render(
                                             backend=cfg.render_backend,
                                             calib=r2s_profile["calib"],
                                         )
+                                        img = apply_imaging_dr(
+                                            img,
+                                            dr_meta["factory_photometric_dr"],
+                                            cam_name=cam,
+                                            rng=img_rng,
+                                        )
                                     else:
                                         img = task.render(
                                             cam, width=width, height=height, backend=cfg.render_backend
                                         )
-                                    if dr_idx > 0:
-                                        img = np.clip(img.astype(np.float32) * rgb_gain, 0.0, 255.0).astype(
-                                            np.uint8
-                                        )
+                                        if dr_idx > 0:
+                                            img = np.clip(img.astype(np.float32) * rgb_gain, 0.0, 255.0).astype(
+                                                np.uint8
+                                            )
                                     rgb_by_cam[cam][k] = img
                         finally:
-                            task.brightness = base_brightness
-                            task.model.light_diffuse[:] = base_light_diffuse
-                            task.model.light_pos[:] = base_light_pos
+                            if rich_backup is not None:
+                                restore_rich_visual_dr_on_model(task.model, rich_backup)
+                            else:
+                                task.brightness = base_brightness
+                                task.model.light_diffuse[:] = base_light_diffuse
+                                task.model.light_pos[:] = base_light_pos
 
                         write_rendered_episode_h5(
                             ep_out,
@@ -2070,10 +2999,13 @@ def run_pass2_render(
                                 actions=actions,
                                 task=task,
                                 rgb_by_cam=rgb_by_cam,
-                                out_h5_path=vla_dir / f"ep_{tape.meta.seed:06d}_dr{dr_idx}_vla25hz.h5",
+                                out_h5_path=vla_out,
                                 delay_seed=int(tape.meta.seed) * 31 + dr_idx,
+                                dr_index=dr_idx,
+                                visual_dr_meta=dr_meta,
                             )
                         rendered_count += 1
+                        rendered_frames += k_len
                         total_frames += k_len
             finally:
                 if cam_backup is not None:
@@ -2093,9 +3025,12 @@ def run_pass2_render(
         "render_backend": cfg.render_backend,
         "visual_dr_copies": cfg.visual_dr_copies,
         "wall_s": round(wall_s, 3),
-        "frames_per_sec": round(total_frames / wall_s, 2),
+        "frames_per_sec": round(rendered_frames / wall_s, 2),
+        "replay_failed_seeds": replay_failed,
+        "bytes_on_disk": sum(p.stat().st_size for p in dataset_dir.glob("*.h5"))
+        + sum(p.stat().st_size for p in vla_dir.glob("*.h5")),
     }
-    _atomic_write_json(out_path / "manifest_pass2.json", manifest)
+    _atomic_write_json(output / "manifest_pass2.json", manifest)
     return manifest
 
 
@@ -2145,11 +3080,25 @@ def run_audit(
     control_hz: int = 25,
     replay_sample_n: int = 3,
     check_tool_cmd: bool = True,
+    real2sim_calib: Path | None = None,
+    recovery: bool = False,
 ) -> dict[str, Any]:
     """Audit Pass-1 tapes, Pass-2 rendered episodes, spatial coverage, and replay fidelity."""
     out_path = Path(out_dir)
-    tapes_dir = out_path / "tapes"
-    dataset_dir = out_path / "dataset"
+    tapes_dir = out_path / ("recovery" if recovery else "tapes")
+    output = tapes_dir if recovery else out_path
+    dataset_dir = output / "dataset"
+    physics = json.loads((out_path / "physics_version.json").read_text())
+    versions = collection_versions(
+        CollectionConfig(**physics["config"]),
+        str(real2sim_calib) if real2sim_calib else None,
+    )
+    if versions != physics["versions"]:
+        raise ValueError(
+            "Audit requires matching controller, physics and calibration versions"
+        )
+    if versions["calibration"] != "xml_default":
+        check_tool_cmd = False
 
     accepted_tape_paths: list[Path] = []
     tape_records: list[dict[str, Any]] = []
@@ -2157,6 +3106,7 @@ def run_audit(
         if not is_valid_h5_episode(tf, TAPE_REQUIRED_GROUPS):
             continue
         with h5py.File(tf, "r") as h5f:
+            _validate_versions(h5f, versions)
             if bool(h5f.attrs.get("accepted", False)) and int(h5f.attrs.get("num_steps", 0)) > 0:
                 accepted_tape_paths.append(tf)
                 xy = np.asarray(h5f.attrs["initial_tank_xy"], dtype=np.float64)
@@ -2169,6 +3119,9 @@ def run_audit(
                 )
 
     ep_paths = sorted(dataset_dir.glob("ep_*.h5"))
+    for path in ep_paths:
+        with h5py.File(path, "r") as h5f:
+            _validate_versions(h5f, versions)
     ep_audits = [_audit_rendered_episode(p) for p in ep_paths]
     episodes_ok = len(ep_audits) > 0 and all(a["ok"] for a in ep_audits)
 
@@ -2183,7 +3136,10 @@ def run_audit(
                 continue
             seen_idx.add(ii)
             rep = verify_tape_replay(
-                accepted_tape_paths[ii], control_hz=control_hz, check_tool_cmd=check_tool_cmd
+                accepted_tape_paths[ii],
+                control_hz=control_hz,
+                check_tool_cmd=check_tool_cmd,
+                real2sim_calib=real2sim_calib,
             )
             replay_reports.append(asdict(rep))
 
@@ -2201,7 +3157,7 @@ def run_audit(
         "replay_ok": replay_ok,
         "replay_reports": replay_reports,
     }
-    _atomic_write_json(out_path / "audit_report.json", report)
+    _atomic_write_json(output / "audit_report.json", report)
     return report
 
 
@@ -2232,7 +3188,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
     def _add_pass1_args(p: argparse.ArgumentParser) -> None:
         p.add_argument("--out-dir", type=Path, required=True)
         p.add_argument("--gripper-mode", type=str, default="lpg300_latest")
-        p.add_argument("--skill", type=str, default=SkillId.CLAMP_PEEL.value)
+        p.add_argument(
+            "--skill",
+            type=str,
+            choices=[s.value for s in SkillId],
+            default=SkillId.CLAMP_PEEL.value,
+        )
+        for option in ("--south-base-se2", "--west-base-se2"):
+            p.add_argument(option, nargs=3, type=float, metavar=("X", "Y", "YAW_RAD"))
+        p.add_argument("--table-friction-range", type=float, nargs=2)
         p.add_argument("--spawn-mode", type=str, default=TankSpawnMode.TABLE_RANDOM.value)
         p.add_argument("--seed-start", type=int, default=0)
         p.add_argument("--num-episodes", type=int, default=12)
@@ -2244,21 +3208,52 @@ def build_cli_parser() -> argparse.ArgumentParser:
         p.add_argument("--perturb-recovery-prob", type=float, default=0.0)
         p.add_argument("--overwrite", action="store_true")
         p.add_argument("--save-rejected", action="store_true")
+        p.add_argument("--real2sim-calib", type=Path, default=None)
 
-    def _add_pass2_args(p: argparse.ArgumentParser) -> None:
+    def _add_pass2_args(p: argparse.ArgumentParser, include_calib: bool = True) -> None:
         p.add_argument("--control-hz", type=int, default=25)
         p.add_argument("--cameras", type=str, default="head_cam,L_wrist_cam,R_wrist_cam")
         p.add_argument("--image-size", type=str, default="224x224")
         p.add_argument("--render-backend", type=str, default="filament")
         p.add_argument("--visual-dr-copies", type=int, default=1)
         p.add_argument("--max-episodes", type=int, default=None)
-        p.add_argument("--real2sim-calib", type=Path, default=None)
+        if include_calib:
+            p.add_argument("--real2sim-calib", type=Path, default=None)
         p.add_argument("--export-vla-contract", action="store_true")
+        p.add_argument("--rich-dr-ratio", type=float, default=0.70)
+
+    paired = sub.add_parser(
+        "paired",
+        help="Verify both fixed stations from a tabletop offset or a chute release.",
+    )
+    paired.add_argument("--out-dir", type=Path, required=True)
+    paired.add_argument("--seed", type=int, required=True)
+    paired.add_argument("--thermal", choices=("warm", "cooled"), default="warm")
+    origin = paired.add_mutually_exclusive_group()
+    origin.add_argument(
+        "--table-bounds",
+        nargs=6,
+        type=float,
+        metavar=("X_MIN", "X_MAX", "Y_MIN", "Y_MAX", "YAW_MIN", "YAW_MAX"),
+        help="Sample a tabletop tank in metres and degrees (default %(default)s).",
+        default=TablePoseRanges(),
+    )
+    origin.add_argument("--chute", action="store_true")
+    origin.add_argument(
+        "--south-pose", nargs=3, type=float, metavar=("X_M", "Y_M", "YAW_DEG")
+    )
 
     p1 = sub.add_parser("pass1", help="Run parallel Pass-1 physics rollouts.")
     _add_pass1_args(p1)
 
-    p2 = sub.add_parser("pass2", help="Render Pass-2 multi-camera HDF5 episodes from tapes.")
+    p2 = sub.add_parser(
+        "pass2", help="Render Pass-2 multi-camera HDF5 episodes from tapes."
+    )
+    p2.add_argument(
+        "--recovery",
+        action="store_true",
+        help="Render accepted recoveries into the separate recovery dataset.",
+    )
     p2.add_argument("--out-dir", type=Path, required=True)
     p2.add_argument("--gripper-mode", type=str, default="lpg300_latest")
     p2.add_argument("--shard-id", type=int, default=0)
@@ -2273,12 +3268,14 @@ def build_cli_parser() -> argparse.ArgumentParser:
     pa = sub.add_parser("audit", help="Audit schema, coverage, and independent replay fidelity.")
     pa.add_argument("--out-dir", type=Path, required=True)
     pa.add_argument("--control-hz", type=int, default=25)
+    pa.add_argument("--recovery", action="store_true")
+    pa.add_argument("--real2sim-calib", type=Path, default=None)
     pa.add_argument("--replay-samples", type=int, default=3)
     pa.add_argument("--skip-tool-cmd", action="store_true")
 
     pc = sub.add_parser("collect", help="Run pass1 -> pass2 -> (optional merge) -> audit.")
     _add_pass1_args(pc)
-    _add_pass2_args(pc)
+    _add_pass2_args(pc, include_calib=False)
     pc.add_argument("--merge", action="store_true")
     pc.add_argument("--merged-out", type=Path, default=None)
     pc.add_argument("--replay-samples", type=int, default=3)
@@ -2290,10 +3287,29 @@ def build_cli_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_cli_parser().parse_args(argv)
 
+    if args.command == "paired":
+        pose = args.table_bounds
+        if args.chute:
+            pose = None
+        elif args.south_pose is not None:
+            pose = tuple(args.south_pose)
+        elif not isinstance(pose, TablePoseRanges):
+            pose = TablePoseRanges(tuple(pose[:2]), tuple(pose[2:4]), tuple(pose[4:]))
+        result = run_paired_station(
+            args.out_dir,
+            args.seed,
+            pose,
+            args.thermal,
+        )
+        return 0 if result["passed"] else 1
+
     if args.command == "pass1":
         cfg = CollectionConfig(
             gripper_mode=args.gripper_mode,
             skill=SkillId(args.skill),
+            south_base_se2=args.south_base_se2,
+            west_base_se2=args.west_base_se2,
+            table_friction_range=args.table_friction_range,
             spawn_mode=TankSpawnMode(args.spawn_mode),
             thermal_modes=_parse_csv(args.thermal_modes),
             adhesion_levels=_parse_csv(args.adhesion_levels),
@@ -2303,6 +3319,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_pass1_physics(
             cfg, seeds, args.out_dir, workers=args.workers,
             overwrite=args.overwrite, save_rejected=args.save_rejected,
+            real2sim_calib_path=args.real2sim_calib,
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0
@@ -2325,6 +3342,8 @@ def main(argv: list[str] | None = None) -> int:
             num_shards=args.num_shards,
             real2sim_calib_path=args.real2sim_calib,
             export_vla_contract=args.export_vla_contract,
+            rich_dr_ratio=args.rich_dr_ratio,
+            recovery=args.recovery,
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0
@@ -2342,6 +3361,8 @@ def main(argv: list[str] | None = None) -> int:
             control_hz=args.control_hz,
             replay_sample_n=args.replay_samples,
             check_tool_cmd=not args.skip_tool_cmd,
+            real2sim_calib=args.real2sim_calib,
+            recovery=args.recovery,
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0 if res["all_passed"] else 1
@@ -2350,6 +3371,9 @@ def main(argv: list[str] | None = None) -> int:
         cfg = CollectionConfig(
             gripper_mode=args.gripper_mode,
             skill=SkillId(args.skill),
+            south_base_se2=args.south_base_se2,
+            west_base_se2=args.west_base_se2,
+            table_friction_range=args.table_friction_range,
             spawn_mode=TankSpawnMode(args.spawn_mode),
             thermal_modes=_parse_csv(args.thermal_modes),
             adhesion_levels=_parse_csv(args.adhesion_levels),
@@ -2362,9 +3386,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         seeds = _sharded_seeds(args.seed_start, args.num_episodes, args.shard_id, args.num_shards)
         m1 = run_pass1_physics(
-            cfg, seeds, args.out_dir, workers=args.workers,
-            overwrite=args.overwrite, save_rejected=args.save_rejected,
+            cfg,
+            seeds,
+            args.out_dir,
+            workers=args.workers,
+            overwrite=args.overwrite,
+            save_rejected=args.save_rejected,
+            real2sim_calib_path=args.real2sim_calib,
         )
+        if cfg.skill == SkillId.STATION_CYCLE_V2:
+            sys.stdout.write(json.dumps(m1, indent=2) + "\n")
+            return 0
         m2 = run_pass2_render(
             cfg,
             args.out_dir,
@@ -2374,6 +3406,7 @@ def main(argv: list[str] | None = None) -> int:
             num_shards=args.num_shards,
             real2sim_calib_path=args.real2sim_calib,
             export_vla_contract=args.export_vla_contract,
+            rich_dr_ratio=args.rich_dr_ratio,
         )
         merged: dict[str, Any] | None = None
         if args.merge:
@@ -2386,6 +3419,7 @@ def main(argv: list[str] | None = None) -> int:
             control_hz=args.control_hz,
             replay_sample_n=args.replay_samples,
             check_tool_cmd=not args.skip_tool_cmd,
+            real2sim_calib=args.real2sim_calib,
         )
         summary = {"pass1": m1, "pass2": m2, "merge": merged, "audit": audit}
         print(json.dumps(summary, indent=2), flush=True)

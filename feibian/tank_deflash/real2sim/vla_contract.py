@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import cv2
 import h5py
 import numpy as np
 
@@ -61,8 +60,8 @@ class VlaContractSpec:
     control_hz: int = 25  # 20 or 25 Hz (divides 50 Hz state & 250 Hz cmd cleanly)
     image_size: tuple[int, int] = (224, 224)  # (W, H) RGB uint8
     cameras: tuple[str, ...] = ("head_cam", "L_wrist_cam", "R_wrist_cam")
-    stereo_top_crop_frac: float = 0.40
-    stereo_side_crop_frac: float = 0.08
+    stereo_top_crop_frac: float = 0.28
+    stereo_side_crop_frac: float = 0.298
     ft_tare_window_s: float = 0.50
     causal_camera_alignment: bool = True  # True: sample latest frame arrived by t (matches real deploy!)
     latency: CameraLatencySpec = CameraLatencySpec()
@@ -272,6 +271,8 @@ def export_real_mcap_to_vla_h5(
                     rgb = decode_h264_rgb(ep.cam_h264[cam][fi])
                     if cam == "head_cam":
                         rgb = undist.undistort_and_crop(rgb)
+                    import cv2
+
                     cache[fi] = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
                 arr_out[step_i] = cache[fi]
             obs_imgs[cam] = arr_out

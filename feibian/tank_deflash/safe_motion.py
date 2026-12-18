@@ -10,11 +10,48 @@ centering, 180-degree rotation, and exit sliding.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Callable
 
 import mujoco
 import numpy as np
-from tank_deflash_task import FINGER_CLOSED, TankDeflashTask, tool_rot
+from tank_deflash_task import TankDeflashTask, tool_rot
+
+
+@dataclass(frozen=True)
+class ClearanceProfile:
+    """Per-obstacle minimum signed clearances (meters) enforced by ``solve_guarded_ik``."""
+
+    table: float = 0.012
+    stops: float = 0.014
+    plc: float = 0.012
+    torso: float = 0.016
+    tank_nh: float = 0.010
+    tank_all: float = 0.012
+    conveyor: float = 0.014
+    self_arm: float = 0.014
+
+
+CLEARANCE_APPROACH = ClearanceProfile(
+    table=0.010,
+    stops=0.012,
+    plc=0.008,
+    torso=0.016,
+    tank_nh=0.008,
+    tank_all=0.012,
+    conveyor=0.014,
+    self_arm=0.014,
+)
+CLEARANCE_PEEL_FLOOR = ClearanceProfile(
+    table=0.004,
+    stops=0.006,
+    plc=0.003,
+    torso=0.012,
+    tank_nh=0.005,
+    tank_all=0.002,
+    conveyor=0.010,
+    self_arm=0.010,
+)
 
 
 class TankClearanceEnvelope:
@@ -258,8 +295,66 @@ class SafeMotionController:
         self._torso_col_geoms = [
             gi
             for gi, bn in task.robot_non_hand_geom_ids.items()
-            if bn in ("torso_link", "waist_yaw_link", "head_pitch_link")
+            if bn
+            in (
+                "torso_link",
+                "lifter_pitch_2_link",
+                "lifter_pitch_3_link",
+                "waist_yaw_link",
+                "head_pitch_link",
+            )
         ]
+        self._stop_geoms = [
+            gi
+            for gi, gn in task.table_geom_ids.items()
+            if gn in ("table_south_stop_l", "table_south_stop_r")
+        ]
+        self._table_only_geoms = [
+            gi
+            for gi, gn in task.table_geom_ids.items()
+            if gn in ("table_top", "table_front_rail", "table_apron")
+        ]
+        self._plc_geoms = [
+            g
+            for g in range(task.model.ngeom)
+            if (task.model.geom_contype[g] != 0 or task.model.geom_conaffinity[g] != 0)
+            and any(
+                (mujoco.mj_id2name(task.model, mujoco.mjtObj.mjOBJ_GEOM, g) or "").startswith(p)
+                for p in ("plc_cabinet_body", "plc_cabinet_lower_rear", "plc_post_")
+            )
+        ]
+        self._arm_distal_geoms: dict[str, list[int]] = {}
+        self._arm_non_jaw_geoms: dict[str, list[int]] = {}
+        for side in ("L", "R"):
+            distal_g: list[int] = []
+            non_jaw_g: list[int] = []
+            for gi in self._arm_all_geoms[side]:
+                bn = (
+                    mujoco.mj_id2name(
+                        task.model, mujoco.mjtObj.mjOBJ_BODY, int(task.model.geom_bodyid[gi])
+                    )
+                    or ""
+                )
+                gn = mujoco.mj_id2name(task.model, mujoco.mjtObj.mjOBJ_GEOM, gi) or ""
+                if not any(
+                    k in bn for k in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw")
+                ):
+                    distal_g.append(gi)
+                if not any(
+                    k in gn
+                    for k in (
+                        "side_palm_pad",
+                        "jaw1_serrated",
+                        "jaw2_serrated",
+                        "jaw1_hook",
+                        "jaw2_hook",
+                        "jaw1_silicone",
+                        "jaw2_silicone",
+                    )
+                ):
+                    non_jaw_g.append(gi)
+            self._arm_distal_geoms[side] = distal_g
+            self._arm_non_jaw_geoms[side] = non_jaw_g
         self._upper_arm_geoms: dict[str, list[int]] = {
             side: [
                 gi
@@ -295,8 +390,8 @@ class SafeMotionController:
         d = np.asarray(d_xy[:2], dtype=np.float64)
         d /= max(float(np.linalg.norm(d)), 1e-6)
         t_ccw = np.array([-d[1], d[0]], dtype=np.float64)
-        roll_rad = 0.08 if arm == "L" else 0.0
-        d_tilt = -0.14 if arm == "L" else -0.04
+        roll_rad = 0.08 if arm == "L" else -0.048
+        d_tilt = -0.14
         z_w = (
             float(np.cos(roll_rad)) * np.array([t_ccw[0], t_ccw[1], 0.0], dtype=np.float64)
             + float(np.sin(roll_rad)) * np.array([0.0, 0.0, 1.0], dtype=np.float64)
@@ -729,6 +824,14 @@ class SafeMotionController:
             if k % 2 == 0:
                 self._snap()
 
+        if t.mit and abs(target - cur) > 1e-5:
+            spec = t.mit.params.gripper_dynamics
+            wait_s = spec.deadtime_s + spec.stroke_m / spec.max_speed_mps
+            for _ in range(int(np.ceil(wait_s / (5 * t.model.opt.timestep)))):
+                t.step(5)
+                if np.max(np.abs(t.gripper_qpos(side) - target)) < 0.0005:
+                    break
+
     def close_gripper_force_capped(
         self,
         arm: str,
@@ -739,6 +842,7 @@ class SafeMotionController:
         q_arm: np.ndarray | None = None,
         press_cb: Callable[[], None] | None = None,
         record_every: int = 3,
+        policy_decimation: int | None = None,
     ) -> tuple[float, bool, float, int, int]:
         """Contact-aware 3-phase fine jaw closure preventing LPG-300 rail-moment overshoot.
 
@@ -754,6 +858,51 @@ class SafeMotionController:
         qg = float(np.mean(t.gripper_qpos(arm)))
         q_hi = float(t.finger_closed)
         q_lo = float(t.finger_open)
+        if t.mit:
+            # Limit the requested preload relative to measured jaw travel. This bounds
+            # the extra closure already in flight during the transport delay.
+            stiffness = float(t.model.actuator_gainprm[t.finger_act[arm][0], 0])
+            delay = t.mit.params.gripper_dynamics.deadtime_s
+            settled = 0
+            for k in range(110):
+                both, fn, n1, n2 = t.flash_clamp_detail(arm, flash_side)
+                measured = float(np.mean(t.gripper_qpos(arm)))
+                preload = target_fn / (2.0 * stiffness)
+                if both and target_fn * 0.80 <= fn <= max_fn:
+                    settled += 1
+                    if settled * 0.02 >= delay + 0.02:
+                        break
+                else:
+                    settled = 0
+                if fn > max_fn:
+                    qg = measured + 0.75 * preload
+                elif both and fn > 25:
+                    qg = min(measured + preload, qg + 0.00023)
+                else:
+                    qg = min(measured + preload, qg + 0.0007)
+                qg = float(np.clip(qg, q_lo, q_hi))
+                t.set_gripper(arm, qg, slam_guard=False)
+                if q_arm is not None:
+                    t.set_arm(arm, q_arm)
+                if press_cb is not None:
+                    press_cb()
+                t.step(10)
+                if k % record_every == 0:
+                    self._snap()
+                if measured >= q_hi - 0.0001 and not both:
+                    break
+            return (qg, *t.flash_clamp_detail(arm, flash_side))
+        def advance_jaws() -> None:
+            if not policy_decimation:
+                t.step(5)
+                return
+            for _ in range(policy_decimation // 10):
+                if q_arm is not None:
+                    t.set_arm(arm, q_arm)
+                if press_cb:
+                    press_cb()
+                t.step(10)
+
         for k in range(1, 56):
             dok, cfn, n1, n2 = t.flash_clamp_detail(arm, flash_side)
             if dok and cfn >= target_fn:
@@ -764,7 +913,7 @@ class SafeMotionController:
                         t.set_arm(arm, q_arm)
                     if press_cb is not None:
                         press_cb()
-                    t.step(5)
+                    advance_jaws()
                 break
             if n1 == 0 and n2 == 0:
                 dq_g = 0.0022
@@ -780,7 +929,7 @@ class SafeMotionController:
                 t.set_arm(arm, q_arm)
             if press_cb is not None:
                 press_cb()
-            t.step(5)
+            advance_jaws()
             if k % record_every == 0:
                 self._snap()
             if qg >= q_hi - 1e-5:
@@ -827,6 +976,8 @@ class SafeMotionController:
             )
             if t.episode_thermal_state == "cooled" and fn > (222.0 if arm == "L" else 240.0):
                 return max(q_act_l + (0.0002 if arm == "L" else 0.0004), qg - (0.0024 if arm == "L" else 0.0020))
+            if t.episode_thermal_state != "cooled" and fn > 268.0:
+                return max(q_act_l + 0.0002, qg - 0.0024)
             if fn > fn_relief:
                 return max(
                     q_act_l + ((0.0010 if arm == "L" else 0.0011) if t.episode_thermal_state == "cooled" else 0.0014),
@@ -860,7 +1011,8 @@ class SafeMotionController:
         b0 = t.base_xy()
         tank_xmin, _ = self.env.tank_x_bounds_world()
         x_max_safe = min(0.08, tank_xmin - 0.36)
-        tx_c = float(np.clip(tx, -0.22, x_max_safe))
+        x_west_min = -0.22 - max(0.0, float(t.torso_sh_x_offset))
+        tx_c = float(np.clip(tx, x_west_min, x_max_safe))
         y_max = 0.16 if "left_conveyor" in t.layout else 0.36
         ty_c = float(np.clip(ty, -0.36, y_max))
         dist = float(np.hypot(tx_c - b0[0], ty_c - b0[1]))
@@ -1013,6 +1165,290 @@ class SafeMotionController:
         d.qpos[qadr] = q
         mujoco.mj_kinematics(m, d)
         return q, float(np.linalg.norm(tgt_p - d.site_xpos[sid]))
+
+    def worst_clearance_margin(
+        self,
+        side: str,
+        q_arm: np.ndarray,
+        *,
+        profile: ClearanceProfile = CLEARANCE_APPROACH,
+        check_tank_all: bool = False,
+        check_tank_nh: bool = True,
+        check_conveyor: bool = False,
+        base_se2: tuple[float, float, float] | None = None,
+    ) -> tuple[float, int, int, np.ndarray, str]:
+        """Exact worst signed ``mj_geomDistance`` margin across table, stops, PLC, torso, and tank."""
+        t = self.task
+        m = t.model
+        d = self._scratch
+        d.qpos[:] = t.data.qpos
+        if base_se2 is not None:
+            d.qpos[t.base_qadr[0]] = base_se2[0]
+            d.qpos[t.base_qadr[1]] = base_se2[1]
+            if t.has_base_yaw:
+                d.qpos[t.base_yaw_qadr] = base_se2[2]
+        d.qpos[t.arm_qadr[side]] = q_arm
+        d.qvel[:] = 0.0
+        mujoco.mj_kinematics(m, d)
+        mujoco.mj_comPos(m, d)
+
+        checks: list[tuple[str, list[int], list[int], float]] = [
+            ("table", self._arm_all_geoms[side], self._table_only_geoms, profile.table),
+            ("stops", self._arm_all_geoms[side], self._stop_geoms, profile.stops),
+            ("plc", self._arm_all_geoms[side], self._plc_geoms, profile.plc),
+            ("torso", self._arm_distal_geoms[side], self._torso_col_geoms, profile.torso),
+            ("self", self._hand_geoms[side], self._upper_arm_geoms[side], profile.self_arm),
+        ]
+        if check_tank_all:
+            checks.append(("tank_all", self._arm_all_geoms[side], self._tank_geoms, profile.tank_all))
+        elif check_tank_nh:
+            checks.append(("tank_nh", self._arm_non_jaw_geoms[side], self._tank_geoms, profile.tank_nh))
+        if check_conveyor and self._conv_geoms:
+            checks.append(("conveyor", self._arm_all_geoms[side], self._conv_geoms, profile.conveyor))
+
+        worst_m = 1.0
+        worst_ga, worst_gb = -1, -1
+        worst_ft = np.zeros(6, dtype=np.float64)
+        worst_grp = ""
+        ft = self._fromto
+        for grp, ga_list, gb_list, req in checks:
+            if not ga_list or not gb_list:
+                continue
+            dmin = 0.25
+            b_ga, b_gb = -1, -1
+            b_ft = np.zeros(6, dtype=np.float64)
+            for ga in ga_list:
+                for gb in gb_list:
+                    v = float(mujoco.mj_geomDistance(m, d, ga, gb, dmin, ft))
+                    if v < dmin:
+                        dmin = v
+                        b_ga, b_gb = ga, gb
+                        b_ft[:] = ft
+            margin = dmin - req
+            if margin < worst_m:
+                worst_m = margin
+                worst_ga, worst_gb = b_ga, b_gb
+                worst_ft[:] = b_ft
+                worst_grp = grp
+        return worst_m, worst_ga, worst_gb, worst_ft, worst_grp
+
+    def solve_guarded_ik(
+        self,
+        side: str,
+        pos_w: np.ndarray,
+        rot_w: np.ndarray | None,
+        q_init: np.ndarray | None = None,
+        *,
+        site_id: int | None = None,
+        rot_weight: float = 0.25,
+        iters: int = 75,
+        profile: ClearanceProfile = CLEARANCE_APPROACH,
+        check_tank_all: bool = False,
+        check_tank_nh: bool = True,
+        check_conveyor: bool = False,
+        repulse_iters: int = 16,
+        max_pos_drift_m: float = 0.030,
+        allow_branch_switch: bool = False,
+    ) -> tuple[np.ndarray, float, float, str]:
+        """SE(2) IK with hard ``mj_geomDistance`` barrier projection and ergonomic seed rescue.
+
+        Returns ``(q_sol, pos_err_m, worst_margin_m, worst_group)``.
+        """
+        t = self.task
+        m = t.model
+        d = self._scratch
+        dadr = t.arm_dofadr[side]
+        lo, hi = t.arm_limits[side]
+        sid = t.tcp_site[side] if site_id is None else int(site_id)
+        tgt_p = np.asarray(pos_w, dtype=np.float64).copy()
+
+        q, perr = self.solve_ik_current_se2(
+            side, tgt_p, rot_w, q_init, iters=iters, rot_weight=rot_weight, site_id=sid
+        )
+        wm, ga, gb, ft, grp = self.worst_clearance_margin(
+            side,
+            q,
+            profile=profile,
+            check_tank_all=check_tank_all,
+            check_tank_nh=check_tank_nh,
+            check_conveyor=check_conveyor,
+        )
+        if wm >= 0.0:
+            return q, perr, wm, grp
+
+        q_rep = q.copy()
+        best_q, best_wm, best_perr, best_grp = q.copy(), wm, perr, grp
+        for _ in range(repulse_iters):
+            wm_c, ga_c, gb_c, ft_c, grp_c = self.worst_clearance_margin(
+                side,
+                q_rep,
+                profile=profile,
+                check_tank_all=check_tank_all,
+                check_tank_nh=check_tank_nh,
+                check_conveyor=check_conveyor,
+            )
+            pe_c = float(np.linalg.norm(tgt_p - d.site_xpos[sid]))
+            if wm_c > best_wm and pe_c <= max_pos_drift_m + 0.015:
+                best_q, best_wm, best_perr, best_grp = q_rep.copy(), wm_c, pe_c, grp_c
+            if wm_c >= 0.0:
+                return q_rep, pe_c, wm_c, grp_c
+            if ga_c < 0 or gb_c < 0:
+                break
+            p_rob = ft_c[:3]
+            p_obs = ft_c[3:6]
+            n_out = p_rob - p_obs
+            nrm = float(np.linalg.norm(n_out))
+            if nrm < 1e-6:
+                n_out = np.array(
+                    [0.0, 0.0, 1.0] if grp_c == "table" else [-1.0, 0.0, 0.3],
+                    dtype=np.float64,
+                )
+                n_out /= float(np.linalg.norm(n_out))
+            else:
+                n_out /= nrm
+            if grp_c == "table" and n_out[2] < 0.5:
+                n_out = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            bid = int(m.geom_bodyid[ga_c])
+            mujoco.mj_jac(m, d, self._jp_buf, self._jr_buf, p_rob, bid)
+            J_c = self._jp_buf[:, dadr]
+            g_q = J_c.T @ n_out
+            gn = float(np.linalg.norm(g_q))
+            if gn < 1e-6:
+                break
+            step_m = min(0.014, (-wm_c) + 0.004)
+            dq_push = (step_m / (gn * gn + 1e-4)) * g_q
+            dq_push = np.clip(dq_push, -0.09, 0.09)
+            q_cand = np.clip(q_rep + dq_push, lo, hi)
+            d.qpos[t.arm_qadr[side]] = q_cand
+            mujoco.mj_kinematics(m, d)
+            ep_now = tgt_p - d.site_xpos[sid]
+            if float(np.linalg.norm(ep_now)) > 0.008:
+                mujoco.mj_jacSite(m, d, self._jp_buf, self._jr_buf, sid)
+                Jp_s = self._jp_buf[:, dadr]
+                J_pinv = Jp_s.T @ np.linalg.inv(Jp_s @ Jp_s.T + 0.001 * np.eye(3))
+                c_vec = g_q / gn
+                dq_rec = J_pinv @ (0.35 * ep_now)
+                proj = float(np.dot(dq_rec, c_vec))
+                if proj < 0.0:
+                    dq_rec = dq_rec - proj * c_vec
+                q_cand = np.clip(q_cand + np.clip(dq_rec, -0.06, 0.06), lo, hi)
+            q_rep = q_cand
+
+        # Phase 2: Alternate-elbow seed rescue (stays near current q branch unless allow_branch_switch=True).
+        s_sgn = 1.0 if side == "L" else -1.0
+        rescue_seeds: tuple[np.ndarray, ...] = (
+            (
+                t.ergo_seed[side] + np.array([0.0, -0.22, 0.35 * s_sgn, 0.15, 0.0, 0.0, 0.0]),
+                t.ergo_seed[side] + np.array([-0.25, -0.32, 0.55 * s_sgn, -0.10, 0.0, 0.0, 0.0]),
+                np.clip(q + np.array([0.0, -0.20, 0.30 * s_sgn, 0.28, 0.0, 0.0, 0.0]), lo, hi),
+            )
+            if allow_branch_switch
+            else (
+                np.clip(q + np.array([0.0, -0.15, 0.22 * s_sgn, 0.20, 0.0, 0.0, 0.0]), lo, hi),
+                np.clip(q + np.array([0.0, +0.15, -0.22 * s_sgn, -0.15, 0.0, 0.0, 0.0]), lo, hi),
+            )
+        )
+        for seed in rescue_seeds:
+            qs, pes = self.solve_ik_current_se2(
+                side,
+                tgt_p,
+                rot_w,
+                np.clip(seed, lo, hi),
+                iters=min(iters, 60),
+                rot_weight=rot_weight,
+                site_id=sid,
+            )
+            wms, _, _, _, grps = self.worst_clearance_margin(
+                side,
+                qs,
+                profile=profile,
+                check_tank_all=check_tank_all,
+                check_tank_nh=check_tank_nh,
+                check_conveyor=check_conveyor,
+            )
+            if pes <= max_pos_drift_m and wms > best_wm:
+                best_q, best_wm, best_perr, best_grp = qs, wms, pes, grps
+                if best_wm >= 0.0:
+                    break
+        return best_q, best_perr, best_wm, best_grp
+
+    def guarded_move_arm(
+        self,
+        side: str,
+        q_tgt: np.ndarray,
+        *,
+        other_side: str | None = None,
+        other_q: np.ndarray | None = None,
+        press_cb: Callable[[], None] | None = None,
+        dm: float = 0.040,
+        min_steps: int = 8,
+        substeps: int = 10,
+        grip_val: float | None = None,
+        profile: ClearanceProfile = CLEARANCE_APPROACH,
+        check_tank_all: bool = False,
+        check_tank_nh: bool = True,
+        check_conveyor: bool = False,
+        use_ff_vel: bool = True,
+        vel_gain: float = 0.85,
+        record_every: int = 3,
+    ) -> np.ndarray:
+        """Quintic joint move with per-knot ``mj_geomDistance`` clearance checking and FF control."""
+        t = self.task
+        m = t.model
+        d = self._scratch
+        lo, hi = t.arm_limits[side]
+        dadr = t.arm_dofadr[side]
+        q0 = t.data.qpos[t.arm_qadr[side]].copy()
+        ns = max(min_steps, int(np.ceil(float(np.max(np.abs(q_tgt - q0))) / max(dm, 1e-3))))
+        dt_step = float(substeps) * float(m.opt.timestep)
+        q_cur = q0.copy()
+        if use_ff_vel:
+            t.reset_arm_ff_history(side)
+        for k in range(1, ns + 1):
+            s = k / float(ns)
+            u = s * s * s * (10.0 + s * (-15.0 + 6.0 * s))
+            q_des = q0 + (q_tgt - q0) * u
+            wm, ga, gb, ft, grp = self.worst_clearance_margin(
+                side,
+                q_des,
+                profile=profile,
+                check_tank_all=check_tank_all,
+                check_tank_nh=check_tank_nh,
+                check_conveyor=check_conveyor,
+            )
+            if wm < -0.002 and ga >= 0 and gb >= 0:
+                p_rob, p_obs = ft[:3], ft[3:6]
+                n_out = p_rob - p_obs
+                nrm = float(np.linalg.norm(n_out))
+                n_out = (
+                    np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    if (nrm < 1e-6 or grp == "table")
+                    else (n_out / nrm)
+                )
+                mujoco.mj_jac(m, d, self._jp_buf, self._jr_buf, p_rob, int(m.geom_bodyid[ga]))
+                g_q = self._jp_buf[:, dadr].T @ n_out
+                gn = float(np.linalg.norm(g_q))
+                if gn > 1e-6:
+                    q_des = np.clip(
+                        q_des + np.clip((min(0.014, -wm + 0.004) / (gn * gn + 1e-4)) * g_q, -0.08, 0.08),
+                        lo,
+                        hi,
+                    )
+            q_cur = q_des
+            if press_cb is not None:
+                press_cb()
+            elif other_side is not None and other_q is not None:
+                t.set_arm(other_side, other_q)
+            if use_ff_vel:
+                t.command_arm_ff(side, q_cur, dt_s=dt_step, vel_gain=vel_gain)
+            else:
+                t.set_arm(side, q_cur)
+            if grip_val is not None:
+                t.set_gripper(side, grip_val, slam_guard=False)
+            t.step(substeps)
+            if record_every > 0 and k % record_every == 0:
+                self._snap()
+        return q_cur
 
     def move_waist_safe(
         self,
@@ -2960,9 +3396,28 @@ class SafeMotionController:
         is_cool_stroke = t.episode_thermal_state == "cooled"
         sid_push = t.palm_site[arm] if use_palm else t.tcp_site[arm]
         if use_palm:
-            # z_local=0.194 keeps sponge pad top (0.219) 11 mm below soft_top (0.230) while clearing table & stops
-            z_world = max(float(z_world), tz + 0.194)
+            # z_local=0.189 on R keeps side pad + silicone wrap >=5 mm below soft_top (0.230) while clearing table
+            z_world = tz + 0.189 if arm == "R" else max(float(z_world), tz + 0.194)
             rot_push = self.latest_push_rot(arm, d_xy)
+            # When tank enters Phase 2 at low yaw (<12 deg), its -X/-Y corner extends closer to south aisle;
+            # backing base 3 cm south keeps R_elbow_yaw_link clear of tank_body_hull_0_geom.
+            if arm == "R" and float(np.rad2deg(t.tank_yaw())) < 12.0:
+                by = min(float(by), -1.24)
+                base_y_bounds = (min(float(base_y_bounds[0]), by - 0.08), float(base_y_bounds[1]))
+        if abs(float(t.torso_sh_x_offset)) > 1e-4:
+            c_bw, s_bw = float(np.cos(bw)), float(np.sin(bw))
+            dx_sh = -float(t.torso_sh_x_offset) * c_bw
+            dy_sh = -float(t.torso_sh_x_offset) * s_bw
+            bx = float(np.clip(float(bx) + dx_sh, -0.44, 1.55))
+            by = float(np.clip(float(by) + dy_sh, -1.80, 0.22))
+            base_x_bounds = (
+                max(-0.44, float(base_x_bounds[0]) + dx_sh),
+                min(1.55, float(base_x_bounds[1]) + dx_sh),
+            )
+            base_y_bounds = (
+                max(-1.80, float(base_y_bounds[0]) + dy_sh),
+                min(0.20, float(base_y_bounds[1]) + dy_sh),
+            )
         elif arm == "L" and t.has_flexspin:
             # Align crowned silicone dorsal palm (+Y) flat against the +Y tank wall in base frame
             cb, sb = float(np.cos(bw)), float(np.sin(bw))
@@ -3010,18 +3465,25 @@ class SafeMotionController:
                 max_acc_mps2=5.2 if use_palm else (3.2 if is_cool_stroke else 3.4),
                 record_every=record_every,
             )
-        # Guarantee p_st lies >= 13.5 cm outside the ENTIRE live tank contour along the push corridor
+        # Guarantee p_st lies >= 13.5 cm outside the ENTIRE live tank contour along the push corridor.
+        # For south-aisle R pushes, also keep p_c2 north of -0.59 m along the -X wall so R clears
+        # table_south_stop_l (y=-0.785 m) and avoids descending onto the rotated tank corner.
         p_c2 = np.asarray(p_contact[:2], dtype=np.float64)
+        if use_palm and arm == "R" and float(p_c2[1]) < -0.59:
+            y_tan_tk = t.tank_rotmat()[:2, 1]
+            if float(y_tan_tk[1]) > 0.25:
+                ds_n = (-0.59 - float(p_c2[1])) / float(y_tan_tk[1])
+                p_c2 = p_c2 + y_tan_tk * float(np.clip(ds_n, 0.0, 0.22))
         n_perp = np.array([-d_xy[1], d_xy[0]], dtype=np.float64)
         pts_tk = self.env.contour_world()
         rel_tk = pts_tk - p_c2
-        near_mask = np.abs(rel_tk @ n_perp) <= 0.22
+        near_mask = np.abs(rel_tk @ n_perp) <= (0.28 if (use_palm and arm == "R" and is_cool_stroke) else 0.22)
         s_front = float(np.min(rel_tk[near_mask] @ d_xy)) if np.any(near_mask) else 0.0
         s_back = min(0.0, s_front) - (
             0.085
             if cool_exit_fast
             else (
-                ((0.175 if arm == "L" else 0.165) if is_cool_stroke else 0.120)
+                ((0.175 if arm == "L" else 0.185) if is_cool_stroke else (0.145 if arm == "R" else 0.120))
                 if use_palm
                 else 0.155
             )
@@ -3030,10 +3492,11 @@ class SafeMotionController:
             [float(p_c2[0]) + d_xy[0] * s_back, float(p_c2[1]) + d_xy[1] * s_back, z_world],
             dtype=np.float64,
         )
+        pre_back_m = 0.068 if (use_palm and arm == "R" and is_cool_stroke) else 0.04
         p_pre = np.array(
             [
-                p_st[0] - d_xy[0] * 0.04,
-                p_st[1] - d_xy[1] * 0.04,
+                p_st[0] - d_xy[0] * pre_back_m,
+                p_st[1] - d_xy[1] * pre_back_m,
                 max(z_world + 0.34, tz + 0.52)
                 if (use_palm and arm == "R")
                 else (
@@ -3059,19 +3522,25 @@ class SafeMotionController:
         if e_st > 0.012:
             qt_st, _ = self.solve_ik_current_se2(arm, p_st, rot_push, t.ergo_seed[arm], iters=90, rot_weight=0.40, site_id=sid_push)
         qt_pre, _ = self.solve_ik_current_se2(arm, p_pre, rot_push, qt_st, iters=90, rot_weight=0.30, site_id=sid_push)
-        for idx_q, qt in enumerate((qt_pre, qt_st)):
+        for idx_q, qt in ((0, qt_pre), (1, qt_st)):
             q0 = q_a.copy()
             if use_palm and (is_cool_stroke or cool_exit_fast):
                 if cool_exit_fast:
-                    dm_st = 0.068
+                    # Slight extra smoothing when unfolding a tightly tucked elbow (q[3] < -2.0) on q[0] < 0.
+                    dm_st = 0.062 if (float(q0[0]) < 0.0 and float(q0[3]) < -2.0) else 0.068
                 else:
-                    dm_st = (0.046 if arm == "L" else 0.088) if idx_q == 0 else (0.052 if arm == "L" else 0.056)
+                    dm_st = (0.046 if arm == "L" else 0.034) if idx_q == 0 else (0.052 if arm == "L" else 0.030)
             else:
-                dm_st = ((0.032 if arm == "L" else 0.075) if idx_q == 0 else 0.040) if use_palm else 0.056
+                dm_st = ((0.032 if arm == "L" else 0.038) if idx_q == 0 else 0.032) if use_palm else 0.056
             ns = max(5 if (use_palm and idx_q == 0) else (6 if (use_palm and is_cool_stroke) else 9), min((58 if arm == "L" else 32) if use_palm else 22, int(np.ceil(float(np.max(np.abs(qt - q0))) / dm_st))))
             for k in range(1, ns + 1):
                 w_st = _q5(k / float(ns))
-                if use_palm and is_cool_stroke and (not cool_exit_fast) and arm == "L" and idx_q == 0:
+                if cool_exit_fast:
+                    # Trapezoidal ramp cuts peak inertial wrist force ~29% at identical step count (0.00 s added).
+                    s_tr = k / float(ns)
+                    w_tr = 2.0 * s_tr * s_tr if s_tr < 0.25 else (1.0 - 2.0 * (1.0 - s_tr) * (1.0 - s_tr) if s_tr > 0.75 else (s_tr - 0.125) / 0.75)
+                    q_a = q0 + (qt - q0) * float(np.clip(w_tr, 0.0, 1.0))
+                elif use_palm and is_cool_stroke and (not cool_exit_fast) and arm == "L" and idx_q == 0:
                     w_vec = np.array([w_st, w_st**0.45, w_st**2.4, w_st**0.6, w_st**2.0, w_st**0.55, w_st], dtype=np.float64)
                     q_a = q0 + (qt - q0) * w_vec
                 else:
@@ -3138,7 +3607,7 @@ class SafeMotionController:
             else:
                 # Smooth proportional force regulation: caps steady push <= 40 N with zero impact spikes!
                 _wb_ref = 35.0 if wb_hi >= 35.5 else float(wb_hi)
-                _sd_cap = 0.0058 if step_m_med >= 0.0075 else float(step_m_med)
+                _sd_cap = 0.0058 if step_m_med >= 0.0075 else (min(float(step_m_med), 0.0048) if (use_palm and arm == "R") else float(step_m_med))
                 sd = float(np.clip(_sd_cap * (_wb_ref - wb_n) / max(_wb_ref - 2.0, 1.0), -0.0055, _sd_cap))
                 if fa_n > f_arm_cap:
                     sd = min(sd, -0.0020)
@@ -3165,14 +3634,12 @@ class SafeMotionController:
         # Clean diagonal backoff (away + gentle +12 mm lift, well below soft_top) then vertical lift
         p_live = t.data.site_xpos[sid_push].copy()
         if use_palm and arm == "R":
-            # Back straight out along live -X tank wall outward normal (-cos(yaw), -sin(yaw)) so
-            # curved jaws and pgc base separate cleanly at 90 deg before lifting to high tuck.
-            yw_live = float(t.tank_yaw())
-            n_out = np.array([-float(np.cos(yw_live)), -float(np.sin(yw_live)), 0.0], dtype=np.float64)
-            p_sep = p_live + n_out * 0.065 - p_dir * 0.025
-            p_sep[2] = float(p_live[2]) if is_cool_stroke else min(float(p_live[2]) + 0.008, tz + 0.214)
-            p_back = p_live + n_out * 0.115 - p_dir * 0.025
-            p_back[2] = min(float(p_live[2]) + 0.070, tz + 0.290)
+            # Back straight west (-p_dir) at constant Z first so curved jaws (+5 mm silicone tips)
+            # pull completely off tank_body_hull_3 before lifting +Z to high tuck.
+            p_sep = p_live - p_dir * 0.125
+            p_sep[2] = float(p_live[2]) if is_cool_stroke else min(float(p_live[2]) + 0.004, tz + 0.198)
+            p_back = p_live - p_dir * 0.155
+            p_back[2] = min(float(p_live[2]) + 0.075, tz + 0.275)
         else:
             p_sep = None
             p_back = p_live - p_dir * (0.085 if (use_palm and arm == "L") else 0.12)
@@ -3196,7 +3663,7 @@ class SafeMotionController:
             rw_ret = (0.55 if (is_cool_stroke and arm == "R") else 0.35) if (use_palm and (idx_ret == 0 or p_sep is not None)) else 0.10
             qt, _ = self.solve_ik_current_se2(arm, pt_ret, rot_push, q_a, iters=50, rot_weight=rw_ret, site_id=sid_push)
             q0 = q_a.copy()
-            dm_ret = ((0.110 if arm == "L" else 0.082) if is_cool_stroke else 0.065) if use_palm else (0.072 if is_cool_stroke else 0.052)
+            dm_ret = ((0.110 if arm == "L" else 0.028) if is_cool_stroke else (0.065 if arm == "L" else 0.036)) if use_palm else (0.072 if is_cool_stroke else 0.052)
             ns = max(
                 (4 if (is_cool_stroke and arm == "L") else 7) if use_palm else (6 if is_cool_stroke else 8),
                 min(24 if use_palm else 18, int(np.ceil(float(np.max(np.abs(qt - q0))) / dm_ret))),

@@ -183,10 +183,9 @@ class TaskConfig:
     render_height: int = 480
     tank_xy_jitter: tuple[float, float] = (0.02, 0.04)
     tank_yaw_jitter: float = np.deg2rad(5.0)
-    table_friction_range: tuple[float, float] = (
-        0.22,
-        0.42,
-    )  # HDPE-on-steel friction unknown -> DR ready
+    table_friction_range: tuple[float, float] | None = None
+    controller_mode: str = "xml_default"
+    calibration_path: str | None = None
     brightness_range: tuple[float, float] = (0.92, 1.08)
     # G426 factory spec: max non-denting contact pressure <= 170 kPa (30 N ~ 50 N on ~3 cm^2 pad)
     brace_pad_area_m2: float = 3.0e-4
@@ -213,10 +212,17 @@ class TaskConfig:
     enable_conveyor: bool = True
     conveyor_speed_mps: float = 0.38
     tank_spawn: TankSpawnSpec | None = None
+    initial_base_se2: tuple[float, float, float] | None = None
+    default_table_friction: float | None = None
+    torso_work_q: tuple[float, float, float] | None = None
 
     def __post_init__(self) -> None:
         default_xml = "feibian/tank_deflash/assets/scene/tank_deflash.xml"
         default_lay = "feibian/tank_deflash/assets/scene/scene_layout.json"
+        if self.controller_mode not in ("mit_phase4", "xml_default"):
+            raise ValueError(f"Unknown controller mode {self.controller_mode!r}")
+        if self.controller_mode == "xml_default" and self.table_friction_range is None:
+            self.table_friction_range = (0.22, 0.42)
         if self.gripper_mode == "flexspin_pgi140":
             if self.scene_xml == default_xml:
                 self.scene_xml = (
@@ -253,10 +259,34 @@ class TaskConfig:
                 self.layout_json = (
                     "feibian/tank_deflash/assets/latest_gripper_scene/scene_layout_latest_gripper.json"
                 )
+        elif self.gripper_mode == "lpg300_95cm_front":
+            if self.scene_xml == default_xml:
+                self.scene_xml = (
+                    "feibian/tank_deflash/assets/scene_95cm_front/tank_deflash_95cm_front.xml"
+                )
+            if self.layout_json == default_lay:
+                self.layout_json = (
+                    "feibian/tank_deflash/assets/scene_95cm_front/scene_layout_95cm_front.json"
+                )
+            if self.table_friction_range == (0.22, 0.42):
+                self.table_friction_range = (0.11, 0.18)
+        elif self.gripper_mode == "lpg300_77cm_front":
+            if self.scene_xml == default_xml:
+                self.scene_xml = (
+                    "feibian/tank_deflash/assets/scene_77cm_front/tank_deflash_77cm_front.xml"
+                )
+            if self.layout_json == default_lay:
+                self.layout_json = (
+                    "feibian/tank_deflash/assets/scene_77cm_front/scene_layout_77cm_front.json"
+                )
+            if self.table_friction_range == (0.22, 0.42):
+                self.table_friction_range = (0.11, 0.18)
 
 
 @dataclass
 class EpisodeMetrics:
+    first_failures_s: dict[str, float] = field(default_factory=dict)
+    camera_flash_peak_n: dict[str, float] = field(default_factory=dict)
     gripper_mode: str = "pgc"
     spawn_mode: str = "fixed"
     initial_tank_xy: list[float] = field(default_factory=lambda: [0.0, 0.0])
@@ -451,8 +481,26 @@ class TankDeflashTask:
         repo = Path(__file__).resolve().parents[2]
         self.scene_path = (repo / self.cfg.scene_xml).resolve()
         self.layout_path = (repo / self.cfg.layout_json).resolve()
-        self.model = mujoco.MjModel.from_xml_path(str(self.scene_path))
-        self.data = mujoco.MjData(self.model)
+        self.mit = None
+        if self.cfg.controller_mode == "mit_phase4":
+            from feibian.tank_deflash.real2sim.mit_controller import StationMIT
+
+            self.mit = StationMIT(self.scene_path, self.cfg.calibration_path)
+            self.model, self.data = self.mit.b.model, self.mit.b.data
+        else:
+            self.model = mujoco.MjModel.from_xml_path(str(self.scene_path))
+            self.data = mujoco.MjData(self.model)
+        self.q_target = np.zeros(14)
+        self.dq_target = np.zeros(14)
+        self.grip_target = np.ones(2)
+        self.locked_base = None
+        self.substep_observer = None
+        self.action_tick: int | None = None
+        self.held_action: np.ndarray | None = None
+        self.post_step_observer = None
+        self.ft_tare = np.zeros((2, 6))
+        self.skill_phase = None
+        self.stage_events = []
         self.layout = json.loads(self.layout_path.read_text(encoding="utf-8"))
         self.rng = np.random.default_rng(0)
         self.brightness = 1.0
@@ -480,6 +528,9 @@ class TankDeflashTask:
         self.lifter_qadr = np.array(
             [self.model.jnt_qposadr[j] for j in self.lifter_jids], dtype=int
         )
+        self.lifter_dofadr = np.array(
+            [self.model.jnt_dofadr[j] for j in self.lifter_jids], dtype=int
+        )
         self.lifter_act = np.array(
             [
                 mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"{n}_act")
@@ -487,6 +538,21 @@ class TankDeflashTask:
             ],
             dtype=int,
         )
+        self._lifter_kp = np.maximum(
+            self.model.actuator_gainprm[self.lifter_act, 0].copy(), 1.0
+        )
+        lifter_jnt_rng = self.model.jnt_range[self.lifter_jids].copy()
+        self._lifter_ctrl_lo = np.where(
+            self.model.actuator_ctrllimited[self.lifter_act],
+            self.model.actuator_ctrlrange[self.lifter_act, 0],
+            lifter_jnt_rng[:, 0] - 0.10,
+        )
+        self._lifter_ctrl_hi = np.where(
+            self.model.actuator_ctrllimited[self.lifter_act],
+            self.model.actuator_ctrlrange[self.lifter_act, 1],
+            lifter_jnt_rng[:, 1] + 0.10,
+        )
+        self._torso_target_q: tuple[np.ndarray, float] | None = None
         self.waist_jid = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_JOINT, "waist_yaw_joint"
         )
@@ -606,6 +672,32 @@ class TankDeflashTask:
             self.ft_torque_adr[side] = (
                 int(self.model.sensor_adr[tsid]) if tsid >= 0 else -1
             )
+
+        self._arm_kp: dict[str, np.ndarray] = {}
+        self._arm_kd: dict[str, np.ndarray] = {}
+        self._arm_ctrl_lo: dict[str, np.ndarray] = {}
+        self._arm_ctrl_hi: dict[str, np.ndarray] = {}
+        self._prev_qdes_ff: dict[str, np.ndarray | None] = {"L": None, "R": None}
+        self._ff_scratch = mujoco.MjData(self.model)
+        self._ff_tau_buf = np.zeros(self.model.nv, dtype=np.float64)
+        for side in ("L", "R"):
+            acts_s = self.arm_act[side]
+            if self.mit is not None:
+                sl = slice(0, 7) if side == "L" else slice(7, 14)
+                if not np.array_equal(acts_s, self.mit.b.arm_act_id[sl]):
+                    raise ValueError(f"Unexpected {side} MIT actuator order {acts_s}")
+                self._arm_kp[side] = self.mit.kp[sl]
+                self._arm_kd[side] = self.mit.kd[sl]
+                self._arm_ctrl_lo[side], self._arm_ctrl_hi[side] = self.arm_limits[side]
+                continue
+            self._arm_kp[side] = np.maximum(
+                self.model.actuator_gainprm[acts_s, 0].copy(), 1.0
+            )
+            self._arm_kd[side] = np.maximum(
+                -self.model.actuator_biasprm[acts_s, 2].copy(), 0.0
+            )
+            self._arm_ctrl_lo[side] = self.model.actuator_ctrlrange[acts_s, 0].copy()
+            self._arm_ctrl_hi[side] = self.model.actuator_ctrlrange[acts_s, 1].copy()
 
         # Dynamically read jaw stroke limits and gripper profile from compiled MJCF & scene layout
         l_f1_jid = int(self.model.actuator_trnid[self.finger_act["L"][0]][0])
@@ -943,11 +1035,16 @@ class TankDeflashTask:
                     "spatula",
                     "wave_rib",
                     "fkm_liner",
+                    "_silicone_",
                 )
             ):
                 self.soft_pad_geom_ids.add(gi)
         self.metal_hand_geom_ids: set[int] = all_hand_geoms - self.soft_pad_geom_ids
 
+        self._camera_geoms = {
+            gi: self.model.geom(gi).name for gi in all_hand_geoms
+            if "_cam_" in self.model.geom(gi).name
+        }
         self.robot_all_geom_ids: dict[int, str] = {}
         self.robot_non_hand_geom_ids: dict[int, str] = {}
         self.arm_all_geom_ids: dict[str, list[int]] = {"L": [], "R": []}
@@ -1064,10 +1161,7 @@ class TankDeflashTask:
             self._conv_cfg_cached = None
 
         _ng_pad = int(self.model.ngeom) + 1
-        self._gmask_hand_any = np.zeros(_ng_pad, dtype=bool)
         self._gmask_robot_all = np.zeros(_ng_pad, dtype=bool)
-        for _gi in all_hand_geoms:
-            self._gmask_hand_any[_gi] = True
         for _gi in self.robot_all_geom_ids:
             self._gmask_robot_all[_gi] = True
 
@@ -1107,8 +1201,49 @@ class TankDeflashTask:
             self._seam_offset_in_tank(eq) for eq in range(self.model.neq)
         ]
 
-        # Balanced forward torso stance (~+0.12 m X reach, shoulders z=1.24 m: both near lip & crown in sweet spot!)
-        self.torso_work_q = np.array([-0.42, 0.38, 0.04], dtype=np.float64)
+        # Balanced forward torso stance (or layout-calibrated crouched stance for lower workbenches).
+        raw_torso_q = (
+            self.cfg.torso_work_q
+            if self.cfg.torso_work_q is not None
+            else self.layout.get("torso_work_q", (-0.42, 0.38, 0.04))
+        )
+        self.torso_work_q = np.array(raw_torso_q, dtype=np.float64)
+        self.table_z = float(self.layout["table_height"])
+        self.dz_table = float(self.table_z - 0.817)
+        sh_bid = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_BODY, "L_shoulder_pitch_link"
+        )
+        if sh_bid >= 0:
+            self._ff_scratch.qpos[:] = 0.0
+            self._ff_scratch.qpos[self.lifter_qadr] = (-0.42, 0.38, 0.04)
+            mujoco.mj_kinematics(self.model, self._ff_scratch)
+            sh_ref = self._ff_scratch.xpos[sh_bid].copy()
+            self._ff_scratch.qpos[:] = 0.0
+            self._ff_scratch.qpos[self.lifter_qadr] = self.torso_work_q
+            mujoco.mj_kinematics(self.model, self._ff_scratch)
+            sh_cur = self._ff_scratch.xpos[sh_bid].copy()
+            self.torso_sh_x_offset = float(sh_cur[0] - sh_ref[0])
+            self.torso_sh_z = float(sh_cur[2])
+        else:
+            self.torso_sh_x_offset = 0.0
+            self.torso_sh_z = 1.24645
+        raw_base = (
+            self.cfg.initial_base_se2
+            if self.cfg.initial_base_se2 is not None
+            else self.layout.get("initial_base_se2", (0.0, 0.0, 0.0))
+        )
+        self.initial_base_se2 = (
+            float(raw_base[0]),
+            float(raw_base[1]),
+            float(raw_base[2]),
+        )
+        self.default_table_friction = float(
+            self.cfg.default_table_friction
+            if self.cfg.default_table_friction is not None
+            else self.mit.params.table_friction[0]
+            if self.mit is not None and self.mit.params.table_friction
+            else self.layout.get("default_table_friction", 0.30)
+        )
         self.ergo_seed = {
             "L": np.array(
                 [0.520, -0.902, 0.502, -1.236, -2.592, -1.393, 0.324], dtype=np.float64
@@ -1120,9 +1255,9 @@ class TankDeflashTask:
         }
         self.home_q = self._solve_home()
         d_home = mujoco.MjData(self.model)
-        d_home.qpos[self.base_qadr] = 0.0
+        d_home.qpos[self.base_qadr] = self.initial_base_se2[:2]
         if self.has_base_yaw:
-            d_home.qpos[self.base_yaw_qadr] = 0.0
+            d_home.qpos[self.base_yaw_qadr] = self.initial_base_se2[2]
         d_home.qpos[self.lifter_qadr] = self.torso_work_q
         d_home.qpos[self.waist_qadr] = 0.0
         for side in ("L", "R"):
@@ -1153,6 +1288,7 @@ class TankDeflashTask:
         self._filtered_tank_fn = {"L": 0.0, "R": 0.0}
         self._tank_contact_fn_sum = 0.0
         self._tank_contact_steps = 0
+        self._prev_qdes_ff = {"L": None, "R": None}
         self.metrics = self._make_empty_metrics()
 
     def _make_empty_metrics(self) -> EpisodeMetrics:
@@ -1342,10 +1478,11 @@ class TankDeflashTask:
         rot_l = tool_rot((0.85, -0.45, -0.12), (0.0, 0.0, 1.0))
         # On lpg300_latest, R mirrors L (pad on +Y_pgc), so +Y_pgc = -Z_w puts R's red pad down, camera outward, hooks inward.
         rot_r = tool_rot((0.85, 0.45, -0.12), (0.0, 0.0, -1.0 if self.is_lpg300_latest else 1.0))
-        hz = float(self.layout["table_height"]) + 0.28
+        hz = self.z_above_table(0.28)
+        hx = 0.36 + self.torso_sh_x_offset
         home_l = self.ik(
             "L",
-            np.array([0.36, 0.36, hz]),
+            np.array([hx, 0.36, hz]),
             rot_l,
             iters=220,
             rot_weight=0.70,
@@ -1354,7 +1491,7 @@ class TankDeflashTask:
         )
         home_r = self.ik(
             "R",
-            np.array([0.36, -0.36, hz]),
+            np.array([hx, -0.36, hz]),
             rot_r,
             iters=220,
             rot_weight=0.70,
@@ -1787,7 +1924,13 @@ class TankDeflashTask:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         self._episode_randomize = bool(randomize)
+        self.action_tick = None
+        self.held_action = None
         self._clear_adhesion_xfrc()
+        self.locked_base = None
+        self.ft_tare.fill(0)
+        self.skill_phase = None
+        self.stage_events = []
         mujoco.mj_resetData(self.model, self.data)
         eff_spawn = tank_spawn if tank_spawn is not None else self.cfg.tank_spawn
         if tank_pose is not None:
@@ -1858,8 +2001,8 @@ class TankDeflashTask:
         if table_gid >= 0:
             self.model.geom_friction[table_gid, 0] = (
                 float(self.rng.uniform(*self.cfg.table_friction_range))
-                if randomize
-                else 0.30
+                if randomize and self.cfg.table_friction_range is not None
+                else self.default_table_friction
             )
 
         # Coupled thermal physics: stiffness + bending rigidity + seam & clip fracture thresholds.
@@ -1934,6 +2077,10 @@ class TankDeflashTask:
         self._wb_soft_top_step = False
         self._wb_tilt_deg_step = 0.0
         self._arm_torque_util_step = 0.0
+        self.arrival = (
+            {"table_start_s": None, "chute_peak_tilt_deg": 0.0, "accepted": False}
+            if use_chute else None
+        )
         self._adhesion_active = not use_chute
         self._adhesion_substep = 0
         for s_k in self._tank_tack_active:
@@ -1974,11 +2121,13 @@ class TankDeflashTask:
             self.episode_tank_xy = spawned.pos[:2].copy()
 
         # Settle mobile base, torso & arms into ergonomic working stance
-        self.data.qpos[self.base_qadr] = 0.0
+        bx0, by0, bw0 = self.initial_base_se2
+        self.data.qpos[self.base_qadr] = [bx0, by0]
         if self.has_base_yaw:
-            self.data.qpos[self.base_yaw_qadr] = 0.0
-            self.data.ctrl[self.base_yaw_act] = 0.0
-        self.set_base(0.0, 0.0)
+            self.data.qpos[self.base_yaw_qadr] = bw0
+            self.set_base_se2(bx0, by0, bw0)
+        else:
+            self.set_base(bx0, by0)
         self.data.qpos[self.lifter_qadr] = self.torso_work_q
         self.data.qpos[self.waist_qadr] = 0.0
         self.set_torso(self.torso_work_q, 0.0)
@@ -1990,6 +2139,8 @@ class TankDeflashTask:
         self.data.qvel[:] = 0.0
 
         mujoco.mj_forward(self.model, self.data)
+        if self.mit is not None:
+            self.mit.reset()
         self.seam_ref_in_tank = [
             self._seam_offset_in_tank(eq) for eq in range(self.model.neq)
         ]
@@ -2003,7 +2154,7 @@ class TankDeflashTask:
         # Let flexible HDPE flash aprons naturally settle/drape for 0.25 s when starting flat on table
         if not use_chute:
             for _ in range(125):
-                mujoco.mj_step(self.model, self.data)
+                self._physics_step()
         self._filtered_wrench = {
             "L": np.zeros(6, dtype=np.float64),
             "R": np.zeros(6, dtype=np.float64),
@@ -2011,6 +2162,7 @@ class TankDeflashTask:
         self._filtered_tank_fn = {"L": 0.0, "R": 0.0}
         self._tank_contact_fn_sum = 0.0
         self._tank_contact_steps = 0
+        self._prev_qdes_ff = {"L": None, "R": None}
         self.metrics = self._make_empty_metrics()
         self._update_metrics()
         return self.metrics
@@ -2022,6 +2174,23 @@ class TankDeflashTask:
         return {
             "version": 1,
             "gripper_mode": self.gripper_mode,
+            "controller_mode": self.cfg.controller_mode,
+            "mit": self.mit.save() if self.mit else None,
+            "arrival": copy.deepcopy(self.arrival),
+            "action_tick": self.action_tick,
+            "held_action": None if self.held_action is None else self.held_action.copy(),
+            "locked_base": self.locked_base,
+            "initial_base_se2": self.initial_base_se2,
+            "home_q": {arm: q.copy() for arm, q in self.home_q.items()},
+            "ft_tare": self.ft_tare.copy(),
+            "stage_events": copy.deepcopy(self.stage_events),
+            "skill_phase": self.skill_phase,
+            "prev_qdes_ff": copy.deepcopy(self._prev_qdes_ff),
+            "targets": (
+                self.q_target.copy(),
+                self.dq_target.copy(),
+                self.grip_target.copy(),
+            ),
             "mj_data": {
                 "time": float(d.time),
                 "qpos": d.qpos.copy(),
@@ -2035,6 +2204,17 @@ class TankDeflashTask:
                 "mocap_quat": d.mocap_quat.copy(),
                 "qacc_warmstart": d.qacc_warmstart.copy(),
                 "qacc": d.qacc.copy(),
+                "qfrc_bias": d.qfrc_bias.copy(),
+                "sensordata": d.sensordata.copy(),
+                "actuator_force": d.actuator_force.copy(),
+                "xpos": d.xpos.copy(),
+                "xmat": d.xmat.copy(),
+                "xquat": d.xquat.copy(),
+                "site_xpos": d.site_xpos.copy(),
+                "site_xmat": d.site_xmat.copy(),
+                "geom_xpos": d.geom_xpos.copy(),
+                "geom_xmat": d.geom_xmat.copy(),
+                "flexvert_xpos": d.flexvert_xpos.copy(),
             },
             "mj_model": {
                 "geom_friction": m.geom_friction.copy(),
@@ -2134,6 +2314,23 @@ class TankDeflashTask:
 
     def load_state(self, state: dict[str, Any]) -> None:
         """Restore a snapshot created by ``save_state()``."""
+        if state.get("controller_mode", "xml_default") != self.cfg.controller_mode:
+            raise ValueError("Checkpoint requires a different arm controller")
+        if self.mit:
+            self.mit.load(state["mit"])
+        self.arrival = copy.deepcopy(state.get("arrival"))
+        self.action_tick = state.get("action_tick")
+        self.held_action = copy.deepcopy(state.get("held_action"))
+        self.locked_base = state.get("locked_base")
+        self.initial_base_se2 = state.get("initial_base_se2", self.initial_base_se2)
+        self.home_q = {
+            arm: q.copy() for arm, q in state.get("home_q", self.home_q).items()
+        }
+        self.ft_tare[:] = state.get("ft_tare", 0)
+        self.stage_events = copy.deepcopy(state.get("stage_events", []))
+        self.skill_phase = state.get("skill_phase")
+        if "targets" in state:
+            self.q_target[:], self.dq_target[:], self.grip_target[:] = state["targets"]
         if state.get("gripper_mode") != self.gripper_mode:
             raise ValueError(
                 f"Checkpoint gripper_mode '{state.get('gripper_mode')}' does not match "
@@ -2161,6 +2358,26 @@ class TankDeflashTask:
         mujoco.mj_forward(m, d)
         d.qacc_warmstart[:] = d_st["qacc_warmstart"]
         d.qacc[:] = d_st["qacc"]
+        # Restore exact pre-step kinematic caches so callers reading site/flex positions immediately after
+        # load_state() observe bit-identical geometry without 1-substep mj_forward() drift.
+        for kin_key in (
+            "qfrc_bias",
+            "sensordata",
+            "actuator_force",
+            "xpos",
+            "xmat",
+            "xquat",
+            "site_xpos",
+            "site_xmat",
+            "geom_xpos",
+            "geom_xmat",
+            "flexvert_xpos",
+        ):
+            if kin_key in d_st:
+                getattr(d, kin_key)[:] = d_st[kin_key]
+        self._prev_qdes_ff = copy.deepcopy(
+            state.get("prev_qdes_ff", {"L": None, "R": None})
+        )
 
         t_st = state["task"]
         self.rng.bit_generator.state = copy.deepcopy(t_st["rng_state"])
@@ -2246,6 +2463,21 @@ class TankDeflashTask:
         self._base_yaw_max = float(t_st["_base_yaw_max"])
         self._last_press_top_fn = float(t_st["_last_press_top_fn"])
         self.metrics = copy.deepcopy(t_st["metrics"])
+        if not hasattr(self.metrics, "camera_flash_peak_n"):
+            self.metrics.camera_flash_peak_n = {}
+
+    def tank_supported_on_table(self) -> bool:
+        """Require an actual load-bearing tank contact with the work surface."""
+        table = self.model.geom("table_top").id
+        contacts = self.data.contact
+        force = np.zeros(6)
+        for i in np.flatnonzero((contacts.geom1 == table) | (contacts.geom2 == table)):
+            a, b = contacts.geom[i]
+            if (b if a == table else a) in self.tank_geom_ids:
+                mujoco.mj_contactForce(self.model, self.data, int(i), force)
+                if force[0] > 0:
+                    return True
+        return False
 
     def wait_for_tank_slide_down(
         self,
@@ -2270,7 +2502,11 @@ class TankDeflashTask:
             pos = self.data.xpos[self.tank_body]
             lin_vel = self.data.qvel[self.tank_dofadr : self.tank_dofadr + 3]
             spd = float(np.linalg.norm(lin_vel))
-            on_table = pos[1] < chute_join_y - 0.05 and pos[2] < table_z + 0.06
+            on_table = (
+                pos[1] < chute_join_y - 0.05
+                and abs(pos[2] - table_z) < 0.06
+                and self.tank_supported_on_table()
+            )
             if on_table and spd < settle_speed:
                 quiet += 1
                 if quiet >= settle_hold_steps:
@@ -2284,8 +2520,21 @@ class TankDeflashTask:
         byaw0 = self.base_yaw()
         self._base_yaw_min = byaw0
         self._base_yaw_max = byaw0
-        # Reset tabletop tilt tracker after the 56-deg chute descent so max_tank_tilt_deg audits only tabletop handling!
-        self.metrics.max_tank_tilt_deg = 0.0
+        if self.arrival is not None:
+            now = float(self.data.time)
+            if quiet < settle_hold_steps or self.arrival["table_start_s"] is None:
+                self.metrics.first_failures_s.setdefault("unsettled_arrival", now)
+            self.arrival.update(
+                table_peak_tilt_deg=self.metrics.max_tank_tilt_deg,
+                settled_steps=quiet,
+                broken=int(self.metrics.broken),
+                accepted=not self.metrics.broken
+                and not self.metrics.first_failures_s
+                and not self.safety_failures(),
+            )
+            # Handling has its own peak. The arrival peak and all failure
+            # timestamps remain part of the episode safety gate.
+            self.metrics.max_tank_tilt_deg = 0.0
         self._adhesion_active = True
         # If this episode tests cooled-on-workbench handling, solidify the tank on table arrival
         # (matches real factory: tank exits blow-molder hot down the chute, then cools while queued).
@@ -2364,21 +2613,50 @@ class TankDeflashTask:
     def base_yaw(self) -> float:
         return float(self.data.qpos[self.base_yaw_qadr]) if self.has_base_yaw else 0.0
 
+    def z_above_table(self, offset_m: float) -> float:
+        """Convert a table-relative height offset ``offset_m`` into world Z."""
+        return float(self.layout["table_height"]) + float(offset_m)
+
+    def base_for_torso(
+        self, bx: float, by: float, yaw: float
+    ) -> tuple[float, float, float]:
+        """Shift a nominal 95 cm base stance along ``-heading`` to preserve world shoulder XY under crouch."""
+        d_sh = float(self.torso_sh_x_offset)
+        if abs(d_sh) <= 1e-5:
+            return float(bx), float(by), float(yaw)
+        x_lo, x_hi = self.model.jnt_range[self.base_jids[0]]
+        y_lo, y_hi = self.model.jnt_range[self.base_jids[1]]
+        c_y, s_y = float(np.cos(yaw)), float(np.sin(yaw))
+        return (
+            float(np.clip(float(bx) - d_sh * c_y, float(x_lo), float(x_hi))),
+            float(np.clip(float(by) - d_sh * s_y, float(y_lo), float(y_hi))),
+            float(yaw),
+        )
+
     def set_base_se2(self, x: float, y: float, yaw: float) -> None:
         """Command full SE(2) planar mobile-base target when ``base_yaw_joint`` is present."""
+        if self.locked_base is not None:
+            x, y, yaw = self.locked_base
         if not self.has_base_yaw:
             self.set_base(x, y)
             return
-        self.data.ctrl[self.base_act[0]] = float(np.clip(x, -0.45, 1.35))
-        self.data.ctrl[self.base_act[1]] = float(np.clip(y, -1.65, 0.25))
+        x_lo, x_hi = self.model.jnt_range[self.base_jids[0]]
+        y_lo, y_hi = self.model.jnt_range[self.base_jids[1]]
+        self.data.ctrl[self.base_act[0]] = float(np.clip(x, float(x_lo), min(float(x_hi), 1.55)))
+        self.data.ctrl[self.base_act[1]] = float(np.clip(y, max(float(y_lo), -1.80), float(y_hi)))
         self.data.ctrl[self.base_yaw_act] = float(np.clip(yaw, -np.pi, np.pi))
 
     def set_base(self, x: float, y: float) -> None:
+        if self.locked_base is not None:
+            x, y, _ = self.locked_base
+        x_lo, x_hi = self.model.jnt_range[self.base_jids[0]]
+        y_lo, y_hi = self.model.jnt_range[self.base_jids[1]]
         if self.has_base_yaw and (abs(self.base_yaw()) >= 0.25 or y <= -0.60):
-            self.data.ctrl[self.base_act[0]] = float(np.clip(x, -0.45, 1.35))
-            self.data.ctrl[self.base_act[1]] = float(np.clip(y, -1.65, 0.25))
+            self.data.ctrl[self.base_act[0]] = float(np.clip(x, float(x_lo), min(float(x_hi), 1.55)))
+            self.data.ctrl[self.base_act[1]] = float(np.clip(y, max(float(y_lo), -1.80), float(y_hi)))
             return
-        self.data.ctrl[self.base_act[0]] = float(np.clip(x, -0.22, 0.08))
+        x_west_min = max(float(x_lo), -0.22 - max(0.0, float(self.torso_sh_x_offset)))
+        self.data.ctrl[self.base_act[0]] = float(np.clip(x, x_west_min, 0.08))
         y_max = (
             float(self.layout.get("left_conveyor", {}).get("safe_base_y_max", 0.16))
             if "left_conveyor" in self.layout
@@ -2386,14 +2664,151 @@ class TankDeflashTask:
         )
         self.data.ctrl[self.base_act[1]] = float(np.clip(y, -0.38, y_max))
 
-    def set_torso(self, lifter_q3: np.ndarray, waist_yaw: float = 0.0) -> None:
-        q3 = np.asarray(lifter_q3, dtype=np.float64)
+    def lifter_static_gravity_torque(self, lifter_q3: np.ndarray) -> np.ndarray:
+        """Evaluate exact static gravity torque g(q_lifter) on torso pitch joints without mutating ``self.data``."""
+        self._ff_scratch.qpos[:] = self.data.qpos
+        self._ff_scratch.qpos[self.lifter_qadr] = lifter_q3
+        self._ff_scratch.qvel[:] = 0.0
+        mujoco.mj_kinematics(self.model, self._ff_scratch)
+        mujoco.mj_comPos(self.model, self._ff_scratch)
+        mujoco.mj_rne(self.model, self._ff_scratch, 0, self._ff_tau_buf)
+        return self._ff_tau_buf[self.lifter_dofadr].copy()
+
+    def set_torso(
+        self,
+        lifter_q3: np.ndarray,
+        waist_yaw: float = 0.0,
+        *,
+        gravity_ff: bool | None = None,
+    ) -> None:
+        """Command torso pitch and waist targets, applying static gravity FF for crouched stances."""
+        q3 = np.asarray(lifter_q3, dtype=np.float64).copy()
+        is_front_r2s = "front" in str(self.cfg.gripper_mode)
+        use_ff = (abs(float(q3[0])) > 0.65 or is_front_r2s) if gravity_ff is None else bool(gravity_ff)
+        self._torso_target_q = (q3.copy(), float(waist_yaw)) if use_ff else None
+        if use_ff:
+            tau_g = self.lifter_static_gravity_torque(q3)
+            q_cmd = np.clip(
+                q3 + np.clip(tau_g / self._lifter_kp, -0.08, 0.08),
+                self._lifter_ctrl_lo,
+                self._lifter_ctrl_hi,
+            )
+        else:
+            q_cmd = q3
         for k, act in enumerate(self.lifter_act):
-            self.data.ctrl[act] = float(q3[k])
+            self.data.ctrl[act] = float(q_cmd[k])
         self.data.ctrl[self.waist_act] = float(waist_yaw)
+
+    def _physics_step(self) -> None:
+        if self.mit is not None:
+            if self.action_tick is None:
+                self.mit.command(self.q_target, self.dq_target, self.grip_target)
+            else:
+                # Latch the expert's causal command at the policy rate. Gravity
+                # compensation and both transport delays still run on the MIT clock.
+                if self.action_tick % 20 == 0:
+                    from feibian.tank_deflash.real2sim.vla_contract import (
+                        sanitize_and_clip_action,
+                    )
+
+                    previous = (
+                        self.data.qpos[self.mit.b.arm_qadr]
+                        if self.held_action is None
+                        else self.held_action[:14]
+                    )
+                    cmd = self.q_target + (
+                        self.mit.kd
+                        * self.mit.params.vel_ff_scale
+                        * self.dq_target
+                        / self.mit.kp
+                    )
+                    self.held_action = sanitize_and_clip_action(
+                        np.r_[cmd, self.grip_target], previous
+                    ).astype(float)
+                self.mit.command(
+                    self.held_action[:14], np.zeros(14), self.held_action[14:]
+                )
+                self.action_tick += 1
+        if self.substep_observer is not None:
+            self.substep_observer(self)
+        mujoco.mj_step(self.model, self.data)
+
+    def wrist_sensors(self) -> np.ndarray:
+        """Return load on each wrist in its mounted sensor frame, gravity removed."""
+        m, d = self.model, self.data
+        out = np.zeros((2, 6))
+        for i, side in enumerate("LR"):
+            fa, ta = self.ft_force_adr[side], self.ft_torque_adr[side]
+            if min(fa, ta) < 0:
+                if self.mit:
+                    raise ValueError(f"Missing wrist force/torque sensors for {side}")
+                continue
+            out[i, :3] = d.sensordata[fa : fa + 3]
+            out[i, 3:] = d.sensordata[ta : ta + 3]
+            if self.mit:
+                sid = self.ft_site[side]
+                body = m.site_bodyid[sid]
+                rotation = d.site_xmat[sid].reshape(3, 3)
+                # MuJoCo reports parent-on-tool reaction. The hardware reports
+                # tool-on-sensor load. Only the robot's own distal links enter the tare.
+                support = -m.body_subtreemass[body] * m.opt.gravity
+                moment = np.cross(d.subtree_com[body] - d.site_xpos[sid], support)
+                mount = self.mit.sensor_rotation[i]
+                out[i, :3] = mount @ (rotation.T @ support - out[i, :3])
+                out[i, 3:] = mount @ (rotation.T @ moment - out[i, 3:])
+        return out - self.ft_tare
+
+    def tare_wrists(self, duration_s: float = 0.5) -> None:
+        """Collect unloaded samples before the first action of a stationary skill."""
+        self.ft_tare.fill(0)
+        samples = []
+        for _ in range(max(1, round(duration_s / (10 * self.model.opt.timestep)))):
+            self.step(10)
+            samples.append(self.wrist_sensors())
+        self.ft_tare[:] = np.mean(samples, axis=0)
+
+    def mark_stage(self, name: str, phase: int, **fields: Any) -> None:
+        """Timestamp a skill transition without exposing it in policy observations."""
+        self.skill_phase = int(phase)
+        self.stage_events.append(
+            dict(time_s=float(self.data.time), stage=name, **fields)
+        )
+
+    def apply_policy_action(
+        self, action: np.ndarray, substeps: int = 20
+    ) -> EpisodeMetrics:
+        """Hold a sanitized 16D target for one interval under the station controller."""
+        action = np.asarray(action, dtype=np.float64)
+        if action.shape != (16,) or not np.isfinite(action).all() or substeps < 1:
+            raise ValueError(
+                f"Expected a finite 16D action and positive duration, got {action}, {substeps}"
+            )
+        for i, arm in enumerate("LR"):
+            self.set_arm(arm, action[7 * i : 7 * i + 7])
+            self.set_gripper(
+                arm,
+                self.finger_closed
+                + action[14 + i] * (self.finger_open - self.finger_closed),
+                slam_guard=False,
+            )
+        if self.mit:
+            # Keep the normalized float32 command identical through a round trip.
+            self.grip_target[:] = np.clip(action[14:], 0, 1)
+        for offset in range(0, substeps, 10):
+            self.step(min(10, substeps - offset))
+        return self.metrics
+
+    def arm_target(self, side: str) -> np.ndarray:
+        """Return requested angles, independent of actuator units."""
+        return self.q_target.reshape(2, 7)["LR".index(side)].copy()
 
     def set_arm(self, side: str, q: np.ndarray) -> None:
         """Command joint targets with standard robot gravity feedforward (still strictly capped by URDF torque limits)."""
+        i = "LR".index(side)
+        self.q_target.reshape(2, 7)[i] = q
+        self.dq_target.reshape(2, 7)[i] = 0
+        if self.mit:
+            return
         acts = self.arm_act[side]
         kp = np.maximum(self.model.actuator_gainprm[acts, 0], 1.0)
         # Feedforward gravity compensation eliminates ~3 cm static sag without inflating torque limits
@@ -2402,6 +2817,70 @@ class TankDeflashTask:
         for k, act in enumerate(acts):
             lo, hi = self.model.actuator_ctrlrange[act]
             self.data.ctrl[act] = float(np.clip(q_ff[k], lo, hi))
+
+    def reset_arm_ff_history(self, side: str | None = None) -> None:
+        """Clear velocity-feedforward reference history after discrete mode switches or grasp handoffs."""
+        if side is None:
+            self._prev_qdes_ff = {"L": None, "R": None}
+        else:
+            self._prev_qdes_ff[side] = None
+
+    def arm_static_gravity_torque(self, side: str, q_des: np.ndarray) -> np.ndarray:
+        """Evaluate exact static gravity torque g(q_des) for ``side`` without mutating ``self.data``."""
+        self._ff_scratch.qpos[:] = self.data.qpos
+        self._ff_scratch.qpos[self.arm_qadr[side]] = q_des
+        self._ff_scratch.qvel[:] = 0.0
+        mujoco.mj_kinematics(self.model, self._ff_scratch)
+        mujoco.mj_comPos(self.model, self._ff_scratch)
+        mujoco.mj_rne(self.model, self._ff_scratch, 0, self._ff_tau_buf)
+        return self._ff_tau_buf[self.arm_dofadr[side]].copy()
+
+    def command_arm_ff(
+        self,
+        side: str,
+        q_des: np.ndarray,
+        *,
+        dt_s: float = 0.020,
+        qdot_des: np.ndarray | None = None,
+        vel_gain: float = 0.85,
+        use_exact_gravity: bool = True,
+    ) -> np.ndarray:
+        """Command joint targets with exact static gravity + velocity-damping feedforward.
+
+        Inverts MuJoCo ``<position kp dampratio>`` braking ``tau = kp*(ctrl-q) - kd*qdot`` via
+        ``ctrl = q_des + (g(q_des) + vel_gain * kd * qdot_des) / kp``. Callers must invoke
+        ``reset_arm_ff_history(side)`` after any discontinuous jump in ``q_des``.
+        """
+        q_d = np.asarray(q_des, dtype=np.float64).copy()
+        tau_g = (
+            self.arm_static_gravity_torque(side, q_d)
+            if use_exact_gravity
+            else self.data.qfrc_bias[self.arm_dofadr[side]]
+        )
+        if qdot_des is None:
+            prev = self._prev_qdes_ff[side]
+            qdot = (
+                np.zeros(7, dtype=np.float64)
+                if prev is None
+                else np.clip((q_d - prev) / max(dt_s, 1e-3), -2.5, 2.5)
+            )
+        else:
+            qdot = np.clip(np.asarray(qdot_des, dtype=np.float64), -2.5, 2.5)
+        i = "LR".index(side)
+        self.q_target.reshape(2, 7)[i] = q_d
+        self.dq_target.reshape(2, 7)[i] = float(vel_gain) * qdot
+        if self.mit:
+            self._prev_qdes_ff[side] = q_d
+            return q_d
+        dq_ff = (tau_g + float(vel_gain) * self._arm_kd[side] * qdot) / self._arm_kp[side]
+        q_cmd = np.clip(
+            q_d + np.clip(dq_ff, -0.35, 0.35),
+            self._arm_ctrl_lo[side],
+            self._arm_ctrl_hi[side],
+        )
+        self.data.ctrl[self.arm_act[side]] = q_cmd
+        self._prev_qdes_ff[side] = q_d
+        return q_cmd
 
     def set_gripper(
         self, side: str, opening: float, *, slam_guard: bool = True
@@ -2414,8 +2893,12 @@ class TankDeflashTask:
             margin = self.finger_closed - fq
             if float(np.min(margin - fdq * 0.02)) < 0.0005 and cmd > float(np.max(fq)):
                 cmd = min(cmd, self.finger_closed - 0.001)
-        for act in self.finger_act[side]:
-            self.data.ctrl[act] = cmd
+        self.grip_target["LR".index(side)] = (self.finger_closed - cmd) / (
+            self.finger_closed - self.finger_open
+        )
+        if not self.mit:
+            for act in self.finger_act[side]:
+                self.data.ctrl[act] = cmd
 
     def gripper_qpos(self, side: str) -> np.ndarray:
         return self.data.qpos[self.finger_qadr[side]].copy()
@@ -2739,12 +3222,8 @@ class TankDeflashTask:
             g1_arr = con_arr.geom1
             g2_arr = con_arr.geom2
             fl_arr = con_arr.flex
-            is_flex = (fl_arr[:, 0] >= 0) | (fl_arr[:, 1] >= 0)
-            gmask_hand = self._gmask_hand_any
             gmask_rob = self._gmask_robot_all
-            relevant = (is_flex & (gmask_hand[g1_arr] | gmask_hand[g2_arr])) | (
-                (~is_flex) & (gmask_rob[g1_arr] | gmask_rob[g2_arr])
-            )
+            relevant = gmask_rob[g1_arr] | gmask_rob[g2_arr]
             rel_idxs = np.flatnonzero(relevant)
             if rel_idxs.size > 0:
                 pos_arr = con_arr.pos
@@ -2764,12 +3243,25 @@ class TankDeflashTask:
                             side_hit = "R"
                             hg = hand_R
                         else:
+                            # A skirt striking the lifter is a non-hand collision.
+                            mujoco.mj_contactForce(m, d, ci, cforce)
+                            fn = abs(float(cforce[0]))
+                            non_hand_fn += fn
+                            wb_tank_fn += fn
+                            if fn > 3.0:
+                                self.metrics.first_failures_s.setdefault(
+                                    "non_hand", float(d.time)
+                                )
                             continue
                         mujoco.mj_contactForce(m, d, ci, cforce)
                         c0 = float(cforce[0])
                         c1 = float(cforce[1])
                         c2 = float(cforce[2])
                         fn_abs = -c0 if c0 < 0.0 else c0
+                        camera = self._camera_geoms.get(max(a, b))
+                        if camera and fn_abs > 0:
+                            peaks = self.metrics.camera_flash_peak_n
+                            peaks[camera] = max(peaks.get(camera, 0.0), fn_abs)
                         fr = frame_arr[ci]
                         fx = float(fr[0]) * c0 + float(fr[3]) * c1 + float(fr[6]) * c2
                         fy = float(fr[1]) * c0 + float(fr[4]) * c1 + float(fr[7]) * c2
@@ -2811,6 +3303,24 @@ class TankDeflashTask:
                     else:
                         continue
 
+                    if og in robot_all and self.mit:
+                        mujoco.mj_contactForce(m, d, ci, cforce)
+                        if abs(cforce[0]) > 3:
+                            if "self_contact" not in self.metrics.first_failures_s:
+                                self.stage_events.append(
+                                    {
+                                        "time_s": float(d.time),
+                                        "stage": "self_contact",
+                                        "geoms": [
+                                            m.geom(g).name or robot_all[g]
+                                            for g in (a, b)
+                                        ],
+                                        "normal_n": float(abs(cforce[0])),
+                                    }
+                                )
+                            self.metrics.first_failures_s.setdefault(
+                                "self_contact", float(d.time)
+                            )
                     if og in tank_g:
                         mujoco.mj_contactForce(m, d, ci, cforce)
                         fn = abs(float(cforce[0]))
@@ -2884,9 +3394,19 @@ class TankDeflashTask:
         lim_L = self._arm_force_lim["L"]
         lim_R = self._arm_force_lim["R"]
 
+        if self._torso_target_q is not None:
+            q3_tgt, _ = self._torso_target_q
+            tau_g_l = self.data.qfrc_bias[self.lifter_dofadr]
+            q_l_ff = np.clip(
+                q3_tgt + np.clip(tau_g_l / self._lifter_kp, -0.08, 0.08),
+                self._lifter_ctrl_lo,
+                self._lifter_ctrl_hi,
+            )
+            self.data.ctrl[self.lifter_act] = q_l_ff
+
         for _ in range(n):
             self._apply_flash_adhesion_forces(self._last_clamp_map)
-            mujoco.mj_step(self.model, self.data)
+            self._physics_step()
             (
                 wrenches,
                 hand_tfn,
@@ -2900,8 +3420,25 @@ class TankDeflashTask:
                 tilt_deg,
                 clamp_map,
             ) = self._scan_substep_contacts()
+            if self.mit:
+                for key, value in (
+                    ("table", table_fn),
+                    ("metal", mh_fn),
+                    ("non_hand", nh_fn),
+                    ("conveyor", conv_fn),
+                ):
+                    if value > 3:
+                        self.metrics.first_failures_s.setdefault(
+                            key, float(self.data.time)
+                        )
+                if top_hit:
+                    self.metrics.first_failures_s.setdefault(
+                        "soft_top", float(self.data.time)
+                    )
             self._last_clamp_map = clamp_map
             self._update_seam_fracture(clamp_map=clamp_map)
+            if self.post_step_observer is not None:
+                self.post_step_observer(self, hand_tfn)
             self._apply_rear_conveyor_transport()
             acc_L += wrenches["L"]
             acc_R += wrenches["R"]
@@ -2919,8 +3456,26 @@ class TankDeflashTask:
                 wb_table_max = table_fn
             if top_hit:
                 wb_soft_top = True
-            if tilt_deg > wb_tilt_max:
-                wb_tilt_max = tilt_deg
+            # Descent follows the inclined chute. Latch the tabletop audit at
+            # the join or first robot contact, even if the tank later rebounds.
+            if self.arrival is not None and self.arrival["table_start_s"] is None:
+                join = self.layout.get("chute", {}).get("join_y", 0.78)
+                if (
+                    self.data.xpos[self.tank_body, 1] <= join
+                    or tot_fn > 0
+                    or any(load > 0 for _, load in clamp_map.values())
+                ):
+                    self.arrival["table_start_s"] = float(self.data.time)
+                else:
+                    self.arrival["chute_peak_tilt_deg"] = max(
+                        self.arrival["chute_peak_tilt_deg"], tilt_deg
+                    )
+            if self.arrival is None or self.arrival["table_start_s"] is not None:
+                wb_tilt_max = max(wb_tilt_max, tilt_deg)
+                if tilt_deg > self.cfg.max_tank_tilt_limit_deg:
+                    self.metrics.first_failures_s.setdefault(
+                        "tilt", float(self.data.time)
+                    )
             u_l = (
                 float(np.max(np.abs(self.data.actuator_force[acts_L]) / lim_L)) * 100.0
             )
@@ -3004,7 +3559,7 @@ class TankDeflashTask:
         clip_int_mult = float(self.cfg.clip_interior_shield_mult)
 
         # Refresh verified dual-jaw clamping timestamps per flash side BEFORE checking fractures
-        pos_y_clamp_arm: str | None = None
+        pos_y_clamp_arms = []
         if clamp_map is not None:
             for side_name in ("neg_y", "pos_y"):
                 for arm in ("L", "R"):
@@ -3012,7 +3567,7 @@ class TankDeflashTask:
                     if cl and cfn >= 25.0:
                         self._last_clamped_time[side_name] = t_now
                         if side_name == "pos_y":
-                            pos_y_clamp_arm = arm
+                            pos_y_clamp_arms.append(arm)
         else:
             for side_name in ("neg_y", "pos_y"):
                 for arm in ("L", "R"):
@@ -3020,30 +3575,35 @@ class TankDeflashTask:
                     if cl and cfn >= 25.0:
                         self._last_clamped_time[side_name] = t_now
                         if side_name == "pos_y":
-                            pos_y_clamp_arm = arm
+                            pos_y_clamp_arms.append(arm)
 
         # +Y short-flash mid-sheet tear physics: long unsupported span (>0.34 m) under sustained pull tears thin relief neck
         pos_y_eqs = self.seam_eqs.get("pos_y", [])
-        if pos_y_eqs and pos_y_clamp_arm is not None:
+        if pos_y_eqs and pos_y_clamp_arms:
             pos_y_act = [i for i, eq in enumerate(pos_y_eqs) if self.data.eq_active[eq] > 0.5]
             if pos_y_act and len(pos_y_act) < len(pos_y_eqs):
                 adr_py = self.flex_vert_offset["pos_y"]
-                p_tcp_py = self.data.site_xpos[self.tcp_site[pos_y_clamp_arm]]
-                act_pts_py = self.data.flexvert_xpos[adr_py + np.asarray(pos_y_act, dtype=np.int32)]
-                d_tip_py = float(np.min(np.linalg.norm(act_pts_py - p_tcp_py[None, :], axis=1)))
-                if d_tip_py > self._pos_y_max_clamp_span_m:
-                    self._pos_y_max_clamp_span_m = d_tip_py
-                f_pull_py = float(np.linalg.norm(self._filtered_wrench[pos_y_clamp_arm][:3]))
+                act_pts_py = self.data.flexvert_xpos[
+                    adr_py + np.asarray(pos_y_act, dtype=np.int32)
+                ]
                 f_tear_thr = (
                     float(self.cfg.pos_y_sheet_tear_force_cooled_n)
                     if self.episode_thermal_state == "cooled"
                     else float(self.cfg.pos_y_sheet_tear_force_warm_n)
                 )
                 span_ref = max(float(self.cfg.pos_y_sheet_tear_span_m), 0.05)
-                if d_tip_py > span_ref and f_pull_py > f_tear_thr:
-                    self._pos_y_sheet_tear_damage += (
-                        (f_pull_py - f_tear_thr) * (d_tip_py / span_ref) * dt
+                rate = 0.0
+                for arm in pos_y_clamp_arms:
+                    tcp = self.data.site_xpos[self.tcp_site[arm]]
+                    span = float(np.min(np.linalg.norm(act_pts_py - tcp, axis=1)))
+                    self._pos_y_max_clamp_span_m = max(
+                        self._pos_y_max_clamp_span_m, span
                     )
+                    load = float(np.linalg.norm(self._filtered_wrench[arm][:3]))
+                    if span > span_ref:
+                        rate = max(rate, (load - f_tear_thr) * span / span_ref)
+                if rate > 0:
+                    self._pos_y_sheet_tear_damage += rate * dt
                     if self._pos_y_sheet_tear_damage > self._pos_y_sheet_tear_peak_ns:
                         self._pos_y_sheet_tear_peak_ns = self._pos_y_sheet_tear_damage
                     if self._pos_y_sheet_tear_damage >= float(self.cfg.pos_y_sheet_tear_impulse_ns):
@@ -3137,7 +3697,7 @@ class TankDeflashTask:
                                 near_window
                                 or (
                                     self.is_lpg300_latest
-                                    and pos_y_clamp_arm is not None
+                                    and bool(pos_y_clamp_arms)
                                     and zone_i == "pos_y_relief_weak"
                                 )
                             )
@@ -3378,6 +3938,40 @@ class TankDeflashTask:
                 best_dist = dist
                 best_zone = zname
         return True, fn_sum, best_zone
+
+    def safety_failures(self) -> tuple[str, ...]:
+        """Return every breached physical constraint, independent of skill completion."""
+        m, c = self.metrics, self.cfg
+        checks = {
+            "wrist": m.peak_single_arm_force_n > c.single_arm_load_limit_n,
+            "press": m.peak_press_hold_force > c.max_press_force_limit_n,
+            "whole_body": m.whole_body_peak_tank_force_n
+            > c.whole_body_peak_force_limit_n,
+            "rail": self.is_lpg300 and not m.rail_moment_safe,
+            "pressure": not m.tank_dent_safe
+            or m.peak_tank_pressure_kpa > c.max_tank_pressure_kpa,
+            "tilt": max(
+                m.max_tank_tilt_deg, (self.arrival or {}).get("table_peak_tilt_deg", 0.0)
+            ) > c.max_tank_tilt_limit_deg,
+            "metal": m.non_pad_metal_tank_contacts,
+            "non_hand": m.non_hand_tank_contacts,
+            "table": m.robot_table_contacts,
+            "conveyor": m.robot_conveyor_contacts,
+            "soft_top": m.soft_top_hits,
+            "detached_contact": m.detached_flash_tank_contacts,
+            "stop": m.safety_stop,
+            "attachment": m.attachment_active,
+            "ear_neck": m.ear_neck_broken,
+            "premature_ear": m.ear_premature_break,
+            "sheet_torn": m.pos_y_sheet_torn,
+        }
+        if self.locked_base is not None:
+            x, y, yaw = self.locked_base
+            error = self.base_yaw() - yaw
+            checks["base_drift"] = np.linalg.norm(
+                self.data.qpos[self.base_qadr] - [x, y]
+            ) > 0.005 or abs(np.arctan2(np.sin(error), np.cos(error))) > np.deg2rad(1)
+        return tuple(reason for reason, failed in checks.items() if failed)
 
     def _update_metrics(self) -> None:
         self.metrics.broken_neg_y = int(
@@ -3676,28 +4270,9 @@ class TankDeflashTask:
             self.metrics.cycle_time_s <= self.cfg.takt_time_limit_s
         )
 
-        # Strict first-principles hard gates: 75 N single-arm load, <= 50 N / 170 kPa front-edge press, zero scrap/clipping!
-        metal_ok = (not self.has_flexspin) or (
-            self.metrics.non_pad_metal_tank_contacts == 0
-        )
-        rail_ok = (not self.is_lpg300) or self.metrics.rail_moment_safe
-        safety_ok = (
-            self.metrics.non_hand_tank_contacts == 0
-            and metal_ok
-            and rail_ok
-            and self.metrics.robot_conveyor_contacts == 0
-            and self.metrics.robot_table_contacts == 0
-            and self.metrics.soft_top_hits == 0
-            and self.metrics.detached_flash_tank_contacts == 0
-            and self.metrics.max_tank_tilt_deg <= self.cfg.max_tank_tilt_limit_deg
-            and self.metrics.whole_body_peak_tank_force_n
-            <= self.cfg.whole_body_peak_force_limit_n
-            and self.metrics.peak_press_hold_force <= self.cfg.max_press_force_limit_n
-            and self.metrics.peak_single_arm_force_n <= self.cfg.single_arm_load_limit_n
-            and (not self.metrics.safety_stop)
-            and self.metrics.tank_dent_safe
-            and (not self.metrics.attachment_active)
-        )
+        for reason in self.safety_failures():
+            self.metrics.first_failures_s.setdefault(reason, float(self.data.time))
+        safety_ok = not self.metrics.first_failures_s
         need_conv = self.cfg.enable_conveyor and ("left_conveyor" in self.layout)
         if self.cfg.primary_side == "both":
             yaw_to_flipped = abs(

@@ -170,8 +170,8 @@ class StereoLeftStationUndistorter:
     def __init__(
         self,
         calib_json: Path = DEFAULT_STEREO_CALIB_JSON,
-        top_crop_frac: float = 0.35,
-        side_crop_frac: float = 0.08,
+        top_crop_frac: float = 0.28,
+        side_crop_frac: float = 0.298,
     ) -> None:
         self.top_crop_frac = float(top_crop_frac)
         self.side_crop_frac = float(side_crop_frac)

@@ -180,8 +180,8 @@ class StereoLeftUndistorter:
     def from_json(
         cls,
         calib_path: Path = DEFAULT_STEREO_CALIB_PATH,
-        top_crop_frac: float = 0.35,
-        side_crop_frac: float = 0.08,
+        top_crop_frac: float = 0.28,
+        side_crop_frac: float = 0.298,
         alpha: float = 0.0,
         cam_key: str = "camL",
         isotropic: bool = True,
@@ -292,7 +292,12 @@ class RealEpisode:
     cam_h264: dict[str, list[bytes]] | None = None
 
 
-def load_real_episode(path: Path | str, load_video_bytes: bool = False) -> RealEpisode:
+def load_real_episode(
+    path: Path | str,
+    load_video_bytes: bool = False,
+    *,
+    expected_mit_gains: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+) -> RealEpisode:
     """Load one 6214 MCAP episode cleanly with zero ROS 2 dependencies."""
     p = Path(path)
     st_t, st_q, st_dq, st_tau = [], [], [], []
@@ -351,6 +356,13 @@ def load_real_episode(path: Path | str, load_video_bytes: bool = False) -> RealE
                         q[col] = qv
                         dq[col] = dqv
                         tau[col] = tv
+                        if expected_mit_gains is not None:
+                            expected = (expected_mit_gains[0][col], expected_mit_gains[1][col])
+                            if (kpv, kdv) != expected:
+                                raise ValueError(
+                                    f"MIT gain mismatch in {p} at {ht:.6f}s, joint {jid}: "
+                                    f"expected {expected}, got {(kpv, kdv)}"
+                                )
                         if not got_gains:
                             kp_vec[col] = kpv
                             kd_vec[col] = kdv

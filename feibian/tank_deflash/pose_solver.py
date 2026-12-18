@@ -378,7 +378,9 @@ def plan_funnel_stroke(
                 base_x_bounds=(-0.28, -0.02),
                 base_y_bounds=(-0.72, 0.14),
                 stop_axis="yaw_ccw",
-                stop_value=stop_yaw,
+                stop_value=stop_yaw
+                + box.yaw_target_deg
+                - PHASE3_PREIMAGE.yaw_target_deg,
                 reason=f"phase3_ccw(yaw={pose.yaw_deg:.1f},x={pose.x:.3f})",
             )
 
