@@ -1,0 +1,60 @@
+<mujoco model="lpg300_latest_assembly">
+  <compiler angle="radian" meshdir="."/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+  <asset>
+    <mesh name="base_body" file="base_body.obj"/>
+    <mesh name="base_rails" file="base_rails.obj"/>
+    <mesh name="adapter_flange" file="adapter_flange.obj"/>
+    <mesh name="rack_left" file="rack_left.obj"/>
+    <mesh name="rack_right" file="rack_right.obj"/>
+    <mesh name="jaw_left" file="jaw_left.obj"/>
+    <mesh name="jaw_right" file="jaw_right.obj"/>
+    <mesh name="cam_base_part01" file="cam_base_part01.obj"/>
+    <mesh name="cam_ext_120_160" file="cam_ext_120_160.obj"/>
+    <mesh name="d405_body" file="d405_body.obj"/>
+    <mesh name="side_adapter" file="side_adapter.obj"/>
+    <mesh name="side_pad00" file="side_pad00.obj"/>
+  </asset>
+  <worldbody>
+    <light pos="0.4 0.3 0.5" dir="-0.5 -0.4 -0.8" diffuse="0.9 0.9 0.9"/>
+    <light pos="-0.4 -0.3 -0.4" dir="0.5 0.4 0.6" diffuse="0.45 0.45 0.45"/>
+    <!-- Wrist flange frame: Z=0 at rear face of 转接法兰-2件, +Z distal, +X dorsal cam side, +Y jaw opening / side pad -->
+    <body name="gripper_base" pos="0 0 0">
+      <geom type="mesh" mesh="base_body" rgba="0.74 0.76 0.79 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="base_rails" rgba="0.45 0.48 0.52 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="adapter_flange" rgba="0.82 0.72 0.36 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="cam_base_part01" rgba="0.68 0.70 0.73 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="cam_ext_120_160" rgba="0.18 0.19 0.21 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="d405_body" rgba="0.76 0.78 0.81 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="side_adapter" rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0"/>
+      <geom type="mesh" mesh="side_pad00" rgba="0.90 0.92 0.94 0.88" contype="0" conaffinity="0"/>
+      <site name="tcp_site" pos="-0.035 0.0 0.21025" size="0.004" rgba="0.1 0.9 0.2 0.8"/>
+      <site name="side_pad_site" pos="0.0 -0.08 0.1169" size="0.004" rgba="0.9 0.2 0.2 0.8"/>
+      <!-- RealSense D405 face-down (-X_f = -Z_s), exact 640x480 VFOV=62.8 deg -->
+      <camera name="d405_wrist_cam" pos="0.074 0.0 0.18" xyaxes="0 1 0 0 0 1" fovy="62.8"/>
+
+      <body name="jaw_left_body" pos="0 0 0">
+        <!-- Closed reference q=0; moves along -Y_f (-X_s) to open (q = -0.021926 m) -->
+        <joint name="jaw_left_slide" type="slide" axis="0 1 0" range="-0.021926 0.0005"/>
+        <geom type="mesh" mesh="rack_left" rgba="0.55 0.58 0.62 1" contype="0" conaffinity="0"/>
+        <geom type="mesh" mesh="jaw_left" rgba="0.85 0.87 0.90 1" contype="0" conaffinity="0"/>
+      </body>
+
+      <body name="jaw_right_body" pos="0 0 0">
+        <!-- Closed reference q=0; moves along +Y_f (+X_s) to open (q = -0.021926 m) -->
+        <joint name="jaw_right_slide" type="slide" axis="0 -1 0" range="-0.021926 0.0005"/>
+        <geom type="mesh" mesh="rack_right" rgba="0.55 0.58 0.62 1" contype="0" conaffinity="0"/>
+        <geom type="mesh" mesh="jaw_right" rgba="0.85 0.87 0.90 1" contype="0" conaffinity="0"/>
+      </body>
+    </body>
+
+    <!-- Preview cameras -->
+    <camera name="iso_cam" pos="0.20 -0.26 0.30" xyaxes="0.8 0.6 0 -0.25 0.35 0.90" fovy="45"/>
+    <camera name="side_cam" pos="0.01 -0.36 0.12" xyaxes="0 0 1 -1 0 0" fovy="45"/>
+    <camera name="top_cam" pos="0.34 -0.02 0.12" xyaxes="0 1 0 0 0 1" fovy="45"/>
+  </worldbody>
+  <actuator>
+    <position name="jaw_left_act" joint="jaw_left_slide" kp="15000" forcerange="-300 300" ctrlrange="-0.021926 0.0005"/>
+    <position name="jaw_right_act" joint="jaw_right_slide" kp="15000" forcerange="-300 300" ctrlrange="-0.021926 0.0005"/>
+  </actuator>
+</mujoco>

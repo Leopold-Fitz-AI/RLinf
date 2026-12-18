@@ -1,0 +1,305 @@
+{
+  "design_name": "Cruzr S2 #6214 LPG-300-60 Fixed 24-deg C2b D405 Wrist Camera Brackets",
+  "baseline_bracket_mass_g": 259.0,
+  "symmetry": "100% left-right symmetric across X_s = 0 (L and R arms share identical part)",
+  "c2b_optical_extrinsics": {
+    "pitch_deg": 24.0,
+    "fov_deg_h_v": [
+      78.6,
+      62.82
+    ],
+    "d405_lens_step_mm": [
+      0.0,
+      44.0,
+      115.0
+    ],
+    "d405_back_step_mm": [
+      0.0,
+      34.6451,
+      136.0115
+    ],
+    "d405_optical_axis_step": [
+      0.0,
+      0.406737,
+      -0.913545
+    ],
+    "d405_optical_axis_flange": [
+      -0.913545,
+      0.0,
+      0.406737
+    ],
+    "d405_lens_flange_m": [
+      0.115,
+      0.0,
+      0.156
+    ],
+    "d405_pos_in_pgc_base_m": [
+      0.115,
+      0.0,
+      0.175
+    ],
+    "sixforce_pgc_z_offset_m": 0.019,
+    "d405_camera_xyaxes_mujoco": [
+      0.0,
+      1.0,
+      0.0,
+      0.406737,
+      0.0,
+      0.913545
+    ]
+  },
+  "d405_c2b_interference_audit_cm3": {
+    "d405_vs_flange": 0.0,
+    "d405_vs_barrel": 0.0,
+    "d405_vs_housing": 0.0,
+    "d405_vs_jaw_left_open": 0.0,
+    "d405_vs_jaw_right_open": 0.0,
+    "d405_vs_jaw_left_closed": 0.0,
+    "d405_vs_jaw_right_closed": 0.0,
+    "d405_vs_side_adapter": 0.0,
+    "d405_vs_pad00": 0.0
+  },
+  "specs": {
+    "C2b_PACF_3DPrint": {
+      "name": "C2b_PACF_3DPrint",
+      "material": "PA-CF",
+      "density_g_cm3": 1.25,
+      "youngs_modulus_gpa": 6.5,
+      "base_thickness_mm": 5.0,
+      "saddle_thickness_mm": 5.0,
+      "web_thickness_mm": 4.5,
+      "pocket_fillet_mm": 3.0,
+      "include_cnc_lightening_pockets": false,
+      "include_ziptie_slots": true,
+      "step_filename": "D405_C2b_24deg_PACF_3DPrint.step",
+      "stl_filename": "D405_C2b_24deg_PACF_3DPrint.stl",
+      "obj_filename": "cam_bracket_c2b_pacf.obj"
+    },
+    "C2b_Al6061_CNC": {
+      "name": "C2b_Al6061_CNC",
+      "material": "6061-T6",
+      "density_g_cm3": 2.7,
+      "youngs_modulus_gpa": 69.0,
+      "base_thickness_mm": 5.0,
+      "saddle_thickness_mm": 4.5,
+      "web_thickness_mm": 3.5,
+      "pocket_fillet_mm": 3.5,
+      "include_cnc_lightening_pockets": true,
+      "include_ziptie_slots": true,
+      "step_filename": "D405_C2b_24deg_Al6061_CNC.step",
+      "stl_filename": "D405_C2b_24deg_Al6061_CNC.stl",
+      "obj_filename": "cam_bracket_c2b_al6061.obj"
+    }
+  },
+  "audits": {
+    "C2b_PACF_3DPrint": {
+      "spec_name": "C2b_PACF_3DPrint",
+      "material": "PA-CF",
+      "volume_cm3": 62.581,
+      "mass_g": 78.23,
+      "com_step_mm": [
+        -0.0,
+        -38.632,
+        87.14
+      ],
+      "com_flange_m": [
+        0.08714,
+        -0.0,
+        0.073368
+      ],
+      "bbox_step_min_mm": [
+        -23.5,
+        -112.0,
+        37.999
+      ],
+      "bbox_step_max_mm": [
+        23.5,
+        54.743,
+        149.527
+      ],
+      "x_symmetry_error_mm": 0.0,
+      "delta_mass_vs_baseline_g": -180.77,
+      "wrist_torque_contribution_nm": 0.0874,
+      "analytical_deflection_5g_mm": 0.0301,
+      "analytical_f1_hz": 203.0,
+      "interference_cm3": {
+        "flange": 0.0,
+        "barrel": 0.0,
+        "housing": 0.0,
+        "jaw_left_open": 0.0,
+        "jaw_left_closed": 0.0,
+        "jaw_right_open": 0.0,
+        "jaw_right_closed": 0.0,
+        "rack_left_open": 0.0,
+        "rack_left_closed": 0.0,
+        "rack_right_open": 0.0,
+        "rack_right_closed": 0.0,
+        "side_adapter": 0.0,
+        "pad00": 0.0,
+        "d405_body": 0.0
+      },
+      "wrench_clearance_cm3": {
+        "flange_m3_x-15_y-106": 0.0,
+        "flange_m3_x-15_y-96": 0.0,
+        "flange_m3_x+0_y-106": 0.0,
+        "flange_m3_x+0_y-96": 0.0,
+        "flange_m3_x+15_y-106": 0.0,
+        "flange_m3_x+15_y-96": 0.0,
+        "d405_m3_u-10": 0.0,
+        "d405_m3_u+10": 0.0
+      },
+      "fov_frustum_interference_cm3": 0.0,
+      "roundtrip_flange_6xm3_max_err_mm": 0.0,
+      "roundtrip_d405_2xm3_max_err_mm": 0.0,
+      "roundtrip_hole_errors_mm": {
+        "flange_m3_x-15_y-106": 0.0,
+        "flange_m3_x-15_y-96": 0.0,
+        "flange_m3_x+0_y-106": 0.0,
+        "flange_m3_x+0_y-96": 0.0,
+        "flange_m3_x+15_y-106": 0.0,
+        "flange_m3_x+15_y-96": 0.0,
+        "d405_m3_u-10": 0.0,
+        "d405_m3_u+10": 0.0
+      }
+    },
+    "C2b_Al6061_CNC": {
+      "spec_name": "C2b_Al6061_CNC",
+      "material": "6061-T6",
+      "volume_cm3": 39.736,
+      "mass_g": 107.29,
+      "com_step_mm": [
+        0.0,
+        -35.998,
+        87.313
+      ],
+      "com_flange_m": [
+        0.087313,
+        0.0,
+        0.076002
+      ],
+      "bbox_step_min_mm": [
+        -22.501,
+        -112.0,
+        37.999
+      ],
+      "bbox_step_max_mm": [
+        22.501,
+        54.743,
+        149.071
+      ],
+      "x_symmetry_error_mm": 0.0,
+      "delta_mass_vs_baseline_g": -151.71,
+      "wrist_torque_contribution_nm": 0.1218,
+      "analytical_deflection_5g_mm": 0.0046,
+      "analytical_f1_hz": 522.2,
+      "interference_cm3": {
+        "flange": 0.0,
+        "barrel": 0.0,
+        "housing": 0.0,
+        "jaw_left_open": 0.0,
+        "jaw_left_closed": 0.0,
+        "jaw_right_open": 0.0,
+        "jaw_right_closed": 0.0,
+        "rack_left_open": 0.0,
+        "rack_left_closed": 0.0,
+        "rack_right_open": 0.0,
+        "rack_right_closed": 0.0,
+        "side_adapter": 0.0,
+        "pad00": 0.0,
+        "d405_body": 0.0
+      },
+      "wrench_clearance_cm3": {
+        "flange_m3_x-15_y-106": 0.0,
+        "flange_m3_x-15_y-96": 0.0,
+        "flange_m3_x+0_y-106": 0.0,
+        "flange_m3_x+0_y-96": 0.0,
+        "flange_m3_x+15_y-106": 0.0,
+        "flange_m3_x+15_y-96": 0.0,
+        "d405_m3_u-10": 0.0,
+        "d405_m3_u+10": 0.0
+      },
+      "fov_frustum_interference_cm3": 0.0,
+      "roundtrip_flange_6xm3_max_err_mm": 0.0,
+      "roundtrip_d405_2xm3_max_err_mm": 0.0,
+      "roundtrip_hole_errors_mm": {
+        "flange_m3_x-15_y-106": 0.0,
+        "flange_m3_x-15_y-96": 0.0,
+        "flange_m3_x+0_y-106": 0.0,
+        "flange_m3_x+0_y-96": 0.0,
+        "flange_m3_x+15_y-106": 0.0,
+        "flange_m3_x+15_y-96": 0.0,
+        "d405_m3_u-10": 0.0,
+        "d405_m3_u+10": 0.0
+      }
+    }
+  },
+  "full_gripper_payload_summaries": {
+    "C2b_PACF_3DPrint": {
+      "total_gripper_mass_kg": 1.6932,
+      "delta_vs_baseline_gripper_kg": -0.1808,
+      "com_in_wrist_flange_frame_m": [
+        0.004649,
+        -0.001723,
+        0.102565
+      ],
+      "com_in_step_frame_mm": [
+        -1.72,
+        -9.43,
+        4.65
+      ]
+    },
+    "C2b_Al6061_CNC": {
+      "total_gripper_mass_kg": 1.7223,
+      "delta_vs_baseline_gripper_kg": -0.1517,
+      "com_in_wrist_flange_frame_m": [
+        0.006053,
+        -0.001694,
+        0.102236
+      ],
+      "com_in_step_frame_mm": [
+        -1.69,
+        -9.76,
+        6.05
+      ]
+    }
+  },
+  "exports": {
+    "variants": {
+      "C2b_PACF_3DPrint": {
+        "standalone_step": "feibian/夹爪/assembled/c2b_bracket/D405_C2b_24deg_PACF_3DPrint.step",
+        "standalone_stl": "feibian/夹爪/assembled/c2b_bracket/D405_C2b_24deg_PACF_3DPrint.stl",
+        "mujoco_obj": "feibian/夹爪/assembled/c2b_bracket/mujoco/cam_bracket_c2b_pacf.obj",
+        "assembly_full_open_step": "feibian/夹爪/assembled/c2b_bracket/LPG-300-60_C2b_PACF_满开.step",
+        "assembly_closed_step": "feibian/夹爪/assembled/c2b_bracket/LPG-300-60_C2b_PACF_闭合.step",
+        "roundtrip_leaf_counts": {
+          "open": 11,
+          "closed": 11
+        }
+      },
+      "C2b_Al6061_CNC": {
+        "standalone_step": "feibian/夹爪/assembled/c2b_bracket/D405_C2b_24deg_Al6061_CNC.step",
+        "standalone_stl": "feibian/夹爪/assembled/c2b_bracket/D405_C2b_24deg_Al6061_CNC.stl",
+        "mujoco_obj": "feibian/夹爪/assembled/c2b_bracket/mujoco/cam_bracket_c2b_al6061.obj",
+        "assembly_full_open_step": "feibian/夹爪/assembled/c2b_bracket/LPG-300-60_C2b_Al6061_满开.step",
+        "assembly_closed_step": "feibian/夹爪/assembled/c2b_bracket/LPG-300-60_C2b_Al6061_闭合.step",
+        "roundtrip_leaf_counts": {
+          "open": 11,
+          "closed": 11
+        }
+      }
+    },
+    "d405_body_c2b_obj": "feibian/夹爪/assembled/c2b_bracket/mujoco/d405_body_c2b.obj",
+    "mujoco_mesh_faces": {
+      "d405_body_c2b.obj": 156,
+      "cam_bracket_c2b_pacf.obj": 1724,
+      "cam_bracket_c2b_al6061.obj": 2412
+    },
+    "engineering_preview_png": "feibian/夹爪/assembled/c2b_bracket/c2b_bracket_engineering_preview.png"
+  },
+  "fastener_notes": {
+    "flange_interface": "6x M3x12 SHCS + DIN 125 washer into adapter flange Z_s=+38.0 mm tapped holes",
+    "d405_interface_pacf": "2x M3x10 SHCS through 5.0 mm saddle -> 5.0 mm thread engagement (Intel max 5.5 mm)",
+    "d405_interface_al6061": "2x M3x10 SHCS + 0.5 mm DIN 125 washer through 4.5 mm saddle -> 5.0 mm engagement (Intel max 5.5 mm)",
+    "cable_management": "38.0 mm unobstructed inner channel for rear USB-C exit + recessed cross-bridge with dual 3x7 mm zip-tie slots"
+  }
+}

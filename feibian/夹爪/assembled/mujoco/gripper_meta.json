@@ -1,0 +1,131 @@
+{
+  "assembly_name": "LPG-300-60 Latest Hardware Assembly (1:1 Max-Extended Face-Down D405 + Side Pad00)",
+  "coordinate_frames": {
+    "step_native_mm": "+Y distal, +X jaw opening, -X side pad, +Z dorsal cam bracket, -Z hook bend & D405 optical axis",
+    "wrist_flange_m": "Origin at rear mating face of 转接法兰-2件 (Y_s=-112 mm); x_f=+z_s, y_f=+x_s, z_f=y_s+112 mm"
+  },
+  "step_exports": {
+    "full_open": "feibian/夹爪/assembled/LPG-300-60_完整装配_满开.step",
+    "closed": "feibian/夹爪/assembled/LPG-300-60_完整装配_闭合.step",
+    "roundtrip_leaf_counts": {
+      "open": 12,
+      "closed": 12
+    }
+  },
+  "key_dimensions_mm": {
+    "total_length_from_flange_rear": 226.0,
+    "jaw_seat_y_step": 19.0,
+    "jaw_open_to_closed_half_stroke": 21.926,
+    "cam_shelf_top_z_step": 103.0,
+    "d405_center_y_step": 68.0,
+    "d405_lens_z_step": 74.0,
+    "side_pad_outer_x_step": -80.0,
+    "side_pad_clearance_jaw_open_mm": 34.5,
+    "side_pad_clearance_jaw_closed_mm": 58.0
+  },
+  "flange_frame_sites_and_extrinsics": {
+    "tcp_pos_m": [
+      -0.035,
+      0.0,
+      0.21025
+    ],
+    "side_pad_pos_m": [
+      0.0,
+      -0.08,
+      0.1169
+    ],
+    "side_pad_normal": [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    "d405_lens_pos_m": [
+      0.074,
+      0.0,
+      0.18
+    ],
+    "d405_optical_axis_flange": [
+      -1.0,
+      0.0,
+      0.0
+    ],
+    "d405_camera_xyaxes_mujoco": [
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "d405_dist_to_clamp_center_mm": 113.12,
+    "d405_dist_to_hook_tip_mm": 154.55
+  },
+  "payload_estimation_for_robot_controller": {
+    "total_mass_kg": 1.874,
+    "com_in_wrist_flange_frame_m": [
+      0.0086,
+      -0.001557,
+      0.097058
+    ],
+    "com_in_step_frame_mm": [
+      -1.56,
+      -14.94,
+      8.6
+    ],
+    "breakdown_kg": {
+      "lpg300_base_without_flange": 0.92,
+      "adapter_flange_6061": 0.1664,
+      "rack_and_blocks_left": 0.055,
+      "rack_and_blocks_right": 0.055,
+      "curved_jaw_left_7075": 0.1558,
+      "curved_jaw_right_7075": 0.1558,
+      "cam_base_part01_ss304_est": 0.2049,
+      "cam_ext_120_160_pacf_est": 0.0541,
+      "realsense_d405": 0.06,
+      "side_adapter_pacf_est": 0.0245,
+      "side_sponge_pad00_est": 0.0225
+    },
+    "note": "Assumes Part01=304SS (current sheet-metal bracket), Cam120-160=PA-CF 3D print; if Cam120-160 is switched to 6061 Al, add +0.063 kg."
+  },
+  "interference_audit_cm3": {
+    "flange_vs_barrel": 0.0,
+    "flange_vs_housing": 0.0,
+    "jaw_left_open_vs_housing": 0.0,
+    "jaw_left_open_vs_rack_left": 0.0,
+    "jaw_right_open_vs_housing": 0.0,
+    "jaw_right_open_vs_rack_right": 0.0,
+    "jaw_left_closed_vs_jaw_right_closed": 0.0,
+    "jaw_left_closed_vs_housing": 0.0,
+    "jaw_right_closed_vs_housing": 0.0,
+    "part01_vs_flange": 0.0,
+    "part01_vs_barrel": 0.0,
+    "cam160_vs_part01": 0.0,
+    "cam160_vs_housing": 0.0,
+    "cam160_vs_jaw_left_open": 0.0,
+    "cam160_vs_jaw_right_open": 0.0,
+    "d405_vs_cam160": 0.0,
+    "d405_vs_housing": 0.0,
+    "d405_vs_jaw_left_open": 0.0,
+    "d405_vs_jaw_right_open": 0.0,
+    "side_adapter_vs_housing": 0.0,
+    "pad00_vs_side_adapter": 0.0,
+    "pad00_vs_jaw_left_open": 0.0
+  },
+  "mujoco_assets": {
+    "model_xml": "feibian/夹爪/assembled/mujoco/model.xml",
+    "mesh_faces": {
+      "base_body.obj": 91498,
+      "base_rails.obj": 5174,
+      "adapter_flange.obj": 4892,
+      "rack_left.obj": 6556,
+      "rack_right.obj": 6556,
+      "jaw_left.obj": 2920,
+      "jaw_right.obj": 2922,
+      "cam_base_part01.obj": 1216,
+      "cam_ext_120_160.obj": 900,
+      "d405_body.obj": 156,
+      "side_adapter.obj": 492,
+      "side_pad00.obj": 388
+    }
+  }
+}

@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import json
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -19,19 +19,72 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from feibian.tank_deflash.real2sim.line2_cross_gain_audit import (
-    CALIB_JSON,
     DATA_ROOT,
     PRIMARY_LINE2_DIRS,
     discover_deduplicated_line2_mcaps,
 )
-from feibian.tank_deflash.real2sim.mcap_loader import ARM_IDS, load_real_episode
-from feibian.tank_deflash.real2sim.mit_controller import DEFAULT_SCENE_XML
+from feibian.tank_deflash.real2sim.mcap_loader import (
+    ARM_IDS,
+    REAL_JOINT_NAMES,
+    load_real_episode,
+)
+from feibian.tank_deflash.real2sim.mit_controller import (
+    DEFAULT_ROBOT_XML,
+    DEFAULT_SCENE_XML,
+)
 
 PRIORS_JSON = Path(__file__).resolve().parent / "calib" / "line2_factory_priors.json"
 DEFAULT_CHART_PATH = (
     Path.home()
     / ".gemini/antigravity/brain/b5003d4d-208c-4855-a533-492e503a6bed/line2_factory_priors_summary.png"
 )
+
+_WORKER_KIN: dict[str, Any] = {}
+
+
+def _get_worker_kinematics() -> tuple[mujoco.MjModel, mujoco.MjData, list[int], dict[str, int]]:
+    if "model" not in _WORKER_KIN:
+        model = mujoco.MjModel.from_xml_path(str(DEFAULT_ROBOT_XML))
+        data = mujoco.MjData(model)
+        qadr = [
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+            for n in REAL_JOINT_NAMES
+        ]
+        sids = {s: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"{s}_ft_site") for s in ("L", "R")}
+        _WORKER_KIN.update(model=model, data=data, qadr=qadr, sids=sids)
+    return _WORKER_KIN["model"], _WORKER_KIN["data"], _WORKER_KIN["qadr"], _WORKER_KIN["sids"]
+
+
+def _strip_tool_gravity_sensor_frame(
+    ft_t: np.ndarray,
+    ft_f3: np.ndarray,
+    state_t: np.ndarray,
+    state_q: np.ndarray,
+    side: str,
+    ft_calib: dict[str, Any],
+) -> np.ndarray:
+    """Subtract orientation-dependent tool gravity in sensor frame using 6214 mount frame R_sensor_from_mjsite."""
+    model, data, qadr, sids = _get_worker_kinematics()
+    side_cfg = ft_calib[side]
+    r_sm = np.asarray(side_cfg["R_sensor_from_mjsite"], dtype=np.float64)
+    # Use left-hand rigid mass (2.27 kg) across both hands for cross-robot Line-2 cleaning to avoid 6214 R gain bias
+    m_tool = float(ft_calib.get("L", side_cfg)["m_tool_kg"])
+    g_world = np.array([0.0, 0.0, -9.81], dtype=np.float64)
+
+    n_st = len(state_t)
+    g_sensor_st = np.empty((n_st, 3), dtype=np.float64)
+    sid = sids[side]
+    for i in range(n_st):
+        data.qpos[:] = 0.0
+        qi = state_q[i]
+        for k, adr in enumerate(qadr):
+            data.qpos[adr] = float(qi[k])
+        mujoco.mj_kinematics(model, data)
+        r_ws = data.site_xmat[sid].reshape(3, 3)
+        g_sensor_st[i] = m_tool * (r_sm @ (r_ws.T @ g_world))
+
+    g_sensor_ft = np.column_stack([np.interp(ft_t, state_t, g_sensor_st[:, k]) for k in range(3)])
+    return ft_f3 - g_sensor_ft
 
 
 def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dict[str, Any]:
@@ -46,13 +99,18 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
             "duration_s": float(ep.duration_s),
         }
 
-    # Baseline-subtracted force (or gravity-compensated when 6214 static F/T calib is supplied)
+    # Baseline-subtracted force (stripping orientation-dependent tool gravity when 6214 F/T calib is supplied)
+    f_l = ep.ft_wrench["L"][:, :3]
+    f_r = ep.ft_wrench["R"][:, :3]
+    if ft_calib is not None:
+        f_l = _strip_tool_gravity_sensor_frame(ep.ft_t["L"], f_l, ep.state_t, ep.state_q, "L", ft_calib)
+        f_r = _strip_tool_gravity_sensor_frame(ep.ft_t["R"], f_r, ep.state_t, ep.state_q, "R", ft_calib)
     n_tl = max(1, int(np.sum(ep.ft_t["L"] < 0.5)))
     n_tr = max(1, int(np.sum(ep.ft_t["R"] < 0.5)))
-    fl0 = np.median(ep.ft_wrench["L"][:n_tl, :3], axis=0)
-    fr0 = np.median(ep.ft_wrench["R"][:n_tr, :3], axis=0)
-    dfl = np.linalg.norm(ep.ft_wrench["L"][:, :3] - fl0, axis=1)
-    dfr = np.linalg.norm(ep.ft_wrench["R"][:, :3] - fr0, axis=1)
+    fl0 = np.median(f_l[:n_tl], axis=0)
+    fr0 = np.median(f_r[:n_tr], axis=0)
+    dfl = np.linalg.norm(f_l - fl0, axis=1)
+    dfr = np.linalg.norm(f_r - fr0, axis=1)
 
     dt_l = float(np.median(np.diff(ep.ft_t["L"])))
     dt_r = float(np.median(np.diff(ep.ft_t["R"])))

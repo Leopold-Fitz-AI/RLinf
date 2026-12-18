@@ -69,7 +69,6 @@ def audit_g426_cad_vs_sim(
     scale_ratios = ext_sim_sorted / np.maximum(1e-9, ext_cad_sorted)
 
     # Align both meshes to principal axes (centered at bbox center) and compute nearest-surface RMS
-    rng = np.random.default_rng(42)
     pts_sim, _ = trimesh.sample.sample_surface(m_sim, n_samples, seed=42)
     pts_cad, _ = trimesh.sample.sample_surface(m_cad, n_samples, seed=43)
     pts_sim = pts_sim - pts_sim.mean(axis=0)
@@ -155,7 +154,7 @@ def solve_ft_gravity_and_frame(
     sv = np.linalg.svd(g_centered, compute_uv=False)
     cond_g = float(sv[0] / max(1e-9, sv[-1]))
 
-    # Step 1: Linear fit F_meas = M_g @ g_site + f_bias -> project M_g onto m * SO(3)
+    # Step 1: Linear fit F_meas = M_raw @ g_site + f_bias -> project M_raw onto m * SO(3)
     A = np.zeros((3 * len(q_20_poses), 12), dtype=np.float64)
     Y = ft_wrench_6[:, :3].reshape(-1)
     for i, gs in enumerate(g_sites):
@@ -165,6 +164,8 @@ def solve_ft_gravity_and_frame(
     theta, *_ = np.linalg.lstsq(A, Y, rcond=None)
     M_raw = theta[:9].reshape(3, 3)
     f_bias = theta[9:12]
+    f_pred_aff = (g_sites @ M_raw.T) + f_bias[None, :]
+    f_res_aff = np.linalg.norm(ft_wrench_6[:, :3] - f_pred_aff, axis=1)
 
     U, S, Vt = np.linalg.svd(M_raw)
     R_init = U @ Vt
@@ -215,8 +216,13 @@ def solve_ft_gravity_and_frame(
         "f_bias_N": [round(float(x), 3) for x in f_bias_opt],
         "t_bias_Nm": [round(float(x), 4) for x in t_bias],
         "R_sensor_from_mjsite": [[round(float(v), 5) for v in row] for row in R_s_from_mj],
+        "M_grav_kg": [[round(float(v), 5) for v in row] for row in M_raw],
+        "M_grav_singular_values_kg": [round(float(v), 4) for v in S],
+        "f_bias_affine_N": [round(float(x), 3) for x in f_bias],
         "force_res_p50_N": round(float(np.median(f_res_n)), 3),
         "force_res_max_N": round(float(np.max(f_res_n)), 3),
+        "affine_res_p50_N": round(float(np.median(f_res_aff)), 3),
+        "affine_res_max_N": round(float(np.max(f_res_aff)), 3),
         "torque_res_p50_Nm": round(float(np.median(t_res_nm)), 4),
     }
 
@@ -230,8 +236,8 @@ def solve_table_friction(
 ) -> dict[str, float]:
     """Identify static (slip onset) and kinetic (steady slide) table friction from a bare-tank push."""
     f_tan = np.linalg.norm(ft_world_xyz[:, :2], axis=1)
-    # Effective normal load includes gravity plus any downward push (-Fz)
-    f_norm = np.maximum(1.0, tank_mass_kg * g_mag - ft_world_xyz[:, 2])
+    # ft_world_xyz is the reaction force exerted by the tank ON the gripper (+Fz = downward push onto tank).
+    f_norm = np.maximum(1.0, tank_mass_kg * g_mag + ft_world_xyz[:, 2])
     disp = np.linalg.norm(tank_disp_xy_m - tank_disp_xy_m[0], axis=1)
 
     slip_idxs = np.where(disp >= slip_thresh_m)[0]

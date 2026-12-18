@@ -1,0 +1,82 @@
+{
+  "design_name": "LPG-300-60 90-deg Truncated Micro-Pyramid Staggered Jaws (Drop-in Replacement for 最新夹爪-指头.stp)",
+  "source_cad": "feibian/夹爪/最新夹爪-指头.stp",
+  "exports": {
+    "paired_dropin_step": "feibian/夹爪/齿形优化_90度截顶微金字塔/最新夹爪-指头_90度截顶微金字塔_左右配对.step",
+    "left_single_step": "feibian/夹爪/齿形优化_90度截顶微金字塔/最新夹爪-左指_90度截顶微金字塔_相位0.step",
+    "right_single_step": "feibian/夹爪/齿形优化_90度截顶微金字塔/最新夹爪-右指_90度截顶微金字塔_错位1.5mm.step"
+  },
+  "tooth_spec_mm": {
+    "pattern": "90-degree truncated square micro-pyramids (machinable with standard 90-deg chamfer/V-mill)",
+    "pitch_y_z_mm": 3.0,
+    "depth_h_mm": 1.3,
+    "crest_flat_mm": [
+      0.4,
+      0.4
+    ],
+    "included_flank_angle_deg": 90.0,
+    "perimeter_transition_fillet_mm": 1.5,
+    "left_right_stagger_mm": [
+      1.5,
+      1.5
+    ],
+    "surface_finish_recommendation": "7075-T6 fine bead blast + hard anodize (Type III)"
+  },
+  "geometry_audit": {
+    "left_brep_valid": true,
+    "right_brep_valid": true,
+    "left_solids": 1,
+    "right_solids": 1,
+    "left_faces": 1195,
+    "right_faces": 1144,
+    "left_bbox_lpg_mm": [
+      -44.0,
+      19.0,
+      -73.549,
+      -16.0,
+      114.0,
+      30.0
+    ],
+    "right_bbox_lpg_mm": [
+      16.0,
+      19.0,
+      -73.549,
+      44.0,
+      114.0,
+      15.0
+    ],
+    "baseline_left_bbox_lpg_mm": [
+      -44.0,
+      19.0,
+      -73.549,
+      -16.0,
+      114.0,
+      30.0
+    ],
+    "mounting_holes_drift_mm": 0.0,
+    "left_crest_count": 181,
+    "left_crest_total_flat_area_mm2": 28.96,
+    "right_crest_count": 171,
+    "right_crest_total_flat_area_mm2": 27.26
+  },
+  "mass_7075_t6_g": {
+    "baseline_one_jaw_g": 155.79,
+    "opt_left_jaw_g": 165.57,
+    "opt_right_jaw_g": 165.61,
+    "opt_pair_g": 331.18,
+    "delta_pair_vs_baseline_g": 19.6,
+    "note": "Shallower 1.3mm vs 4.0mm teeth adds +2.7mm backing wall stiffness (+~15g/pair)."
+  },
+  "interference_audit_cm3": {
+    "opt_L_open_vs_housing": 0.0,
+    "opt_L_open_vs_rack_L": 0.0,
+    "opt_R_open_vs_housing": 0.0,
+    "opt_R_open_vs_rack_R": 0.0,
+    "opt_L_open_vs_pad00": 0.0,
+    "opt_L_open_vs_d405": 0.0,
+    "opt_L_closed_vs_opt_R_closed_10mm_gap": 0.0,
+    "opt_L_touch_vs_opt_R_touch_0.1mm_gap": 0.0,
+    "opt_L_closed_vs_housing": 0.0,
+    "opt_R_closed_vs_housing": 0.0
+  }
+}
