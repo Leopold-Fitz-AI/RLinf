@@ -1,0 +1,565 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""WP4: Closed-loop calibrated MuJoCo OOD evaluation gate via live WP3 WebSocket+MsgPack server."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+
+from feibian.tank_deflash.real2sim.sim_collector_bridge import (
+    DEFAULT_CALIB_JSON,
+    DEFAULT_PRIORS_JSON,
+    apply_calibrated_cameras_to_model,
+    apply_imaging_dr,
+    apply_rich_visual_dr_to_model,
+    load_real2sim_profile,
+    render_calibrated_camera,
+    restore_cameras_on_model,
+    restore_rich_visual_dr_on_model,
+)
+from feibian.tank_deflash.real2sim.station_deploy_6214 import (
+    DEFAULT_TASK_PROMPT,
+    MsgPackPolicyClient,
+)
+from feibian.tank_deflash.real2sim.vla_contract import (
+    CameraDelayBuffer,
+    VlaContractSpec,
+    sanitize_and_clip_action,
+)
+from feibian.tank_deflash.tank_deflash_task import (
+    TankDeflashTask,
+    TaskConfig,
+)
+
+
+class CheckpointFingerprintError(RuntimeError):
+    """Raised when resuming an eval directory with a mismatched server checkpoint/inference fingerprint."""
+
+
+DEFAULT_FROZEN_SUITES: dict[str, dict[str, Any]] = {
+    "id": {
+        "seeds": list(range(1000, 1030)),
+        "rich_dr": False,
+        "pose_ood": False,
+        "thermal_state": "warm",
+    },
+    "appearance_ood": {
+        "seeds": list(range(2000, 2030)),
+        "rich_dr": True,
+        "pose_ood": False,
+        "thermal_state": "warm",
+    },
+    "pose_physics_ood": {
+        "seeds": list(range(3000, 3030)),
+        "rich_dr": True,
+        "pose_ood": True,
+        "thermal_state": "random",
+    },
+}
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _finger_open_closed(task: TankDeflashTask) -> tuple[float, float]:
+    """Read actual finger slide joint range (open, closed) from compiled MjModel."""
+    jid = mujoco.mj_name2id(task.model, mujoco.mjtObj.mjOBJ_JOINT, "L_finger1_joint")
+    return float(task.model.jnt_range[jid, 0]), float(task.model.jnt_range[jid, 1])
+
+
+def _extract_state_56(task: TankDeflashTask) -> tuple[np.ndarray, float, float, float]:
+    """Read exact 56-dim VLA contract state from MuJoCo TankDeflashTask."""
+    q_l = np.array([task.data.qpos[a] for a in task.arm_qadr["L"]], dtype=np.float64)
+    q_r = np.array([task.data.qpos[a] for a in task.arm_qadr["R"]], dtype=np.float64)
+    dq_l = np.array([task.data.qvel[a] for a in task.arm_dofadr["L"]], dtype=np.float64)
+    dq_r = np.array([task.data.qvel[a] for a in task.arm_dofadr["R"]], dtype=np.float64)
+    tau_l = np.array([task.data.actuator_force[a] for a in task.arm_act["L"]], dtype=np.float64)
+    tau_r = np.array([task.data.actuator_force[a] for a in task.arm_act["R"]], dtype=np.float64)
+
+    f_open, f_closed = _finger_open_closed(task)
+    # 0 = closed, 1 = open (matching sim_collector_bridge.py & VlaContractSpec)
+    g_l = float(np.clip((task.data.qpos[task.finger_qadr["L"][0]] - f_closed) / (f_open - f_closed), 0.0, 1.0))
+    g_r = float(np.clip((task.data.qpos[task.finger_qadr["R"][0]] - f_closed) / (f_open - f_closed), 0.0, 1.0))
+
+    ft_l, ft_r = task.wrist_sensors()
+
+    state = np.concatenate(
+        [q_l, q_r, dq_l, dq_r, tau_l, tau_r, np.array([g_l, g_r]), ft_l, ft_r],
+        axis=0,
+    ).astype(np.float32)
+
+    ft_max_n = float(max(np.linalg.norm(ft_l[:3]), np.linalg.norm(ft_r[:3])))
+    wrist_tau_max = float(max(np.max(np.abs(tau_l[4:7])), np.max(np.abs(tau_r[4:7]))))
+    return state, ft_max_n, wrist_tau_max, float(max(np.linalg.norm(ft_l[:3]), np.linalg.norm(ft_r[:3])))
+
+
+def _apply_pose_physics_ood_jitter(task: TankDeflashTask, seed: int) -> dict[str, Any]:
+    """Perturb tank friction, silicone compliance, and flash fracture force for pose_physics_ood suite."""
+    rng = np.random.default_rng(seed * 97 + 13)
+    mu_tbl = float(rng.uniform(0.11, 0.22))
+    pad_tc = float(rng.uniform(0.014, 0.028))
+    pad_mu = float(rng.uniform(0.38, 0.58))
+    for gid in range(task.model.ngeom):
+        gname = mujoco.mj_id2name(task.model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+        low = gname.lower()
+        if gname == "table_top":
+            task.model.geom_friction[gid, 0] = mu_tbl
+        if "silicone" in low or "side_palm_pad" in low:
+            task.model.geom_solref[gid, 0] = pad_tc
+            task.model.geom_friction[gid, 0] = pad_mu
+    return {"mu_table": round(mu_tbl, 4), "pad_solref_tc": round(pad_tc, 4), "pad_mu": round(pad_mu, 4)}
+
+
+def run_single_closed_loop_episode(
+    *,
+    task: TankDeflashTask,
+    client: MsgPackPolicyClient,
+    spec: VlaContractSpec,
+    calib: dict[str, Any],
+    priors: dict[str, Any],
+    suite_name: str,
+    seed: int,
+    rich_dr: bool,
+    pose_ood: bool,
+    thermal_state: str,
+    max_steps: int,
+    replan_interval: int,
+    render_backend: str,
+    task_prompt: str,
+    init_mode: str = "clamp_peel_station",
+) -> dict[str, Any]:
+    """Run one 25 Hz closed-loop MuJoCo episode against the live policy server."""
+    t0 = time.perf_counter()
+    station_placed = False
+    fixed_side = ""
+    if init_mode in ("align_south_fixed", "peel_long_fixed", "peel_short_fixed"):
+        from feibian.tank_deflash.safe_motion import SafeMotionController
+        from feibian.tank_deflash.se2_skill_collector import prepare_station_episode
+        from feibian.tank_deflash.traj_schema import CollectionConfig, SkillId
+
+        cfg = CollectionConfig(skill=SkillId(init_mode), thermal_modes=(thermal_state,))
+        _, _, fixed_side = prepare_station_episode(
+            task,
+            SafeMotionController(task),
+            cfg,
+            seed,
+            thermal_state,
+            np.random.default_rng(seed),
+        )
+        station_placed = True
+    elif init_mode == "clamp_peel_station":
+        from feibian.tank_deflash.safe_motion import SafeMotionController
+        from feibian.tank_deflash.se2_skill_collector import (
+            WorkspaceBounds,
+            _place_robot_at_station,
+            find_se2_grasp_station,
+        )
+        from feibian.tank_deflash.tank_spawn import TankSpawnMode, TankSpawnSpec
+
+        # Find a valid reachable clamp_peel starting station deterministically from seed
+        spawn_mode = TankSpawnMode.TABLE_RANDOM if pose_ood else TankSpawnMode.TABLE_JITTER
+        bounds = WorkspaceBounds.from_layout(task.layout)
+        for attempt in range(12):
+            task.reset(
+                seed=seed + attempt * 997,
+                randomize=True,
+                thermal_state=thermal_state,
+                tank_spawn=TankSpawnSpec(mode=spawn_mode),
+            )
+            safe = SafeMotionController(task)
+            station = find_se2_grasp_station(task, safe, bounds)
+            if station is not None:
+                q_l = station["q_lh"] if station["arm"] == "L" else station["q_park_L"]
+                q_r = station["q_lh"] if station["arm"] == "R" else station["q_park_R"]
+                _place_robot_at_station(task, station["bx"], station["by"], station["bw"], q_l, q_r)
+                station_placed = True
+                break
+    if not station_placed:
+        task.reset(seed=seed, randomize=pose_ood, thermal_state=thermal_state)
+    ood_phys = {}
+
+    cam_backup = apply_calibrated_cameras_to_model(task.model, calib)
+    dr_backup = None
+    dr_meta: dict[str, Any] = {"visual_mode": "clean"}
+    if rich_dr:
+        dr_meta, dr_backup = apply_rich_visual_dr_to_model(
+            task.model,
+            seed=seed,
+            dr_idx=1,
+            priors=priors,
+            rich_dr_ratio=1.0,
+        )
+
+    img_rng = np.random.default_rng(seed * 313 + 7)
+    delay_buf = CameraDelayBuffer(latency=spec.latency, rng=np.random.default_rng(seed + 99), randomize=True)
+    dt = 1.0 / float(spec.control_hz)
+    ep_id = f"{suite_name}_seed{seed}"
+    client.reset(ep_id, task_prompt)
+
+    substeps_per_step = max(1, int(round(dt / float(task.model.opt.timestep))))
+
+    west_audit = None
+    if fixed_side == "pos_y":
+        from feibian.tank_deflash.fixed_base_deflash_controller import ShortPeelAudit
+
+        west_audit = ShortPeelAudit()
+    if fixed_side:
+        task.set_active_front_press("L", fixed_side)
+    task.tare_wrists(spec.ft_tare_window_s)
+    prev_q_cmd_14 = _extract_state_56(task)[0][:14].astype(float)
+
+    chunk: np.ndarray | None = None
+    chunk_cursor = 0
+    max_ft_n = 0.0
+    max_wrist_tau_nm = 0.0
+    force_violations = 0
+    wrist_torque_violations = 0
+    rtts_ms: list[float] = []
+    success = False
+    peel_frac = 0.0
+
+    physics_backup = (task.model.geom_friction.copy(), task.model.geom_solref.copy())
+    try:
+        if pose_ood:
+            ood_phys = _apply_pose_physics_ood_jitter(task, seed)
+        for step in range(int(max_steps)):
+            t_s = float(step * dt)
+            # Push freshly rendered calibrated frames into causal CameraDelayBuffer
+            for cam in spec.cameras:
+                rgb = render_calibrated_camera(
+                    task, cam, out_size=spec.image_size, backend=render_backend, calib=calib
+                )
+                if rich_dr:
+                    rgb = apply_imaging_dr(rgb, dr_meta, cam_name=cam, rng=img_rng)
+                delay_buf.push(cam, t_s, rgb)
+            delayed_imgs = {cam: delay_buf.get_latest(cam, t_s) for cam in spec.cameras}
+
+            state_56, step_ft_n, step_wrist_nm, _ = _extract_state_56(task)
+            max_ft_n = max(max_ft_n, step_ft_n)
+            max_wrist_tau_nm = max(max_wrist_tau_nm, step_wrist_nm)
+            if step_ft_n > spec.safety.max_contact_force_n:
+                force_violations += 1
+            if step_wrist_nm > spec.safety.max_wrist_torque_nm:
+                wrist_torque_violations += 1
+
+            if (
+                force_violations
+                or wrist_torque_violations
+                or task.metrics.first_failures_s
+            ):
+                break
+            if chunk is None or chunk_cursor >= min(replan_interval, len(chunk)):
+                chunk, rtt_ms, _ = client.infer(
+                    step=step,
+                    timestamp_s=t_s,
+                    state_56=state_56,
+                    images_rgb=delayed_imgs,
+                    task_prompt=task_prompt,
+                )
+                rtts_ms.append(rtt_ms)
+                chunk_cursor = 0
+
+            raw_act = chunk[chunk_cursor]
+            chunk_cursor += 1
+            safe_act = sanitize_and_clip_action(raw_act, prev_q_cmd_14, safety=spec.safety)
+            prev_q_cmd_14 = safe_act[:14].astype(np.float64)
+
+            if fixed_side and task._active_front_press == ("L", fixed_side):
+                # Only allow the other press hand after a partial peel and release.
+                if (
+                    getattr(task.metrics, "broken_" + fixed_side)
+                    and not task.flash_clamp_detail("R", fixed_side)[0]
+                    and task._filtered_tank_fn["L"] < 2
+                ):
+                    task.set_active_front_press("R", fixed_side)
+            metrics = task.apply_policy_action(safe_act, substeps_per_step)
+            if west_audit:
+                west_audit.observe(task)
+                if west_audit.failure:
+                    break
+            if metrics.first_failures_s or force_violations or wrist_torque_violations:
+                break
+            if init_mode == "align_south_fixed":
+                from feibian.tank_deflash.fixed_base_deflash_controller import (
+                    south_alignment_box,
+                )
+                from feibian.tank_deflash.pose_solver import TankPoseSE2
+
+                success = not metrics.broken and south_alignment_box().contains(
+                    TankPoseSE2.from_task(task)
+                )
+                if success or metrics.broken:
+                    break
+                continue
+            if fixed_side:
+                from feibian.tank_deflash.fixed_base_deflash_controller import (
+                    held_arm,
+                    peel_complete,
+                )
+
+                peel_frac = getattr(metrics, "broken_" + fixed_side) / max(
+                    1, getattr(metrics, "total_" + fixed_side)
+                )
+                success = bool(
+                    peel_complete(task, fixed_side)
+                    and getattr(metrics, "clamped_break_ratio_" + fixed_side)
+                    >= task.cfg.min_clamped_break_ratio
+                    and held_arm(task, fixed_side)
+                    and (
+                        not west_audit
+                        or (
+                            west_audit.finished_left
+                            and held_arm(task, fixed_side) == "L"
+                        )
+                    )
+                )
+                if success:
+                    break
+                continue
+            bn = int(getattr(metrics, "broken_neg_y", 0))
+            tn = int(getattr(metrics, "total_neg_y", 0))
+            bp = int(getattr(metrics, "broken_pos_y", 0))
+            tp = int(getattr(metrics, "total_pos_y", 0))
+            b_all = int(getattr(metrics, "broken", 0))
+            t_all = int(getattr(metrics, "total", 0))
+            side_frac = max(
+                bn / max(tn, 1) if tn > 0 else 0.0,
+                bp / max(tp, 1) if tp > 0 else 0.0,
+                b_all / max(t_all, 1) if t_all > 0 else 0.0,
+            )
+            peel_frac = max(peel_frac, float(side_frac))
+            if peel_frac >= 1.0:
+                from feibian.tank_deflash.fixed_base_deflash_controller import held_arm
+
+                success = any(
+                    getattr(metrics, "broken_" + side)
+                    == getattr(metrics, "total_" + side)
+                    and getattr(metrics, "clamped_break_ratio_" + side)
+                    >= task.cfg.min_clamped_break_ratio
+                    and held_arm(task, side)
+                    for side in ("neg_y", "pos_y")
+                )
+                if success:
+                    break
+    finally:
+        task.model.geom_friction[:], task.model.geom_solref[:] = physics_backup
+        if dr_backup is not None:
+            restore_rich_visual_dr_on_model(task.model, dr_backup)
+        restore_cameras_on_model(task.model, cam_backup)
+
+    return {
+        "episode_id": ep_id,
+        "suite": suite_name,
+        "seed": int(seed),
+        "success": bool(success),
+        "handoff_failure": west_audit.failure if west_audit else "",
+        "peel_fraction": round(float(peel_frac), 4),
+        "steps_executed": int(step + 1) if max_steps > 0 else 0,
+        "max_contact_force_n": round(float(max_ft_n), 2),
+        "max_wrist_torque_nm": round(float(max_wrist_tau_nm), 2),
+        "force_violations": int(force_violations),
+        "wrist_torque_violations": int(wrist_torque_violations),
+        "safety_clean": bool(
+            not task.metrics.first_failures_s
+            and force_violations == 0
+            and wrist_torque_violations == 0
+        ),
+        "failures_s": task.metrics.first_failures_s,
+        "rtt_ms_p50": round(float(np.median(rtts_ms)), 2) if rtts_ms else 0.0,
+        "wall_s": round(float(time.perf_counter() - t0), 2),
+        "visual_mode": dr_meta.get("visual_mode", "clean"),
+        "ood_physics": ood_phys,
+    }
+
+
+def evaluate_policy_closed_loop(
+    *,
+    server_url: str,
+    out_dir: Path,
+    suites: list[str],
+    episodes_per_suite: int = 30,
+    max_steps: int = 250,
+    replan_interval: int = 5,
+    render_backend: str = "classic",
+    calib_json: Path = DEFAULT_CALIB_JSON,
+    priors_json: Path = DEFAULT_PRIORS_JSON,
+    ood_success_threshold: float = 0.85,
+    task_prompt: str = DEFAULT_TASK_PROMPT,
+    init_mode: str = "clamp_peel_station",
+) -> dict[str, Any]:
+    """Run resumable closed-loop OOD evaluation gate against live WP3 WebSocket+MsgPack policy server."""
+    client = MsgPackPolicyClient(server_url, timeout_s=15.0)
+    hs = client.connect(validate_6214=True, expected_hz=25)
+
+    eval_json_path = out_dir / "eval.json"
+    completed: dict[str, dict[str, Any]] = {}
+    if eval_json_path.is_file():
+        prev = json.loads(eval_json_path.read_text(encoding="utf-8"))
+        if prev.get("weights_sha256") != hs["weights_sha256"] or prev.get("inference_sha256") != hs["inference_sha256"]:
+            client.close()
+            raise CheckpointFingerprintError(
+                f"Existing {eval_json_path} belongs to weights={prev.get('weights_sha256')!r}, "
+                f"inference={prev.get('inference_sha256')!r}; connected server has "
+                f"weights={hs['weights_sha256']!r}, inference={hs['inference_sha256']!r}. "
+                "Use a fresh --out-dir for a new checkpoint."
+            )
+        for ep in prev.get("episodes", []):
+            completed[ep["episode_id"]] = ep
+
+    profile = load_real2sim_profile(calib_json, priors_json)
+    calib = profile["calib"]
+    priors = profile["priors"]
+    spec = VlaContractSpec()
+
+    def _summarize(ep_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        eps = sorted(ep_map.values(), key=lambda e: (e["suite"], e["seed"]))
+        per_suite: dict[str, Any] = {}
+        ood_eps: list[dict[str, Any]] = []
+        for sname in suites:
+            s_eps = [e for e in eps if e["suite"] == sname]
+            n_s = len(s_eps)
+            n_ok = sum(1 for e in s_eps if e["success"])
+            f_v = sum(int(e["force_violations"]) for e in s_eps)
+            w_v = sum(int(e["wrist_torque_violations"]) for e in s_eps)
+            per_suite[sname] = {
+                "n_episodes": n_s,
+                "success_rate": round(n_ok / max(n_s, 1), 4),
+                "force_violations": f_v,
+                "wrist_torque_violations": w_v,
+            }
+            if "ood" in sname:
+                ood_eps.extend(s_eps)
+        all_target = ood_eps if ood_eps else eps
+        ood_sr = sum(1 for e in all_target if e["success"]) / max(len(all_target), 1)
+        tot_fv = sum(int(e["force_violations"]) for e in eps)
+        tot_wv = sum(int(e["wrist_torque_violations"]) for e in eps)
+        gate_passed = bool(
+            len(all_target) > 0
+            and ood_sr >= ood_success_threshold
+            and tot_fv == 0
+            and tot_wv == 0
+            and all(e["safety_clean"] for e in eps)
+        )
+        return {
+            "contract_version": hs["contract_version"],
+            "backend": hs["backend"],
+            "weights_sha256": hs["weights_sha256"],
+            "inference_sha256": hs["inference_sha256"],
+            "server_url": server_url,
+            "suites_requested": suites,
+            "episodes_per_suite": int(episodes_per_suite),
+            "per_suite": per_suite,
+            "ood_success_rate": round(float(ood_sr), 4),
+            "ood_success_threshold": float(ood_success_threshold),
+            "total_force_violations": int(tot_fv),
+            "total_wrist_torque_violations": int(tot_wv),
+            "gate_passed": gate_passed,
+            "episodes": eps,
+        }
+
+    newly_executed = 0
+    try:
+        with TankDeflashTask(
+            TaskConfig(
+                gripper_mode="lpg300_latest",
+                controller_mode="mit_phase4",
+                calibration_path=str(calib_json),
+            )
+        ) as task:
+            for sname in suites:
+                if sname not in DEFAULT_FROZEN_SUITES:
+                    raise ValueError(f"Unknown eval suite: {sname!r}")
+                scfg = DEFAULT_FROZEN_SUITES[sname]
+                seeds = scfg["seeds"][: int(episodes_per_suite)]
+                for seed in seeds:
+                    ep_id = f"{sname}_seed{seed}"
+                    if ep_id in completed:
+                        continue
+                    res = run_single_closed_loop_episode(
+                        task=task,
+                        client=client,
+                        spec=spec,
+                        calib=calib,
+                        priors=priors,
+                        suite_name=sname,
+                        seed=seed,
+                        rich_dr=bool(scfg["rich_dr"]),
+                        pose_ood=bool(scfg["pose_ood"]),
+                        thermal_state=str(scfg["thermal_state"]),
+                        max_steps=max_steps,
+                        replan_interval=replan_interval,
+                        render_backend=render_backend,
+                        task_prompt=task_prompt,
+                        init_mode=init_mode,
+                    )
+                    completed[ep_id] = res
+                    newly_executed += 1
+                    _atomic_write_json(eval_json_path, _summarize(completed))
+    finally:
+        client.close()
+
+    summary = _summarize(completed)
+    summary["newly_executed"] = newly_executed
+    _atomic_write_json(eval_json_path, summary)
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Closed-loop calibrated MuJoCo OOD evaluation gate.")
+    parser.add_argument("--server-url", type=str, default="ws://127.0.0.1:8765")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument(
+        "--suites",
+        type=str,
+        nargs="+",
+        default=["id", "appearance_ood", "pose_physics_ood"],
+        choices=list(DEFAULT_FROZEN_SUITES.keys()),
+    )
+    parser.add_argument("--episodes-per-suite", type=int, default=30)
+    parser.add_argument("--max-steps", type=int, default=250)
+    parser.add_argument("--replan-interval", type=int, default=5)
+    parser.add_argument("--render-backend", choices=["classic", "filament"], default="classic")
+    parser.add_argument("--calib-json", type=Path, default=DEFAULT_CALIB_JSON)
+    parser.add_argument("--priors-json", type=Path, default=DEFAULT_PRIORS_JSON)
+    parser.add_argument(
+        "--init-mode",
+        choices=[
+            "clamp_peel_station",
+            "home",
+            "align_south_fixed",
+            "peel_long_fixed",
+            "peel_short_fixed",
+        ],
+        default="clamp_peel_station",
+    )
+    args = parser.parse_args()
+
+    summary = evaluate_policy_closed_loop(
+        server_url=args.server_url,
+        out_dir=args.out_dir,
+        suites=args.suites,
+        episodes_per_suite=args.episodes_per_suite,
+        max_steps=args.max_steps,
+        replan_interval=args.replan_interval,
+        render_backend=args.render_backend,
+        calib_json=args.calib_json,
+        priors_json=args.priors_json,
+        init_mode=args.init_mode,
+    )
+    print(json.dumps({k: v for k, v in summary.items() if k != "episodes"}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

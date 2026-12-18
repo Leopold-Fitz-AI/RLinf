@@ -108,6 +108,7 @@ def straddle_clamp_flash(
     target_fn: float = 195.0,
     max_fn: float = 215.0,
     min_verts_per_jaw: int = 4,
+    policy_decimation: int | None = None,
     max_retries: int = 1,
     press_cb: Callable[[], None] | None = None,
     snap_cb: Callable[[], None] | None = None,
@@ -141,8 +142,9 @@ def straddle_clamp_flash(
             else:
                 p_lp = p_lb - np.asarray(approach_vec, dtype=np.float64)
         if p_hover is None:
+            tz_p = float(task.layout["table_height"])
             p_lh = np.array(
-                [float(p_lp[0]) - 0.16, min(float(p_lp[1]) - 0.14, -1.08), 1.12],
+                [float(p_lp[0]) - 0.16, min(float(p_lp[1]) - 0.14, -1.08), tz_p + 0.303],
                 dtype=np.float64,
             )
         else:
@@ -156,13 +158,17 @@ def straddle_clamp_flash(
         for qt, dm, min_n in seq:
             qs = q_arm.copy()
             ns = max(min_n, int(np.ceil(float(np.max(np.abs(qt - qs))) / dm)))
+            if policy_decimation:
+                ns = int(np.ceil(ns * 10 / policy_decimation))
             for k in range(1, ns + 1):
                 q_arm = qs + (qt - qs) * _q5(k / float(ns))
                 if press_cb is not None:
                     press_cb()
                 task.set_arm(arm, q_arm)
                 task.set_gripper(arm, float(task.finger_open), slam_guard=False)
-                task.step(10)
+                for _ in range((policy_decimation or 10) // 10):
+                    task.set_arm(arm, q_arm)
+                    task.step(10)
                 if snap_cb is not None and k % 3 == 0:
                     snap_cb()
 
@@ -174,6 +180,7 @@ def straddle_clamp_flash(
             q_arm=q_arm,
             press_cb=press_cb,
             record_every=3,
+            policy_decimation=policy_decimation,
         )
         q_arm = task.data.qpos[task.arm_qadr[arm]].copy()
         clamped, fn, n1, n2 = task.flash_clamp_detail(arm, side)
@@ -222,8 +229,9 @@ def crack_tip_admittance_peel(
     v_hi_final2: float = 0.25,
     press_anchor_xy: np.ndarray | None = None,
     max_press_reach_m: float = 0.88,
-    min_peel_z_zip: float = 1.54,
+    min_peel_z_zip: float | None = None,
     tilt_guard_deg: float = 4.0,
+    tilt_soft_deg: float | None = None,
     press_guard_n: float = 999.0,
     skip_clip_after_wp: int = 2,
 ) -> tuple[np.ndarray, float, list[int], list[dict[str, Any]]]:
@@ -232,9 +240,12 @@ def crack_tip_admittance_peel(
     Transitions out of low-Z clip waypoints as soon as clips reach
     clip_target_count, raises Z to preserve peel angle >= 65 deg, clamps base
     translation inside press_anchor_xy reach, and applies C0-continuous
-    admittance so force stays below 75 N.
+    admittance with smooth Z-relief tilt guarding so force stays below 75 N.
     """
     q_arm = q_arm.copy()
+    tz_peel = float(task.layout["table_height"])
+    eff_min_peel_z = (tz_peel + 0.723) if min_peel_z_zip is None else float(min_peel_z_zip)
+    eff_tilt_soft = float(tilt_guard_deg) - 0.6 if tilt_soft_deg is None else float(tilt_soft_deg)
     state_log: list[dict[str, Any]] = []
 
     for wi, wp in enumerate(waypoints):
@@ -248,7 +259,7 @@ def crack_tip_admittance_peel(
         p0 = task.data.site_xpos[task.tcp_site[arm]].copy()
         wpos_a = np.asarray(wp.tcp_pos, dtype=np.float64).copy()
         if wp.phase == PeelPhase.SEAM_ZIP:
-            wpos_a[2] = max(float(wpos_a[2]), min_peel_z_zip)
+            wpos_a[2] = max(float(wpos_a[2]), eff_min_peel_z)
 
         bxs, bys, bws = float(task.base_xy()[0]), float(task.base_xy()[1]), float(task.base_yaw())
         bxt, byt = float(wp.base_x), float(wp.base_y)
@@ -300,9 +311,13 @@ def crack_tip_admittance_peel(
                 dm_min=dm_min,
                 dm_retreat_max=dm_ret,
             )
-            if float(task._wb_tilt_deg_step) > tilt_guard_deg or float(task._last_press_top_fn) > press_guard_n:
+            tlt_now = float(task._wb_tilt_deg_step)
+            if tlt_now > tilt_guard_deg or float(task._last_press_top_fn) > press_guard_n:
                 vs_raw = min(vs_raw, -0.18)
                 dm_lim = min(dm_lim, 0.0065)
+            elif tlt_now > eff_tilt_soft:
+                vs_raw = min(vs_raw, 0.0)
+                dm_lim = min(dm_lim, 0.008)
             # Rate-limit forward acceleration so slack->taut transitions never spike.
             if vs_raw > vs_prev + 0.09:
                 vs = vs_prev + 0.09
@@ -317,8 +332,14 @@ def crack_tip_admittance_peel(
                 bws + (bwt - bws) * u,
             )
             p_cmd = p0 + (wpos_a - p0) * u
+            if tlt_now > eff_tilt_soft:
+                z_rel_drop = min(0.030, 0.015 * (tlt_now - eff_tilt_soft))
+                p_cmd[2] = max(tz_peel + 0.14, float(p_cmd[2]) - z_rel_drop)
             q_sol, _ = safe.solve_ik_current_se2(arm, p_cmd, None, q_arm, iters=30, rot_weight=0.0)
             q_arm = q_arm + np.clip(q_sol - q_arm, -dm_lim, dm_lim)
+            if f_m > f_cap + 1.5:
+                q_act = task.data.qpos[task.arm_qadr[arm]].copy()
+                q_arm = 0.70 * q_arm + 0.30 * q_act
             if press_cb is not None:
                 press_cb()
             qg = reg_grip_cb(qg)
@@ -377,7 +398,7 @@ def conveyor_center_drop(
     qg: float,
     *,
     reg_carry_cb: Callable[[float], float],
-    drop_xyz: tuple[float, float, float] = (-0.02, 0.98, 1.08),
+    drop_xyz: tuple[float, float, float] | None = None,
     base_drop_x: float = 0.14,
     base_drop_yaw_deg: float = 90.0,
     pre_nav_x: float | None = -0.22,
@@ -405,9 +426,13 @@ def conveyor_center_drop(
             task.mark_conveyor_release_clamp(arm, side)
 
     y_drop = float(task.layout.get("left_conveyor", {}).get("safe_base_y_max", 0.16))
+    bx_d, by_d, bw_d = task.base_for_torso(
+        float(base_drop_x), y_drop, float(np.deg2rad(base_drop_yaw_deg))
+    )
     if pre_nav_x is not None:
+        px_pre = float(pre_nav_x) - max(0.0, float(task.torso_sh_x_offset))
         safe.nav_se2_segment(
-            float(pre_nav_x),
+            px_pre,
             float(task.base_xy()[1]),
             float(task.base_yaw()),
             speed_mps=float(nav_speed),
@@ -418,9 +443,9 @@ def conveyor_center_drop(
             record_every=3,
         )
     safe.nav_se2_segment(
-        float(base_drop_x),
-        y_drop,
-        float(np.deg2rad(base_drop_yaw_deg)),
+        bx_d,
+        by_d,
+        bw_d,
         speed_mps=float(nav_speed),
         yaw_rps=2.50,
         max_acc_mps2=float(nav_acc),
@@ -453,7 +478,12 @@ def conveyor_center_drop(
                 snap_cb()
         return q_arm, carry_ok, float(fn_d)
 
-    p_drop = np.asarray(drop_xyz, dtype=np.float64)
+    tz_drop = float(task.layout["table_height"])
+    p_drop = (
+        np.array([-0.02, 0.98, tz_drop + 0.263], dtype=np.float64)
+        if drop_xyz is None
+        else np.asarray(drop_xyz, dtype=np.float64)
+    )
     rot_dn = _tool_rot((0.0, 0.35, -0.94), (1.0, 0.0, 0.0))
     q_st, err_st = safe.solve_ik_current_se2(arm, p_drop, rot_dn, q_arm, iters=110, rot_weight=0.22)
     if err_st > 0.020:

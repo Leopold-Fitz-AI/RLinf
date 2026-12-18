@@ -136,17 +136,17 @@ def test_table_random_physics_validity_20_seeds(latest_task: TankDeflashTask) ->
 def test_custom_subranges_and_impossible_range(latest_task: TankDeflashTask) -> None:
     sub_spec = TankSpawnSpec(
         mode=TankSpawnMode.TABLE_RANDOM,
-        x_range=(0.82, 1.12),
-        y_range=(-0.22, 0.22),
-        yaw_range_deg=(-120.0, -60.0),
+        x_range=(0.76, 1.04),
+        y_range=(-0.42, 0.18),
+        yaw_range_deg=(-30.0, 30.0),
     )
     for seed in range(10):
         sp = sample_tank_pose(
             latest_task.spawn_geometry, sub_spec, np.random.default_rng(seed)
         )
-        assert 0.82 <= float(sp.pos[0]) <= 1.12
-        assert -0.22 <= float(sp.pos[1]) <= 0.22
-        assert -120.0 <= math.degrees(sp.yaw_rad) <= -60.0
+        assert 0.76 <= float(sp.pos[0]) <= 1.04
+        assert -0.42 <= float(sp.pos[1]) <= 0.18
+        assert -30.0 <= math.degrees(sp.yaw_rad) <= 30.0
         assert is_table_pose_valid(
             latest_task.spawn_geometry, float(sp.pos[0]), float(sp.pos[1]), sp.yaw_rad, sub_spec
         )
@@ -257,3 +257,35 @@ def test_legacy_fixed_reset_backward_compatibility(latest_task: TankDeflashTask)
     assert np.allclose(latest_task.data.xpos[latest_task.tank_body][:2], latest_task.tank_pose0[:2], atol=5e-3)
     assert math.isclose(math.degrees(latest_task.tank_yaw()), -90.0, abs_tol=0.5)
     assert latest_task.metrics.broken == 0
+
+
+def test_mit_reception_detects_torso_impact_before_fracture() -> None:
+    """An intact sheet hitting the lifter cannot qualify as a clean arrival."""
+    from dataclasses import replace
+
+    from feibian.tank_deflash import station_benchmark as bench
+    from feibian.tank_deflash.traj_schema import SkillId
+
+    cfg = replace(
+        bench.config("south", "warm"),
+        skill=SkillId.ALIGN_SOUTH_FIXED,
+        timed_peel=False,
+        spawn_mode=TankSpawnMode.CHUTE_RANDOM,
+    )
+    with bench.TankDeflashTask(
+        bench.collector._collection_task_config(cfg, None)
+    ) as task:
+        bench.collector.prepare_station_episode(
+            task,
+            bench.SafeMotionController(task),
+            cfg,
+            7720115,
+            "warm",
+            np.random.default_rng(7720115),
+        )
+        assert "non_hand" in task.metrics.first_failures_s
+        assert not task.arrival["accepted"]
+        assert task.arrival["chute_peak_tilt_deg"] > 40
+        assert task.arrival["table_peak_tilt_deg"] > 3
+        assert "tilt" in task.safety_failures()
+        assert task.metrics.first_failures_s["tilt"] >= task.arrival["table_start_s"]

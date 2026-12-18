@@ -22,6 +22,7 @@ geom pairs for any force or collision spike.
 from __future__ import annotations
 
 import copy
+import json
 import pickle
 import sys
 import time
@@ -34,6 +35,9 @@ import numpy as np
 _SKIP_ATTRS = frozenset(
     {
         "model",
+        "mit",
+        "_ff_scratch",
+        "substep_observer",
         "data",
         "_ik_data",
         "_classic_renderers",
@@ -64,6 +68,7 @@ def capture_task_state(task: Any, extra: dict[str, Any] | None = None) -> dict[s
         attrs[k] = copy.deepcopy(v)
 
     return {
+        "mit": task.mit.save() if task.mit else None,
         "mj_state": state_buf,
         "eq_active": d.eq_active.copy(),
         "qacc_warmstart": d.qacc_warmstart.copy(),
@@ -82,6 +87,8 @@ def restore_task_state(task: Any, snap: dict[str, Any]) -> dict[str, Any]:
     m = task.model
     d = task.data
 
+    if task.mit:
+        task.mit.load(snap["mit"])
     m.flex_stiffness[:] = snap["model_flex_stiffness"]
     m.flex_bending[:] = snap["model_flex_bending"]
     m.flex_conaffinity[:] = snap["model_flex_conaffinity"]
@@ -143,10 +150,20 @@ def _active_robot_contacts(task: Any, min_fn: float = 2.0) -> list[str]:
     return hits[:6]
 
 
+class UnsafeStage(RuntimeError):
+    """Raised after the first unsafe control interval of a guarded rollout."""
+
+
 class StageProbe:
     """Wrap task.step to record peak force/collision events with timestamps and culprits."""
 
-    def __init__(self, task: Any) -> None:
+    def __init__(self, task: Any, *, stop_on_failure: bool = False) -> None:
+        self.stop_on_failure = stop_on_failure
+        self.checkpoint = None
+        self.onset = None
+        self._event_cursor = len(task.stage_events)
+        self._last_checkpoint = -1.0
+        self._had_step = "step" in task.__dict__
         self.task = task
         self._orig_step = task.step
         self.events: list[dict[str, Any]] = []
@@ -172,9 +189,23 @@ class StageProbe:
         self.t_wall_start = time.perf_counter()
         self.t_sim_start = float(self.task.data.time)
 
-        def _wrapped_step(n: int = 1, *args: Any, **kwargs: Any) -> Any:
-            res = self._orig_step(n, *args, **kwargs)
-            self.step_count += int(n)
+        def _wrapped_step(n_substeps: int | None = None) -> Any:
+            if self.stop_on_failure and self.onset is None:
+                events = self.task.stage_events[self._event_cursor :]
+                self._event_cursor += len(events)
+                if any(
+                    e["stage"] in {"unload", "outside_jaws", "transit_blocked"}
+                    for e in events
+                ):
+                    self.onset = self.task.save_state()
+            if (
+                self.stop_on_failure
+                and self.task.data.time - self._last_checkpoint >= 0.1
+            ):
+                self.checkpoint = self.task.save_state()
+                self._last_checkpoint = self.task.data.time
+            res = self._orig_step(n_substeps)
+            self.step_count += int(n_substeps or self.task.cfg.control_decim)
             cur = self._snapshot_metrics()
             for key in ("arm", "pp", "Mp", "metal", "soft_top", "table", "conv"):
                 thr = 0.5 if key in ("arm", "pp") else (0.15 if key == "Mp" else 0.5)
@@ -188,13 +219,18 @@ class StageProbe:
                         }
                     )
                     self._prev[key] = cur[key]
+            if self.stop_on_failure and self.task.metrics.first_failures_s:
+                raise UnsafeStage(",".join(self.task.metrics.first_failures_s))
             return res
 
         self.task.step = _wrapped_step
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        self.task.step = self._orig_step
+        if self._had_step:
+            self.task.step = self._orig_step
+        else:
+            del self.task.step
 
     def summary_str(self, label: str = "stage", side: str = "neg_y") -> str:
         """Format a compact diagnostic summary with peak events."""
@@ -230,6 +266,98 @@ class StageProbe:
         for k, ev in by_key.items():
             lines.append(f"  peak {k}={ev['val']} @ t={ev['t']:.3f}s contacts={ev['contacts']}")
         return "\n".join(lines)
+
+
+def save_failure_diagnostics(
+    task: Any, tape: Any, folder: Path, checkpoint: dict | None = None
+) -> None:
+    """Save a restart point and local views. The post-stop coast stays out of the tape."""
+    from PIL import Image
+
+    folder.mkdir(exist_ok=True, parents=True)
+    final = task.save_state()
+    onset = getattr(task, "diagnostic_onset", None)
+    if onset:
+        (folder / "first_replan.pkl").write_bytes(pickle.dumps(onset))
+    if checkpoint:
+        (folder / "before.pkl").write_bytes(pickle.dumps(checkpoint))
+    (folder / "failure.pkl").write_bytes(pickle.dumps(final))
+    if tape.raw is None or not len(tape.sim_time):
+        return
+    raw = tape.raw
+    np.savetxt(
+        folder / "loads.csv",
+        np.column_stack(
+            (
+                raw["time"],
+                np.linalg.norm(raw["ft"][:, :, :3], axis=2),
+                np.max(np.abs(raw["tau"].reshape(-1, 2, 7)), axis=2),
+            )
+        ),
+        delimiter=",",
+        header="time_s,left_n,right_n,left_peak_nm,right_peak_nm",
+    )
+    cam = mujoco.MjvCamera()
+    cam.distance, cam.elevation = 0.49, -19
+    cam.azimuth = float(np.rad2deg(task.base_yaw())) + 80
+    hits = []
+    force = np.zeros(6)
+    for ci, contact in enumerate(task.data.contact):
+        if (
+            contact.geom1 not in task.robot_all_geom_ids
+            and contact.geom2 not in task.robot_all_geom_ids
+        ):
+            continue
+        mujoco.mj_contactForce(task.model, task.data, ci, force)
+        if abs(force[0]) >= 0.5:
+            hits.append(
+                {
+                    "xyz": contact.pos.tolist(),
+                    "normal_n": float(abs(force[0])),
+                    "geoms": [
+                        task.model.geom(g).name if g >= 0 else "flex"
+                        for g in (contact.geom1, contact.geom2)
+                    ],
+                }
+            )
+    if hits and task.metrics.first_failures_s:
+        cam.lookat[:] = max(hits, key=lambda h: h["normal_n"])["xyz"]
+    else:
+        arm = next((e["arm"] for e in reversed(task.stage_events) if "arm" in e), "R")
+        cam.lookat[:] = task.data.site_xpos[task.tcp_site[arm]]
+    details = {
+        "stop_s": float(task.data.time),
+        "reason": tape.meta.reject_reason,
+        "contacts": hits,
+        "probe": tape.meta.metrics["probe"],
+        "versions": tape.meta.metrics["versions"],
+    }
+    (folder / "contacts.json").write_text(json.dumps(details, indent=2))
+    try:
+
+        def snapshot(name: str) -> None:
+            Image.fromarray(task.render(cam, width=480, height=360)).save(
+                folder / (name + ".png")
+            )
+
+        snapshot("failure")
+        cam.azimuth -= 160
+        snapshot("opposite")
+        cam.azimuth += 160
+        for arm in "LR":
+            task.set_arm(arm, task.data.qpos[task.arm_qadr[arm]])
+        task.step(10)
+        snapshot("coast_20ms")
+        if checkpoint:
+            task.load_state(checkpoint)
+            snapshot("before")
+        if onset:
+            task.load_state(onset)
+            arm = next(e["arm"] for e in reversed(task.stage_events) if "arm" in e)
+            cam.lookat[:] = task.data.site_xpos[task.tcp_site[arm]]
+            snapshot("first_replan")
+    finally:
+        task.load_state(final)
 
 
 def _run_self_test() -> int:

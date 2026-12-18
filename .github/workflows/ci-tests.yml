@@ -79,6 +79,7 @@ jobs:
               - 'rlinf/*/__init__.py'
               - 'toolkits/auto_placement/**'
             embodied_filter: &embodied
+              - 'feibian/tank_deflash/**/*.py'
               - *shared
               - 'rlinf/robotics/**'
               - 'rlinf/workers/actor/async_ppo_fsdp_worker.py'

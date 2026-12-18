@@ -43,6 +43,22 @@ SIXFORCE_FLANGE_Z_M = 0.019
 MAX_GRIP_FORCE_N = 108.0
 RATED_GRIP_FORCE_N = 300.0
 STROKE_HALF_CLOSED_M = 0.0022
+SOUTH_STOP_GEOM_NAMES = ("table_south_stop_l", "table_south_stop_r")
+TABLE_WIDTH_X_M = 1.00
+TABLE_LENGTH_Y_M = 1.80
+TABLE_X_CENTER_M = 0.90
+TABLE_Y_BACK_EDGE_M = 0.78
+ESTOP_GEOM_NAMES = (
+    "estop_box_body",
+    "estop_yellow_plate",
+    "estop_red_btn",
+    "cycle_green_btn",
+    "cycle_orange_btn",
+)
+
+
+def _fmt_vec(vals: list[float]) -> str:
+    return " ".join(f"{v:.4f}" for v in vals)
 
 
 def copy_gripper_assets(src_mj_dir: Path, dst_gripper_dir: Path) -> dict:
@@ -612,6 +628,12 @@ def build_scene(
     meta: dict,
     out_scene_xml: Path,
     out_layout_json: Path,
+    *,
+    include_south_stops: bool = False,
+    table_width_x: float = TABLE_WIDTH_X_M,
+    table_length_y: float = TABLE_LENGTH_Y_M,
+    table_x_center: float = TABLE_X_CENTER_M,
+    table_y_back: float = TABLE_Y_BACK_EDGE_M,
 ) -> None:
     """Create complete V2 SX12 workstation scene XML & layout JSON referencing robot_xml."""
     src_scene_dir = template_scene_xml.parent.resolve()
@@ -619,6 +641,59 @@ def build_scene(
 
     tree = ET.parse(template_scene_xml)
     root = tree.getroot()
+    wb = root.find("worldbody")
+    hx = 0.5 * float(table_width_x)
+    hy = 0.5 * float(table_length_y)
+    tx_c = float(table_x_center)
+    ty_back = float(table_y_back)
+    ty_front = ty_back - float(table_length_y)
+    ty_c = 0.5 * (ty_front + ty_back)
+    chute_half_w = min(0.53, hx - 0.01)
+    estop_dx = (tx_c - hx) - 0.34
+    estop_dy = ty_front - (-0.82)
+
+    table_overrides: dict[str, tuple[list[float], list[float]]] = {
+        "table_top": ([tx_c, ty_c, 0.802], [hx, hy, 0.015]),
+        "table_apron": ([tx_c, ty_c, 0.762], [hx - 0.04, hy - 0.04, 0.025]),
+        "table_leg_fl": ([tx_c - hx + 0.06, ty_back - 0.08, 0.3295], [0.03, 0.03, 0.4625]),
+        "table_leg_fr": ([tx_c - hx + 0.06, ty_front + 0.08, 0.3295], [0.03, 0.03, 0.4625]),
+        "table_leg_bl": ([tx_c + hx - 0.06, ty_back - 0.08, 0.3295], [0.03, 0.03, 0.4625]),
+        "table_leg_br": ([tx_c + hx - 0.06, ty_front + 0.08, 0.3295], [0.03, 0.03, 0.4625]),
+        "table_bar_l": ([tx_c, ty_back - 0.08, 0.027], [hx - 0.06, 0.02, 0.02]),
+        "table_bar_r": ([tx_c, ty_front + 0.08, 0.027], [hx - 0.06, 0.02, 0.02]),
+        "table_front_rail": ([tx_c - hx - 0.012, ty_c, 0.795], [0.014, hy + 0.01, 0.020]),
+    }
+
+    if wb is not None:
+        for geom in list(wb.findall("geom")):
+            gn = geom.get("name", "")
+            if (not include_south_stops) and gn in SOUTH_STOP_GEOM_NAMES:
+                wb.remove(geom)
+                continue
+            if gn in table_overrides:
+                pos_v, size_v = table_overrides[gn]
+                geom.set("pos", _fmt_vec(pos_v))
+                geom.set("size", _fmt_vec(size_v))
+            elif gn in ESTOP_GEOM_NAMES:
+                p = [float(v) for v in geom.get("pos", "0 0 0").split()]
+                p[0] += estop_dx
+                p[1] += estop_dy
+                geom.set("pos", _fmt_vec(p))
+            elif gn.startswith("chute_floor_col_"):
+                p = [float(v) for v in geom.get("pos", "0 0 0").split()]
+                s = [float(v) for v in geom.get("size", "0.53 0.03 0.016").split()]
+                p[0] = tx_c
+                s[0] = chute_half_w
+                geom.set("pos", _fmt_vec(p))
+                geom.set("size", _fmt_vec(s))
+            elif gn.startswith("chute_rail_l_col_"):
+                p = [float(v) for v in geom.get("pos", "0 0 0").split()]
+                p[0] = tx_c - chute_half_w - 0.011
+                geom.set("pos", _fmt_vec(p))
+            elif gn.startswith("chute_rail_r_col_"):
+                p = [float(v) for v in geom.get("pos", "0 0 0").split()]
+                p[0] = tx_c + chute_half_w + 0.011
+                geom.set("pos", _fmt_vec(p))
     for el in root.iter():
         if el.tag == "include":
             f = el.get("file", "")
@@ -636,8 +711,18 @@ def build_scene(
 
     tree.write(out_scene_xml, encoding="utf-8", xml_declaration=True)
 
-    # Enrich layout JSON with exact rail lever arm & 25 cm^2 effective pad area for TankDeflashTask
+    # Enrich layout JSON with exact rail lever arm, 25 cm^2 effective pad area, and updated table dimensions
     layout = json.loads(template_layout_json.read_text(encoding="utf-8"))
+    layout["table_front"] = round(tx_c - hx, 4)
+    layout["table_depth"] = round(float(table_width_x), 4)
+    layout["table_width"] = round(float(table_length_y), 4)
+    layout["table_y_range"] = [round(ty_front, 4), round(ty_back, 4)]
+    if isinstance(layout.get("chute"), dict):
+        layout["chute"] = {
+            **layout["chute"],
+            "x_center": round(tx_c, 4),
+            "inner_width": round(2.0 * chute_half_w, 4),
+        }
     layout["gripper_mode"] = "lpg300_latest"
     layout["gripper_meta"] = {
         **meta,
@@ -690,19 +775,41 @@ def main() -> None:
         default="feibian/tank_deflash/assets/latest_gripper_scene",
         help="Isolated output directory for robot MJCF and complete workstation scene",
     )
+    ap.add_argument(
+        "--scene-only",
+        action="store_true",
+        help="Rebuild only the scene XML and layout JSON, keeping existing gripper assets and robot XML intact",
+    )
+    ap.add_argument(
+        "--with-south-stops",
+        action="store_true",
+        help="Keep template -Y workbench shoulder stops (table_south_stop_l/r) instead of stripping them",
+    )
     args = ap.parse_args()
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    meta = copy_gripper_assets(Path(args.assembled_mj_dir), out_dir / "gripper")
     robot_xml = out_dir / "cruzr_s2_latest_gripper.xml"
-    build_robot_mjcf(
-        base_robot_xml=Path(args.base_robot),
-        gripper_dir=out_dir / "gripper",
-        meta=meta,
-        out_robot_xml=robot_xml,
-    )
+    if args.scene_only:
+        meta_path = out_dir / "gripper" / "gripper_meta.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(
+                f"Expected existing {meta_path} when running with --scene-only"
+            )
+        if not robot_xml.exists():
+            raise FileNotFoundError(
+                f"Expected existing {robot_xml} when running with --scene-only"
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    else:
+        meta = copy_gripper_assets(Path(args.assembled_mj_dir), out_dir / "gripper")
+        build_robot_mjcf(
+            base_robot_xml=Path(args.base_robot),
+            gripper_dir=out_dir / "gripper",
+            meta=meta,
+            out_robot_xml=robot_xml,
+        )
     build_scene(
         template_scene_xml=Path(args.template_scene),
         template_layout_json=Path(args.template_layout),
@@ -710,6 +817,7 @@ def main() -> None:
         meta=meta,
         out_scene_xml=out_dir / "tank_deflash_latest_gripper.xml",
         out_layout_json=out_dir / "scene_layout_latest_gripper.json",
+        include_south_stops=bool(args.with_south_stops),
     )
 
 
