@@ -33,7 +33,9 @@ import numpy as np
 
 from .config import EpisodeSpec, RecoveryKind, SkillKind, SkillPhase
 from .ik_solver import (
+    UPRIGHT_ERGO_SEED,
     GuardedDiffIK,
+    human_forehand_clamp_orientation,
     pad_brace_orientation,
     rotmat_to_rotvec,
     tool_rot,
@@ -188,46 +190,29 @@ def _untuck_arms_to_ready(
     ik: GuardedDiffIK,
     step_cb: Callable[[SkillPhase], None],
 ) -> None:
-    """Guaranteed 0-contact two-stage unfold from tucked ``home_q`` into ergonomic ready pose.
+    """Guaranteed 0-contact unfold from ``DATA_COLLECT_POSE_LEFT`` into upright ergonomic ready pose.
 
-    Stage 1 lifts both arms position-only to high open air in front of the table
-    (avoiding wrist-flip plunges into ``table_top`` or swings into ``plc_post_se``).
-    Stage 2 pulls shoulders slightly inward and aligns both wrists into the clean
-    ergonomic branch so every downstream IK waypoint tracks with <2 mm error and 0 N contact.
+    Targets ``UPRIGHT_ERGO_SEED`` directly when the straight-line path from the current
+    posture is strictly collision-free (>= 45 mm clearance and same wrist branch, giving
+    < 1 mm IK error and < 5 deg wrist motion from ``DATA_COLLECT_POSE_LEFT``). Otherwise
+    solves full 6-DOF clearance-guarded IK without overwriting solved wrist joints.
     """
     th = float(env.station_spec.table_height_m)
-    base_pos, u_fwd, u_left, _ = env.get_base_frame()
+    base_pos, u_fwd, u_left, u_up = env.get_base_frame()
     q_start = {s: env.get_arm_qpos(s).copy() for s in ("L", "R")}
     p_hi = {
-        "L": base_pos + 0.30 * u_fwd + 0.22 * u_left,
-        "R": base_pos + 0.30 * u_fwd - 0.16 * u_left,
+        "L": base_pos + 0.34 * u_fwd + 0.24 * u_left,
+        "R": base_pos + 0.34 * u_fwd - 0.24 * u_left,
     }
-    p_hi["L"][2] = th + 0.48
-    p_hi["R"][2] = th + 0.48
+    p_hi["L"][2] = th + 0.44
+    p_hi["R"][2] = th + 0.44
 
-    # Solve ergonomic ready posture directly via IK (identical across POSITION_FF and MIT_PHASE4)
-    # and pick a scratch-verified >= 45 mm clearance path (direct or 1-midpoint inward tuck).
     d_sc = ik._scratch
     wps_arm: dict[str, list[np.ndarray]] = {}
     for s in ("L", "R"):
         lo, hi = ik.arm_limits[s]
         qh = q_start[s]
-        res = ik.solve_arm_ik(
-            s,
-            p_hi[s],
-            None,
-            site_kind="tcp",
-            q_init=ik.ergo_seed[s],
-            max_iters=32,
-            check_clearance=True,
-            safe_margin=0.025,
-        )
-        q_tgt = res.q.copy()
-        q_tgt[3] = float(np.clip(max(float(q_tgt[3]), -1.25), lo[3], hi[3]))
-        q_tgt[4] = -2.50 if s == "L" else -0.55
-        q_tgt[5] = -1.20
-        q_tgt[6] = 0.20 if s == "L" else -0.15
-        q_tgt = np.clip(q_tgt, lo, hi)
+        q_upright = np.clip(UPRIGHT_ERGO_SEED[s], lo, hi).copy()
 
         def _score_seg(seg_wps: list[np.ndarray]) -> float:
             mc = 1.0
@@ -243,14 +228,47 @@ def _untuck_arms_to_ready(
                 prev = wp
             return mc
 
+        # Fast-path: when already in DATA_COLLECT_POSE_LEFT wrist branch with >= 45 mm
+        # direct clearance, unfold smoothly to UPRIGHT_ERGO_SEED with zero branch jump!
+        direct_upright_c = _score_seg([q_upright])
+        if abs(float(qh[4] - q_upright[4])) < 1.2 and direct_upright_c >= 0.045:
+            wps_arm[s] = [q_upright]
+            continue
+
+        # General fallback (e.g. crouched 77 cm station): solve full 6-DOF IK to high ready
+        # pose with outward C2b orientation; NEVER overwrite wrist joints post-IK.
+        rot_ready = human_forehand_clamp_orientation(
+            s,
+            u_fwd - 0.15 * u_up,
+            u_up,
+            pitch_into_sheet_rad=0.0,
+            robot_fwd=u_fwd,
+            robot_left=u_left,
+        )
+        res = ik.solve_arm_ik(
+            s,
+            p_hi[s],
+            rot_ready,
+            site_kind="tcp",
+            q_init=qh,
+            q_ref_bias=q_upright,
+            rot_weight=0.30,
+            max_iters=40,
+            pos_tol_m=0.002,
+            check_clearance=True,
+            safe_margin=0.025,
+            allow_reseed=True,
+        )
+        q_tgt = res.q.copy() if res.pos_err_m <= 0.015 else q_upright
+
         best_wps = [q_tgt]
         best_c = _score_seg(best_wps)
         if best_c < 0.045:
             sgn = 1.0 if s == "L" else -1.0
-            for q0 in (1.6 * sgn, 1.2 * sgn, 0.8 * sgn):
-                for q1 in (-1.05, -0.85, -1.25):
-                    for q2 in (-0.2 * sgn, 0.2 * sgn):
-                        for q3 in (-1.65, -1.35):
+            for q0 in (1.7 * sgn, 1.3 * sgn, 0.9 * sgn):
+                for q1 in (-1.35, -1.10, -1.50):
+                    for q2 in (0.4 * sgn, 0.0):
+                        for q3 in (-1.40, -1.15):
                             qm = np.clip(
                                 np.array(
                                     [
@@ -259,8 +277,8 @@ def _untuck_arms_to_ready(
                                         q2,
                                         q3,
                                         0.5 * (qh[4] + q_tgt[4]),
-                                        -0.4,
-                                        -0.6 * sgn,
+                                        0.5 * (qh[5] + q_tgt[5]),
+                                        0.5 * (qh[6] + q_tgt[6]),
                                     ],
                                     dtype=np.float64,
                                 ),
@@ -291,7 +309,7 @@ def _untuck_arms_to_ready(
     for st_idx in range(n_stages):
         q_next_wp = {s: wps_arm[s][st_idx] for s in ("L", "R")}
         max_dq = max(float(np.max(np.abs(q_next_wp[s] - q_prev[s]))) for s in ("L", "R"))
-        n_steps = max(20, int(math.ceil(max_dq / 0.065)))
+        n_steps = max(24, int(math.ceil(max_dq / 0.032)))
         for k in range(1, n_steps + 1):
             a = _q5(k / float(n_steps))
             for s in ("L", "R"):
@@ -300,11 +318,15 @@ def _untuck_arms_to_ready(
                 env.command_gripper(s, 1.0)
             step_cb(SkillPhase.APPROACH)
         q_prev = {s: q_next_wp[s].copy() for s in ("L", "R")}
-    for _ in range(4):
+    for k_set in range(45):
         for s in ("L", "R"):
             env.command_arm(s, q_prev[s])
             env.command_gripper(s, 1.0)
         step_cb(SkillPhase.APPROACH)
+        if k_set >= 4 and max(
+            float(np.max(np.abs(env.get_arm_qpos(s) - q_prev[s]))) for s in ("L", "R")
+        ) < 0.0012:
+            break
 
 
 def _safe_move_joint_guarded(
@@ -429,8 +451,9 @@ def _safe_move_joint_guarded(
                 env.command_arm(other, hold_other_arm_q)
             step_cb(phase)
             q_prev = qk
-    # Eight settle ticks so MIT_PHASE4 PD tracking converges cleanly without momentum overshoot.
-    for _ in range(8):
+    # Settle up to 16 ticks (early exit once within 0.020 rad) so MIT_PHASE4 PD tracking
+    # converges cleanly after large branch/shoulder moves without momentum overshoot.
+    for k_set in range(16):
         env.command_arm(arm, q_tgt)
         env.command_gripper(arm, open_frac)
         if brace_hold_cb is not None:
@@ -438,6 +461,8 @@ def _safe_move_joint_guarded(
         elif hold_other_arm_q is not None:
             env.command_arm(other, hold_other_arm_q)
         step_cb(phase)
+        if k_set >= 4 and float(np.max(np.abs(env.get_arm_qpos(arm) - q_tgt))) < 0.020:
+            break
     return q_tgt
 
 
@@ -530,13 +555,25 @@ class RolloutResult:
     align_improvement_m: float = 0.0
 
 
-class BimanualBrace:
-    """Closed-loop silicone-pad tank stabilizer with normal-force & shear regulation.
+_SILICONE_BACK_OFFSET_IN_TCP = np.array([-0.0433, 0.0, -0.0353], dtype=np.float64)
 
-    Never hardcodes a fixed yaw or arm: ``arm`` is chosen geometrically from the
-    live crack-tip and brace target poses. Maintains active normal force in
-    ``[30, 42] N`` (strictly capped ``<= 48 N``), resists tangential tank slip,
-    monitors tilt ``< 2.5 deg``, and repositions cleanly if the crack tip travels far.
+
+class BimanualBrace:
+    """Unified dual-arm coupled Jacobian-transpose impedance brace for L and R arms.
+
+    Works identically on both ``L`` and ``R`` arms and in both ``MIT_PHASE4`` and
+    ``POSITION_FF`` control modes:
+      1. Uses live MuJoCo collision-hull raycasts (``env.raycast_tank_surface``) for
+         exact surface Z and outward normal (never visual meshes).
+      2. Supports both human open-jaw silicone-back press (``press_mode="silicone_back"``,
+         ``open_frac=1.0``, C2b camera UP) and closed-jaw flat-pad press
+         (``press_mode="flat_pad"``, ``jaw_lift_rad in [0.00, 0.06]``).
+      3. Uses Jacobian-transpose normal + tangential anti-slip preload
+         (``q_cmd = q_contact + Kp^-1 J^T F_des``) with live tank-frame tracking, up to
+         15 N tangential shear counter, and strict ``j4/j5/j6 <= 16 Nm`` wrist clamping.
+      4. Implements peel-to-brace snap-unload feedforward: immediately sheds 12 N of
+         normal preload for 4-6 ticks (~0.10 s) whenever ``active_welds`` drops or
+         ``dF_peel/dt < -200 N/s`` so rebound peaks stay ``<= 45 N`` and tilt ``<= 2.0 deg``.
     """
 
     def __init__(self, env: Any, ik: GuardedDiffIK) -> None:
@@ -545,14 +582,44 @@ class BimanualBrace:
         self.active: bool = False
         self.arm: str = "L"
         self.flash_side: str = "neg_y"
+        self.press_mode: str = "flat_pad"
+        self.site_kind: str = "pad"
+        self.jaw_lift_rad: float = 0.02
         self.anchor_pos: np.ndarray = np.zeros(3, dtype=np.float64)
         self.normal: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self.rot_target: np.ndarray = np.eye(3, dtype=np.float64)
-        self.target_force_n: float = 36.0
-        self.max_force_n: float = 43.0
+        self.target_force_n: float = 34.0
+        self.max_force_n: float = 42.0
+        self.max_shear_n: float = 15.0
+        self.max_wrist_torque_nm: float = 16.0
+        self.snap_shed_n: float = 12.0
+        self.snap_shed_ticks: int = 5
         self.q_cmd: np.ndarray = np.zeros(7, dtype=np.float64)
         self.grip_open_frac: float = 0.0
         self._last_reposition_time: float = -1e9
+        # Coupled impedance & snap-unload runtime state
+        self._contact_q: np.ndarray | None = None
+        self._wrist_lock_q: np.ndarray | None = None
+        self._anchor_local_3: np.ndarray | None = None
+        self._normal_local_3: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        self._tank_xy0: np.ndarray | None = None
+        self._force_cmd_n: float = 0.0
+        self._prev_active_welds: int | None = None
+        self._prev_caller_welds: int | None = None
+        self._prev_peel_force_n: float | None = None
+        self._snap_shed_rem: int = 0
+        self._snap_shed_cur_n: float = 0.0
+        nv = int(env.model.nv)
+        self._jacp_buf = np.zeros((3, nv), dtype=np.float64)
+        self._jacr_buf = np.zeros((3, nv), dtype=np.float64)
+
+    def _active_site_id(self, arm: str | None = None) -> int:
+        side = self.arm if arm is None else arm
+        return int(
+            self.env.tcp_site_id[side]
+            if self.site_kind == "tcp"
+            else self.env.pad_site_id[side]
+        )
 
     def _move_arm_smooth(
         self,
@@ -588,56 +655,52 @@ class BimanualBrace:
         flash_side: str,
         crack_pos: np.ndarray,
         peel_lip_pos: np.ndarray | None = None,
+        target_local_xy: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, bool]:
-        """Select a safe high-crown brace point well separated from the peel arm."""
-        task = getattr(self.env, "task", None)
-        if task is not None:
-            R_tank = task.tank_rotmat()
-            p_tank = self.env.data.xpos[task.tank_body]
-            # Prefer high flat crown zones that avoid rim collisions and stay clear of peel arm.
-            if flash_side == "pos_y" and arm == "R" and "pos_y_shoulder" in getattr(task, "thick_zones", {}):
-                tz = task.thick_zones["pos_y_shoulder"]
-                p_w = p_tank + R_tank @ np.asarray(tz["pos_in_tank"], dtype=np.float64)
-                n_w = _normalize(R_tank @ np.asarray(tz.get("normal_in_tank", [0.0, 0.0, 1.0]), dtype=np.float64))
-                p_sh = self.env.data.xpos[self.ik.shoulder_body_id[arm]]
-                if float(np.linalg.norm(p_w - p_sh)) <= 0.78:
-                    return p_w, n_w, True
-            if flash_side == "pos_y" and arm == "L" and "pos_y_front_edge" in getattr(task, "front_edge_press_zones", {}):
-                z = task.front_edge_press_zones["pos_y_front_edge"]
-                p_w = p_tank + R_tank @ np.asarray(z["pos_in_tank"], dtype=np.float64)
-                n_w = _normalize(R_tank @ np.asarray(z.get("normal_in_tank", [0.0, 0.0, 1.0]), dtype=np.float64))
-                return p_w, n_w, True
-            if flash_side == "neg_y" and "neg_y_front_edge" in getattr(task, "front_edge_press_zones", {}):
-                import mujoco
+        """Select a raycasted collision-hull brace point well separated from the peel arm."""
+        if target_local_xy is not None and hasattr(self.env, "raycast_tank_surface_local"):
+            hit = self.env.raycast_tank_surface_local(
+                float(target_local_xy[0]), float(target_local_xy[1]), normal_out=True
+            )
+            if hit is not None:
+                return hit[0], hit[1], True
 
-                z = task.front_edge_press_zones["neg_y_front_edge"]
-                # Place L brace on centered-right crown (+0.02, -0.31) with raycasted surface Z
-                # so downward brace torque directly opposes R's roll torque (tilt ~0.8 deg, met=0).
-                p_top = p_tank + R_tank @ np.array([0.02, -0.31, 0.65], dtype=np.float64)
-                gid = np.array([-1], dtype=np.int32)
-                d_ray = mujoco.mj_ray(
-                    self.env.model,
-                    self.env.data,
-                    p_top,
-                    np.array([0.0, 0.0, -1.0], dtype=np.float64),
-                    None,
-                    1,
-                    -1,
-                    gid,
-                )
-                if d_ray > 0.0:
-                    p_w = np.array([p_top[0], p_top[1], float(p_top[2] - d_ray)], dtype=np.float64)
-                else:
-                    p_w = p_tank + R_tank @ np.asarray(z["pos_in_tank"], dtype=np.float64)
-                n_w = _normalize(R_tank @ np.asarray(z.get("normal_in_tank", [0.0, 0.0, 1.0]), dtype=np.float64))
-                if peel_lip_pos is None or float(np.linalg.norm(p_w[:2] - peel_lip_pos[:2])) >= 0.22:
-                    return p_w, n_w, True
+        # Verified static-optimal flat-dome / flat-crown local candidates per (flash_side, arm).
+        if flash_side == "neg_y":
+            cands = (
+                ((-0.04, -0.22), (-0.10, -0.24), (0.00, -0.31))
+                if arm == "L"
+                else ((0.04, -0.22), (-0.04, -0.24), (-0.08, -0.24))
+            )
+        else:
+            cands = (
+                ((0.04, 0.20), (0.02, 0.22), (0.06, 0.22))
+                if arm == "L"
+                else ((-0.12, 0.16), (-0.14, 0.16), (-0.12, 0.12))
+            )
+
+        if hasattr(self.env, "raycast_tank_surface_local"):
+            p_sh = self.env.data.xpos[self.ik.shoulder_body_id[arm]]
+            for lx, ly in cands:
+                hit = self.env.raycast_tank_surface_local(lx, ly, normal_out=True)
+                if hit is None:
+                    continue
+                p_w, n_w = hit
+                if float(np.linalg.norm(p_w - p_sh)) > 0.82:
+                    continue
+                if peel_lip_pos is not None and float(np.linalg.norm(p_w[:2] - peel_lip_pos[:2])) < 0.18:
+                    continue
+                return p_w, n_w, True
 
         bt = self.env.get_brace_target(flash_side, np.asarray(crack_pos, dtype=np.float64))
         if not bt.get("valid", False):
             return np.zeros(3), np.array([0.0, 0.0, 1.0]), False
         p_tgt = np.asarray(bt["pos_3"], dtype=np.float64)
         n_surf = _normalize(bt["normal_3"], np.array([0.0, 0.0, 1.0]))
+        if hasattr(self.env, "raycast_tank_surface"):
+            hit = self.env.raycast_tank_surface((float(p_tgt[0]), float(p_tgt[1])), normal_out=True)
+            if hit is not None:
+                p_tgt, n_surf = hit
         return p_tgt, n_surf, True
 
     def engage(
@@ -649,49 +712,81 @@ class BimanualBrace:
         step_cb: Callable[[SkillPhase], None],
         hold_other_arm_q: np.ndarray | None = None,
         peel_lip_pos: np.ndarray | None = None,
+        *,
+        target_local_xy: tuple[float, float] | None = None,
+        press_mode: str = "flat_pad",
+        jaw_lift_rad: float = 0.02,
+        forward_hint: np.ndarray | None = None,
     ) -> bool:
-        """Approach above tank brace zone via guarded Cartesian transit and press cleanly."""
+        """Approach raycasted tank brace zone via high-air transit and ramp impedance preload."""
+        if press_mode not in ("flat_pad", "silicone_back"):
+            raise ValueError(f"Expected press_mode in ('flat_pad', 'silicone_back'), got {press_mode!r}")
         self.arm = arm
         self.flash_side = flash_side
-        self.target_force_n = float(np.clip(target_force_n, 26.0, 38.0))
-        self.grip_open_frac = 0.0
+        self.press_mode = press_mode
+        self.target_force_n = float(np.clip(target_force_n, 20.0, 40.0))
+        self.jaw_lift_rad = float(np.clip(jaw_lift_rad, 0.00, 0.06))
         other = "R" if arm == "L" else "L"
 
-        p_tgt, n_surf, valid = self._select_brace_target(
-            arm, flash_side, crack_pos, peel_lip_pos=peel_lip_pos
+        p_surf, n_surf, valid = self._select_brace_target(
+            arm,
+            flash_side,
+            crack_pos,
+            peel_lip_pos=peel_lip_pos,
+            target_local_xy=target_local_xy,
         )
         if not valid:
             self.active = False
             return False
 
-        rot_pad = self.ik.pad_brace_orientation(n_surf, arm, jaw_lift_rad=0.18)
+        if press_mode == "silicone_back":
+            self.site_kind = "tcp"
+            self.grip_open_frac = 1.0
+            rot_tgt = self.ik.silicone_back_brace_orientation(
+                n_surf, arm, forward_hint=forward_hint, pitch_rad=-0.10
+            )
+            p_site_tgt = p_surf - rot_tgt @ _SILICONE_BACK_OFFSET_IN_TCP
+        else:
+            self.site_kind = "pad"
+            self.grip_open_frac = 0.0
+            rot_tgt = self.ik.pad_brace_orientation(
+                n_surf, arm, forward_hint=forward_hint, jaw_lift_rad=self.jaw_lift_rad
+            )
+            p_site_tgt = p_surf.copy()
 
-        # 1. Transit cleanly to high overhead hover strictly above the tank's -X crown ridge
-        # (z >= table_h + 0.42 m), then descend straight vertically to p_pre (+6.5 cm above target)
-        # so the pad never clips the higher adjacent crown slope during lateral transit.
+        # Pre-position gripper to required state (open for silicone_back, closed for flat_pad)
+        # before transiting over the tank so jaws never swing near the hull.
+        arm_idx = 0 if arm == "L" else 1
+        q_pre_grip = self.env.get_arm_qpos(arm).copy()
+        for _ in range(14):
+            g_now = float(self.env.read_gripper_open_frac()[arm_idx])
+            if abs(g_now - self.grip_open_frac) < 0.08:
+                break
+            self.env.command_arm(arm, q_pre_grip)
+            self.env.command_gripper(arm, self.grip_open_frac)
+            if hold_other_arm_q is not None:
+                self.env.command_arm(other, hold_other_arm_q)
+            step_cb(SkillPhase.APPROACH)
+
         th = float(self.env.station_spec.table_height_m)
-        z_hov = max(float(p_tgt[2]) + 0.14, th + 0.42)
-        p_hover = p_tgt.copy()
+        z_hov = max(float(p_site_tgt[2]) + 0.15, th + 0.44)
+        p_hover = p_site_tgt.copy()
         p_hover[2] = z_hov
-        p_pre = p_tgt + 0.032 * n_surf
+        p_pre = p_site_tgt + 0.032 * n_surf
 
-        q_seed = (
-            self.ik.ergo_seed[arm]
-            if arm == "L"
-            else self.ik._best_wrist_seed(arm, rot_pad, "pad", use_scratch_qpos=False)
-        )
+        q_seed = self.ik._best_wrist_seed(arm, rot_tgt, self.site_kind, use_scratch_qpos=False)
         ik_hover = self.ik.solve_arm_ik(
             arm,
             p_hover,
-            rot_pad,
-            site_kind="pad",
+            rot_tgt,
+            site_kind=self.site_kind,
             q_init=q_seed,
             rot_weight=0.38,
             max_iters=32,
             check_clearance=True,
             allow_tank_contact=False,
             safe_margin=0.016,
-            allow_reseed=(arm != "L"),
+            allow_reseed=True,
         )
         _safe_move_joint_guarded(
             self.env,
@@ -706,23 +801,27 @@ class BimanualBrace:
             avoid_flash_zone=True,
             hold_other_arm_q=hold_other_arm_q,
         )
+
+        if hasattr(self.env, "set_active_front_press"):
+            self.env.set_active_front_press(arm, flash_side)
+
         self.q_cmd = _move_cartesian_guarded(
             self.env,
             self.ik,
             arm,
             p_pre,
-            rot_pad,
-            "pad",
+            rot_tgt,
+            self.site_kind,
             self.grip_open_frac,
             SkillPhase.BRACE_PRESS,
             step_cb,
             max_speed_mps=0.16,
             pos_tol_m=0.010,
             rot_tol_rad=0.14,
-            max_steps=45,
+            max_steps=50,
             allow_tank_contact=True,
-            safe_margin=0.010,
-            stop_on_force_n=4.0,
+            safe_margin=0.008,
+            stop_on_force_n=3.5,
             hold_other_arm_q=hold_other_arm_q,
         )
 
@@ -731,132 +830,278 @@ class BimanualBrace:
                 self.env.command_arm(other, hold_other_arm_q)
             step_cb(ph)
 
-        # Closed-loop gentle descent onto tank surface until target normal force is reached.
-        engaged = False
-        for _ in range(115):
-            p_pad, r_pad = self.env.get_site_pose(self.env.pad_site_id[arm])
+        # Gentle closed-loop touchdown until light contact (6 N) — zero touchdown slam!
+        site_id = self._active_site_id(arm)
+        touched = False
+        for _ in range(95):
+            p_site, r_site = self.env.get_site_pose(site_id)
             f_w, _ = _ext_wrench_world(self.env, arm)
             f_n = abs(float(np.dot(f_w, n_surf)))
             f_mag = float(np.linalg.norm(f_w))
-
-            if f_n >= 0.85 * self.target_force_n or f_mag >= self.target_force_n:
-                engaged = True
+            tfn = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(arm, 0.0))
+            if max(f_n, f_mag, tfn) >= 6.0:
+                touched = True
                 break
-
-            err_tan = (p_tgt - p_pad) - float(np.dot(p_tgt - p_pad, n_surf)) * n_surf
-            v_tan = np.clip(1.6 * err_tan, -0.030, 0.030)
-            v_desc = -0.050 if f_n < 4.0 else -0.028
+            err_tan = (p_site_tgt - p_site) - float(np.dot(p_site_tgt - p_site, n_surf)) * n_surf
+            v_tan = np.clip(1.8 * err_tan, -0.025, 0.025)
+            v_desc = -0.042 if max(f_n, f_mag) < 2.0 else -0.020
             v_cmd = v_tan + v_desc * n_surf
-            w_cmd = 2.2 * rotmat_to_rotvec(rot_pad @ r_pad.T)
-
-            # Check clearance against LIVE physical pose so virtual PD spring preload
-            # into the compliant silicone pad is not artificially halted while keeping
-            # all metal/jaw geoms strictly off the tank hull.
-            live_clr = self.ik.min_clearance(self.env.data, arm, allow_tank_contact=True)
+            w_cmd = 2.2 * rotmat_to_rotvec(rot_tgt @ r_site.T)
+            _, det_td, *_ = self.ik.clearance_breakdown(self.env.data, arm, allow_tank_contact=True)
+            clr_hard = min(float(det_td["d_tank_metal"]), float(det_td["d_tank_non_hand"]))
             q_next = self.ik.step_differential_ik(
                 arm,
                 v_cmd,
                 w_cmd,
-                site_kind="pad",
+                site_kind=self.site_kind,
                 dt=0.02,
-                max_dq_rad=0.028,
-                check_clearance=(live_clr < 0.011),
+                max_dq_rad=0.022,
+                check_clearance=(clr_hard < 0.004),
                 allow_tank_contact=True,
                 q_cur=self.q_cmd,
                 rot_weight=0.35,
-                safe_margin=0.008,
+                safe_margin=0.004,
             )
             self.q_cmd = q_next
             self.env.command_arm(arm, q_next)
             self.env.command_gripper(arm, self.grip_open_frac)
             _cb(SkillPhase.BRACE_PRESS)
 
-        p_pad_final, _ = self.env.get_site_pose(self.env.pad_site_id[arm])
-        self.anchor_pos = p_pad_final.copy()
+        # Anchor coupled impedance state directly in the live tank frame.
+        p_site_td, _ = self.env.get_site_pose(site_id)
+        p_tk = self.env.data.xpos[self.env.task.tank_body].copy()
+        R_tk = self.env.task.tank_rotmat().copy()
+        q_td = self.env.get_arm_qpos(arm).copy()
+
+        self.anchor_pos = p_site_td.copy()
         self.normal = n_surf.copy()
-        self.rot_target = rot_pad.copy()
+        self.rot_target = rot_tgt.copy()
+        self._contact_q = q_td.copy()
+        self._wrist_lock_q = q_td[4:7].copy()
+        self._anchor_local_3 = R_tk.T @ (p_site_td - p_tk)
+        self._normal_local_3 = _normalize(R_tk.T @ n_surf, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        self._tank_xy0 = p_tk[:2].copy()
+        self._force_cmd_n = 10.0
+        self._prev_active_welds = int(np.sum(self.env.data.eq_active > 0.5))
+        self._prev_caller_welds = None
+        self._prev_peel_force_n = None
+        self._snap_shed_rem = 0
+        self._snap_shed_cur_n = 0.0
+        self.q_cmd = q_td.copy()
         self.active = True
         self._last_reposition_time = float(self.env.data.time)
-        # Settle brace force firmly for 6 ticks before peel arm moves so tank is pinned.
-        for _ in range(6):
-            self.hold_step()
+
+        # Smoothly ramp Jacobian-transpose normal preload to target_force_n over 14 ticks.
+        engaged = False
+        for _ in range(14):
+            fn_live = self.hold_step()
             _cb(SkillPhase.BRACE_PRESS)
-        return engaged or True
+            if fn_live >= 0.72 * self.target_force_n:
+                engaged = True
+        return bool(engaged or touched)
 
-    def hold_step(self, target_force_n: float | None = None) -> float:
-        """One 50 Hz closed-loop force + tangential shear damping step for the brace arm.
+    def hold_step(
+        self,
+        target_force_n: float | None = None,
+        *,
+        active_welds: int | None = None,
+        peel_force_n: float | None = None,
+        oppose_dir_xy: np.ndarray | None = None,
+        peel_force_vec_world: np.ndarray | None = None,
+    ) -> float:
+        """One 50 Hz Jacobian-transpose coupled impedance step with anti-slip shear & snap-unload FF.
 
+        Works identically for L and R arms in both ``MIT_PHASE4`` and ``POSITION_FF``.
         Returns live normal contact force magnitude (N).
         """
         if not self.active:
             return 0.0
-        f_des = (
-            self.target_force_n
-            if target_force_n is None
-            else float(np.clip(target_force_n, 26.0, 44.0))
-        )
-        p_pad, r_pad = self.env.get_site_pose(self.env.pad_site_id[self.arm])
-        f_w, _ = _ext_wrench_world(self.env, self.arm)
-        n_s = self.normal
-        f_n = abs(float(np.dot(f_w, n_s)))
+
+        arm = self.arm
+        m = self.env.model
+        d = self.env.data
+        site_id = self._active_site_id(arm)
+        q_live = self.env.get_arm_qpos(arm)
+        p_site, r_site = self.env.get_site_pose(site_id)
+        f_w, _ = _ext_wrench_world(self.env, arm)
+
+        p_tk = d.xpos[self.env.task.tank_body]
+        R_tk = self.env.task.tank_rotmat()
+        if self._contact_q is None or self._anchor_local_3 is None or self._tank_xy0 is None:
+            # Lazily initialize impedance anchor if a caller mutated active=True directly.
+            self._contact_q = q_live.copy()
+            self._wrist_lock_q = q_live[4:7].copy()
+            self._anchor_local_3 = R_tk.T @ (p_site - p_tk)
+            self._normal_local_3 = _normalize(R_tk.T @ self.normal, np.array([0.0, 0.0, 1.0]))
+            self._tank_xy0 = p_tk[:2].copy()
+            self._force_cmd_n = float(self.target_force_n)
+            self._prev_active_welds = int(np.sum(d.eq_active > 0.5))
+
+        n_live = _normalize(R_tk @ self._normal_local_3, self.normal)
+        self.normal = n_live
+        f_n = abs(float(np.dot(f_w, n_live)))
         f_mag = float(np.linalg.norm(f_w))
-        tfn = float(self.env.task._filtered_tank_fn.get(self.arm, 0.0))
+        tfn = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(arm, 0.0))
+        f_eff = max(f_n, tfn)
         _, _, _, tilt_deg = self.env.get_tank_pose_se2()
 
-        # Increase press smoothly if tank begins tilting, while strictly honoring <= 48 N cap.
-        if tilt_deg > 1.0:
-            f_des = min(43.0, f_des + 5.0 * min(1.0, tilt_deg - 1.0))
+        # 1. Peel-to-brace snap-unload feedforward: detect weld break or sharp tension drop
+        # (dF_peel/dt < -200 N/s) and immediately shed 12 N normal preload for 4-6 ticks (~0.10 s).
+        eq_welds = int(np.sum(d.eq_active > 0.5))
+        eq_dropped = self._prev_active_welds is not None and eq_welds < self._prev_active_welds
+        self._prev_active_welds = eq_welds
+        caller_dropped = False
+        if active_welds is not None:
+            cw = int(active_welds)
+            if self._prev_caller_welds is not None and cw < self._prev_caller_welds:
+                caller_dropped = True
+            self._prev_caller_welds = cw
+        weld_dropped = eq_dropped or caller_dropped
 
-        # Smooth upward relief above 43.5 N normal / 45.5 N total / 46.5 N direct tank contact
-        # (or if metal/jaw clearance tightens below 9 mm) so brace stays rock-solid at 32-44 N
-        # while NEVER exceeding the 52 N quality gate or touching tank metal.
-        live_clr = self.ik.min_clearance(self.env.data, self.arm, allow_tank_contact=True)
-        relieving = f_n > 43.5 or f_mag > 45.5 or tfn > 46.5 or live_clr < 0.009
-        if relieving:
-            over = max(f_n - 42.5, f_mag - 44.5, tfn - 45.5, 0.0)
-            v_n = min(0.085, 0.008 * over)
-            if live_clr < 0.009:
-                v_n = max(v_n, 0.045)
+        peel_snapped = False
+        if peel_force_n is not None:
+            pf_cur = float(peel_force_n)
+            if self._prev_peel_force_n is not None and (pf_cur - self._prev_peel_force_n) / 0.02 < -200.0:
+                peel_snapped = True
+            self._prev_peel_force_n = pf_cur
+
+        if weld_dropped or peel_snapped:
+            self._snap_shed_rem = self.snap_shed_ticks
+            self._snap_shed_cur_n = self.snap_shed_n
+            # Immediately release stored downward spring deflection so tank settling never rebounds!
+            self._contact_q = q_live.copy()
+            self._force_cmd_n = max(12.0, self._force_cmd_n - self.snap_shed_n)
+        elif self._snap_shed_rem > 0:
+            self._snap_shed_rem -= 1
+            self._snap_shed_cur_n = self.snap_shed_n * (
+                float(self._snap_shed_rem) / float(max(self.snap_shed_ticks, 1))
+            )
         else:
-            f_err = f_des - f_n
-            if abs(f_err) < 2.0:
-                v_n = 0.0
-            else:
-                v_n = -float(np.clip(0.0026 * f_err, -0.036, 0.036))
+            self._snap_shed_cur_n = 0.0
 
-        # Tangential position hold + shear damping to stop tank sliding under peel load.
-        err_pos = self.anchor_pos - p_pad
-        err_tan = err_pos - float(np.dot(err_pos, n_s)) * n_s
-        f_tan = f_w - float(np.dot(f_w, n_s)) * n_s
-        v_tan = np.clip(1.8 * err_tan - 0.0005 * f_tan, -0.035, 0.035)
-
-        v_cmd = v_tan + v_n * n_s
-        w_cmd = 2.0 * rotmat_to_rotvec(self.rot_target @ r_pad.T)
-
-        # Never let check_clearance freeze an upward relief move (moving along +n_s
-        # increases clearance and sheds force).
-        q_next = self.ik.step_differential_ik(
-            self.arm,
-            v_cmd,
-            w_cmd,
-            site_kind="pad",
-            dt=0.02,
-            max_dq_rad=0.036 if relieving else 0.028,
-            check_clearance=(not relieving and live_clr < 0.011),
-            allow_tank_contact=True,
-            q_cur=self.q_cmd,
-            rot_weight=0.30,
-            safe_margin=0.008,
+        # 2. Normal force regulation + free-air soft-recontact guard + reactive force ceiling.
+        # Use instantaneous F/T force (not EMA-filtered tfn) so air gaps during snap-unload
+        # drops are detected immediately before the arm can accelerate into a recontact slam.
+        in_air_gap = max(f_n, f_mag) < 3.5
+        f_base = (
+            self.target_force_n
+            if target_force_n is None
+            else float(np.clip(target_force_n, 14.0, 42.0))
         )
-        # Mild PD windup bleed above 46.0 N guarantees peak_brace_force <= 50 N without
-        # collapsing brace preload during high-tension peel.
-        if f_n > 46.0 or f_mag > 47.0 or tfn > 47.0:
-            q_live = self.env.get_arm_qpos(self.arm)
-            bleed = float(np.clip(0.25 + 0.06 * max(f_n - 46.0, f_mag - 47.0, tfn - 47.0), 0.25, 0.65))
+        if in_air_gap:
+            # Never drive full downward force across an air gap; feather-touch gently until
+            # contact resumes so recontact impact stays well below 45 N.
+            self._contact_q = q_live.copy()
+            f_tgt = 5.0
+            self._force_cmd_n = min(self._force_cmd_n, 5.0)
+        else:
+            if tilt_deg > 0.8 and self._snap_shed_rem == 0:
+                f_base = min(40.0, f_base + 4.5 * min(1.0, tilt_deg - 0.8))
+            f_tgt = max(12.0, f_base - self._snap_shed_cur_n)
+            if f_eff > 37.5 or f_mag > 40.5:
+                over = max(f_eff - 37.5, f_mag - 40.5, 0.0)
+                f_tgt = max(10.0, f_tgt - 1.8 * over)
+                self._contact_q = self._contact_q + 0.65 * (q_live - self._contact_q)
+            elif f_n < 0.70 * f_tgt and self._snap_shed_rem == 0:
+                # Closed-loop gentle normal boost when compliant tank/pad settles.
+                f_tgt = min(40.0, f_tgt + min(4.0, 0.35 * (f_tgt - f_n)))
+
+            self._force_cmd_n = float(
+                np.clip(
+                    self._force_cmd_n + np.clip(f_tgt - self._force_cmd_n, -14.0, 2.2),
+                    10.0,
+                    40.5,
+                )
+            )
+
+        # 3. Tangential anti-slip shear counter (up to 15 N, clamped inside pad friction cone).
+        p_anchor_live = p_tk + R_tk @ self._anchor_local_3
+        self.anchor_pos = p_anchor_live.copy()
+        if in_air_gap:
+            f_tan = np.zeros(3, dtype=np.float64)
+        else:
+            drift_3 = np.array(
+                [float(p_tk[0] - self._tank_xy0[0]), float(p_tk[1] - self._tank_xy0[1]), 0.0],
+                dtype=np.float64,
+            )
+            drift_tan = drift_3 - float(np.dot(drift_3, n_live)) * n_live
+            err_pad = p_anchor_live - p_site
+            err_pad_tan = err_pad - float(np.dot(err_pad, n_live)) * n_live
+            f_tan = -900.0 * drift_tan + 650.0 * err_pad_tan
+
+            if peel_force_vec_world is not None:
+                fp_w = np.asarray(peel_force_vec_world, dtype=np.float64).reshape(3)
+                fp_tan = fp_w - float(np.dot(fp_w, n_live)) * n_live
+                f_tan = f_tan - 0.85 * fp_tan
+            elif oppose_dir_xy is not None and (peel_force_n is not None and float(peel_force_n) > 6.0):
+                od = np.array([float(oppose_dir_xy[0]), float(oppose_dir_xy[1]), 0.0], dtype=np.float64)
+                od_tan = od - float(np.dot(od, n_live)) * n_live
+                od_n = float(np.linalg.norm(od_tan))
+                if od_n > 1e-6:
+                    alpha = float(np.clip((float(peel_force_n) - 6.0) / 30.0, 0.0, 1.0))
+                    f_tan = f_tan + (od_tan / od_n) * (self.max_shear_n * alpha)
+
+            shear_cap = min(self.max_shear_n, 0.45 * self._force_cmd_n)
+            f_tan_norm = float(np.linalg.norm(f_tan))
+            if f_tan_norm > shear_cap and f_tan_norm > 1e-9:
+                f_tan = f_tan * (shear_cap / f_tan_norm)
+
+        # Force exerted BY gripper ON tank: normal push (-n_live) + tangential shear counter.
+        f_des_on_tank = -self._force_cmd_n * n_live + f_tan
+
+        # 4. Jacobian-transpose preload: q_cmd = q_contact + Kp^-1 J^T F_des
+        # Works identically in MIT_PHASE4 and POSITION_FF via get_arm_effective_kp().
+        dof = self.env.arm_dof_idx[arm]
+        kp = (
+            self.env.get_arm_effective_kp(arm)
+            if hasattr(self.env, "get_arm_effective_kp")
+            else self.env.get_arm_mit_kp(arm)
+        )
+        mujoco.mj_jacSite(m, d, self._jacp_buf, self._jacr_buf, site_id)
+        Jp = self._jacp_buf[:, dof]
+        Jr = self._jacr_buf[:, dof]
+        dq_f = (Jp.T @ f_des_on_tank) / kp
+
+        # Gentle orientation stabilization keeps silicone pad / jaw-backs flat on hull.
+        rot_err = rotmat_to_rotvec(self.rot_target @ r_site.T)
+        dq_rot = (Jr.T @ (10.0 * rot_err)) / kp
+
+        # Smoothly track q_contact to live physical contact posture (prevents windup on settle,
+        # while retaining short-term physical stiffness against sudden tilt lift).
+        if in_air_gap or self._snap_shed_rem > 0:
+            self._contact_q = q_live.copy()
+        else:
+            track_alpha = 0.12 if tilt_deg > 0.5 else 0.25
+            self._contact_q = self._contact_q + track_alpha * (q_live - self._contact_q)
+
+        lo, hi = self.ik.arm_limits[arm]
+        q_desired = np.clip(self._contact_q + dq_f + 0.35 * dq_rot, lo, hi)
+        if self._wrist_lock_q is not None:
+            # Blend wrist joints gently toward initial contact orientation before torque clamp.
+            q_desired[4:7] = 0.65 * q_desired[4:7] + 0.35 * self._wrist_lock_q
+
+        # Strict j4/j5/j6 wrist torque clamp (<= 16 Nm total including gravity bias).
+        tau_g_w = d.qfrc_bias[dof][4:7]
+        w_lim = float(self.max_wrist_torque_nm)
+        lo_dq_w = (-w_lim - tau_g_w) / kp[4:7]
+        hi_dq_w = (w_lim - tau_g_w) / kp[4:7]
+        q_desired[4:7] = q_live[4:7] + np.clip(q_desired[4:7] - q_live[4:7], lo_dq_w, hi_dq_w)
+
+        max_step = (
+            0.012
+            if in_air_gap
+            else (0.045 if (self._snap_shed_rem > 0 or f_eff > 37.5) else 0.018)
+        )
+        q_next = np.clip(self.q_cmd + np.clip(q_desired - self.q_cmd, -max_step, max_step), lo, hi)
+
+        # Final reactive bleed if contact force approaches hard ceiling.
+        if f_eff > 40.5 or f_mag > 43.0:
+            bleed = float(np.clip(0.45 + 0.08 * max(f_eff - 40.5, f_mag - 43.0), 0.45, 0.85))
             q_next = q_next + bleed * (q_live - q_next)
+
         self.q_cmd = q_next
-        self.env.command_arm(self.arm, q_next)
-        self.env.command_gripper(self.arm, self.grip_open_frac)
+        self.env.command_arm(arm, q_next)
+        self.env.command_gripper(arm, self.grip_open_frac)
         return f_n
 
     def maybe_reposition(
@@ -879,14 +1124,17 @@ class BimanualBrace:
         if float(np.linalg.norm(p_new - self.anchor_pos)) < min_shift_m:
             return False
 
-        # Verify new target is cleanly reachable without crossing the peel arm.
         n_new = _normalize(bt["normal_3"], np.array([0.0, 0.0, 1.0]))
-        rot_new = self.ik.pad_brace_orientation(n_new, self.arm, jaw_lift_rad=0.18)
+        rot_new = (
+            self.ik.silicone_back_brace_orientation(n_new, self.arm)
+            if self.press_mode == "silicone_back"
+            else self.ik.pad_brace_orientation(n_new, self.arm, jaw_lift_rad=self.jaw_lift_rad)
+        )
         ik_chk = self.ik.solve_arm_ik(
             self.arm,
             p_new + 0.02 * n_new,
             rot_new,
-            site_kind="pad",
+            site_kind=self.site_kind,
             q_init=self.q_cmd,
             max_iters=20,
             check_clearance=True,
@@ -902,13 +1150,12 @@ class BimanualBrace:
                 self.env.command_arm(other, hold_other_arm_q)
             step_cb(ph)
 
-        # Lift 4 cm off tank, slide over, re-press.
-        p_pad, _ = self.env.get_site_pose(self.env.pad_site_id[self.arm])
+        p_site, _ = self.env.get_site_pose(self._active_site_id())
         ik_up = self.ik.solve_arm_ik(
             self.arm,
-            p_pad + 0.045 * self.normal,
+            p_site + 0.045 * self.normal,
             self.rot_target,
-            site_kind="pad",
+            site_kind=self.site_kind,
             q_init=self.q_cmd,
             max_iters=18,
             check_clearance=True,
@@ -922,6 +1169,8 @@ class BimanualBrace:
             self.target_force_n,
             step_cb,
             hold_other_arm_q=hold_other_arm_q,
+            press_mode=self.press_mode,
+            jaw_lift_rad=self.jaw_lift_rad,
         )
 
     def release(
@@ -929,7 +1178,7 @@ class BimanualBrace:
         step_cb: Callable[[SkillPhase], None],
         hold_other_arm_q: np.ndarray | None = None,
     ) -> None:
-        """Lift brace pad gently off the tank and deactivate brace."""
+        """Zero preload, lift brace cleanly off the tank, and clear active front-press state."""
         if not self.active:
             return
         other = "R" if self.arm == "L" else "L"
@@ -939,12 +1188,14 @@ class BimanualBrace:
                 self.env.command_arm(other, hold_other_arm_q)
             step_cb(ph)
 
-        p_pad, _ = self.env.get_site_pose(self.env.pad_site_id[self.arm])
+        # Bleed preload immediately to live posture before lifting straight up.
+        self.q_cmd = self.env.get_arm_qpos(self.arm).copy()
+        p_site, _ = self.env.get_site_pose(self._active_site_id())
         ik_up = self.ik.solve_arm_ik(
             self.arm,
-            p_pad + 0.12 * self.normal,
+            p_site + 0.12 * self.normal,
             self.rot_target,
-            site_kind="pad",
+            site_kind=self.site_kind,
             q_init=self.q_cmd,
             max_iters=20,
             check_clearance=True,
@@ -952,30 +1203,79 @@ class BimanualBrace:
         )
         self._move_arm_smooth(ik_up.q, SkillPhase.RETREAT, _cb, max_step_rad=0.055, min_steps=8)
         self.active = False
+        self._contact_q = None
+        self._wrist_lock_q = None
+        self._anchor_local_3 = None
+        self._tank_xy0 = None
+        self._snap_shed_rem = 0
+        self._snap_shed_cur_n = 0.0
+        if hasattr(self.env, "set_active_front_press"):
+            self.env.set_active_front_press(None)
 
     def snapshot_controller_state(self) -> dict[str, Any]:
         return {
             "active": self.active,
             "arm": self.arm,
             "flash_side": self.flash_side,
+            "press_mode": self.press_mode,
+            "site_kind": self.site_kind,
+            "jaw_lift_rad": self.jaw_lift_rad,
             "anchor_pos": self.anchor_pos.copy(),
             "normal": self.normal.copy(),
             "rot_target": self.rot_target.copy(),
             "target_force_n": self.target_force_n,
             "q_cmd": self.q_cmd.copy(),
             "grip_open_frac": self.grip_open_frac,
+            "contact_q": None if self._contact_q is None else self._contact_q.copy(),
+            "wrist_lock_q": None if self._wrist_lock_q is None else self._wrist_lock_q.copy(),
+            "anchor_local_3": None if self._anchor_local_3 is None else self._anchor_local_3.copy(),
+            "normal_local_3": self._normal_local_3.copy(),
+            "tank_xy0": None if self._tank_xy0 is None else self._tank_xy0.copy(),
+            "force_cmd_n": float(self._force_cmd_n),
+            "prev_active_welds": self._prev_active_welds,
+            "prev_caller_welds": self._prev_caller_welds,
+            "prev_peel_force_n": self._prev_peel_force_n,
+            "snap_shed_rem": int(self._snap_shed_rem),
+            "snap_shed_cur_n": float(self._snap_shed_cur_n),
         }
 
     def restore_controller_state(self, state: dict[str, Any]) -> None:
         self.active = bool(state["active"])
         self.arm = str(state["arm"])
         self.flash_side = str(state["flash_side"])
+        self.press_mode = str(state.get("press_mode", "flat_pad"))
+        self.site_kind = str(state.get("site_kind", "pad"))
+        self.jaw_lift_rad = float(state.get("jaw_lift_rad", 0.02))
         self.anchor_pos = np.asarray(state["anchor_pos"], dtype=np.float64).copy()
         self.normal = np.asarray(state["normal"], dtype=np.float64).copy()
         self.rot_target = np.asarray(state["rot_target"], dtype=np.float64).copy()
         self.target_force_n = float(state["target_force_n"])
         self.q_cmd = np.asarray(state["q_cmd"], dtype=np.float64).copy()
         self.grip_open_frac = float(state["grip_open_frac"])
+        self._contact_q = (
+            None if state.get("contact_q") is None else np.asarray(state["contact_q"], dtype=np.float64).copy()
+        )
+        self._wrist_lock_q = (
+            None if state.get("wrist_lock_q") is None else np.asarray(state["wrist_lock_q"], dtype=np.float64).copy()
+        )
+        self._anchor_local_3 = (
+            None if state.get("anchor_local_3") is None else np.asarray(state["anchor_local_3"], dtype=np.float64).copy()
+        )
+        self._normal_local_3 = np.asarray(
+            state.get("normal_local_3", [0.0, 0.0, 1.0]), dtype=np.float64
+        ).copy()
+        self._tank_xy0 = (
+            None if state.get("tank_xy0") is None else np.asarray(state["tank_xy0"], dtype=np.float64).copy()
+        )
+        self._force_cmd_n = float(state.get("force_cmd_n", self.target_force_n))
+        self._prev_active_welds = state.get("prev_active_welds")
+        self._prev_caller_welds = state.get("prev_caller_welds")
+        self._prev_peel_force_n = state.get("prev_peel_force_n")
+        self._snap_shed_rem = int(state.get("snap_shed_rem", 0))
+        self._snap_shed_cur_n = float(state.get("snap_shed_cur_n", 0.0))
+
+
+CoupledImpedanceBrace = BimanualBrace
 
 
 class CrackTipPeel:

@@ -413,10 +413,10 @@ class VisualDRSpec:
 class QualityGateSpec:
     """Strict physical acceptance criteria — zero silent passes."""
 
-    min_broken_seams_long: int = 6
-    min_broken_ratio_long: float = 0.20
-    min_broken_seams_short: int = 5
-    min_broken_ratio_short: float = 0.24
+    min_broken_seams_long: int = 33
+    min_broken_ratio_long: float = 1.0
+    min_broken_seams_short: int = 21
+    min_broken_ratio_short: float = 1.0
     min_align_improvement_m: float = 0.02
     min_clamped_break_ratio: float = 0.70
     max_single_arm_ext_force_n: float = 75.0
@@ -424,12 +424,16 @@ class QualityGateSpec:
     max_wrist_torque_nm: float = 20.5
     max_tank_tilt_deg: float = 3.0
     max_robot_table_contacts: int = 0
+    max_robot_conveyor_contacts: int = 0
+    max_robot_plc_contacts: int = 0
+    max_robot_self_contacts: int = 0
     max_metal_tank_contacts: int = 0
     max_non_hand_tank_contacts: int = 0
+    max_camera_flash_peak_n: float = 3.0
     max_replay_tcp_rmse_mm: float = 5.0
     min_episode_steps_50hz: int = 40
-    max_episode_duration_s: float = 65.0
-    require_no_ear_premature_break: bool = False
+    max_episode_duration_s: float = 80.0
+    require_no_ear_premature_break: bool = True
     require_no_pos_y_sheet_tear: bool = True
     require_funnel_in_basin: bool = True
     min_funnel_broken_seams_max: int = 0

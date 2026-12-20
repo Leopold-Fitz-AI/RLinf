@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Integration tests for SE(2) tank-frame long-flash (neg_y) removal."""
+"""Integration tests for two-stage SE(2) tank-frame long-flash (neg_y) removal."""
 
 from __future__ import annotations
 
@@ -37,15 +37,30 @@ from feibian.tank_deflash.batch_datagen.tape import (
 )
 
 
+def _assert_zero_contacts(metrics: dict[str, object], context: str) -> None:
+    """Assert zero contact violations across all six monitored contact channels."""
+    for key in (
+        "robot_table_contacts",
+        "metal_tank_contacts",
+        "non_hand_tank_contacts",
+        "robot_conveyor_contacts",
+        "robot_plc_contacts",
+        "robot_self_contacts",
+    ):
+        assert int(metrics.get(key, 0)) == 0, (
+            f"{context}: expected {key}==0, got {metrics.get(key)}"
+        )
+
+
 @pytest.mark.parametrize(
     "control_mode",
     [ControlMode.POSITION_FF, ControlMode.MIT_PHASE4],
     ids=["position_ff", "mit_phase4"],
 )
-def test_long_flash_ear_and_apron_detachment_and_replay(
+def test_long_flash_full_strip_detachment_and_replay(
     control_mode: ControlMode,
 ) -> None:
-    """Verify zero-contact long-flash ear+apron peel, quality gate, and exact open-loop replay."""
+    """Verify 33/33 long-flash detachment, zero contacts, <2 mm replay, and branching."""
     env = CalibratedDeflashEnv(
         station=StationKind.FRONT_95CM,
         control_mode=control_mode,
@@ -67,30 +82,47 @@ def test_long_flash_ear_and_apron_detachment_and_replay(
             adhesion_level="nominal",
             peel_angle_deg=62.0,
         )
+        tag = f"peel_long_fixed/{control_mode.value}"
         result = executor.run_episode(spec, capture_branch_snapshot=True)
-        assert result.success, f"Long peel failed ({control_mode.value}): {result.failure_reason}"
+        assert result.success, f"Long peel failed ({tag}): {result.failure_reason}"
         assert result.branch_snapshot is not None
+        assert "_ctrl_meta" in result.branch_snapshot
         assert result.branch_snapshot["_ctrl_meta"].get("two_stage_long") is True
 
         tape = build_tape_from_rollout(result, env)
-        gate_ok, reasons = evaluate_quality_gate(tape, QualityGateSpec())
-        assert gate_ok, f"Long quality gate failed ({control_mode.value}): {reasons}"
+        strict_gate = QualityGateSpec(
+            min_broken_seams_long=33,
+            min_broken_ratio_long=1.0,
+            require_no_ear_premature_break=True,
+        )
+        gate_ok, reasons = evaluate_quality_gate(tape, strict_gate)
+        assert gate_ok, f"Strict 33/33 quality gate failed ({tag}): {reasons}"
 
         metrics = result.metrics
-        assert metrics["broken_neg_y"] >= 8
-        assert metrics["robot_table_contacts"] == 0
-        assert metrics["metal_tank_contacts"] == 0
-        assert metrics["non_hand_tank_contacts"] == 0
+        assert metrics["broken_neg_y"] == 33
+        assert metrics["clips_broken"] == 3
+        assert metrics["ear_premature_break"] is False
         assert metrics["clamped_break_ratio"] >= 0.70
-        assert metrics["max_tank_tilt_deg"] <= 3.0
+        assert metrics["use_vel_ff"] is True
+        _assert_zero_contacts(metrics, tag)
+
+        cam_peaks = metrics.get("camera_flash_peak_n") or {}
+        cam_max = max((float(v) for v in cam_peaks.values()), default=0.0)
+        assert cam_max <= 3.0, f"{tag}: camera_flash_peak_n={cam_max:.2f} N > 3.0 N"
+        assert float(metrics["peak_brace_force"]) <= 52.0
+        assert float(metrics["peak_ext_force_max"]) <= 75.0
+        assert float(metrics["max_tank_tilt_deg"]) <= 3.0
 
         phase_ids = {int(p) for p in tape.phase_id.tolist()}
         assert int(SkillPhase.BRACE_PRESS) in phase_ids
-        assert int(SkillPhase.EAR_PEEL) in phase_ids or int(SkillPhase.SEAM_PEEL) in phase_ids
+        assert int(SkillPhase.EAR_PEEL) in phase_ids
+        assert int(SkillPhase.SEAM_PEEL) in phase_ids
+        assert int(SkillPhase.CLIP_POP) in phase_ids
+        assert int(SkillPhase.CARRY_DROP) in phase_ids
         assert float(np.std(tape.tau_arm)) > 0.1
 
-        replay = verify_tape_replay(tape, env, max_rmse_mm=5.0)
-        assert replay["passed"], f"Open-loop VLA replay failed: {replay}"
+        replay = verify_tape_replay(tape, env, max_rmse_mm=2.0)
+        assert replay["passed"], f"Open-loop VLA replay failed ({tag}): {replay}"
         assert replay["broken_match"] is True
         assert replay["max_tcp_rmse_mm"] < 2.0
 
@@ -110,10 +142,13 @@ def test_long_flash_ear_and_apron_detachment_and_replay(
                 peel_angle_deg=66.0,
             )
             branch_res = executor.run_from_snapshot(branch_spec, result.branch_snapshot)
-            assert branch_res.success, f"Long branch failed: {branch_res.failure_reason}"
-            assert branch_res.metrics["broken_neg_y"] >= 8
-            assert branch_res.metrics["robot_table_contacts"] == 0
-            assert branch_res.metrics["metal_tank_contacts"] == 0
-            assert branch_res.metrics["non_hand_tank_contacts"] == 0
+            assert branch_res.success, (
+                f"Long branch failed ({tag}): {branch_res.failure_reason}"
+            )
+            assert branch_res.metrics["broken_neg_y"] == 33
+            assert branch_res.metrics["clips_broken"] == 3
+            assert branch_res.metrics["ear_premature_break"] is False
+            assert branch_res.metrics["use_vel_ff"] is True
+            _assert_zero_contacts(branch_res.metrics, f"{tag}/branch")
     finally:
         env.close()

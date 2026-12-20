@@ -32,8 +32,15 @@ from feibian.tank_deflash.batch_datagen.config import (
 )
 from feibian.tank_deflash.batch_datagen.env_adapter import CalibratedDeflashEnv
 from feibian.tank_deflash.batch_datagen.ik_solver import (
+    UPRIGHT_ERGO_SEED,
     GuardedDiffIK,
+    clamp_orientation,
+    human_forehand_clamp_orientation,
     pad_brace_orientation,
+)
+from feibian.tank_deflash.batch_datagen.primitives import (
+    CoupledImpedanceBrace,
+    _untuck_arms_to_ready,
 )
 from feibian.tank_deflash.tank_deflash_task import tool_rot
 
@@ -495,8 +502,12 @@ def test_geometry_queries_and_safety_metrics() -> None:
             "peak_ext_force_max",
             "peak_brace_force",
             "peak_wrist_torque_nm",
+            "peak_wrist_j4_j6_torque_nm",
             "max_tank_tilt_deg",
             "robot_table_contacts",
+            "robot_conveyor_contacts",
+            "robot_plc_contacts",
+            "robot_self_contacts",
             "metal_tank_contacts",
             "non_hand_tank_contacts",
             "clamped_break_ratio",
@@ -578,5 +589,390 @@ def test_reversible_mode_switch_and_fast_bit_exact_snapshot_restore() -> None:
             assert np.allclose(a["tau_arm_14"], b["tau_arm_14"], atol=1e-10)
             assert np.allclose(a["grip_state_2"], b["grip_state_2"], atol=1e-10)
             assert np.array_equal(a["eq_active"], b["eq_active"])
+    finally:
+        env.close()
+
+
+def test_mit_vel_ff_tracking_and_continuous_lifter_gravity_ff() -> None:
+    """Verify automatic ``qd_des`` FF cuts MIT_PHASE4 lag (<8 mm) & continuous lifter FF (<0.15 deg)."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.LATEST_MOBILE,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        spec = _make_spec(
+            StationKind.LATEST_MOBILE,
+            ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.44,
+            tank_yaw_rad=0.0,
+        )
+        ik = GuardedDiffIK(env)
+
+        def _run_arc(use_vel_ff: bool) -> float:
+            env.use_vel_ff = use_vel_ff
+            env.reset_episode(spec)
+            q0_l = UPRIGHT_ERGO_SEED["L"].copy()
+            q0_r = UPRIGHT_ERGO_SEED["R"].copy()
+            env.data.qpos[env.arm_qpos_idx["L"]] = q0_l
+            env.data.qpos[env.arm_qpos_idx["R"]] = q0_r
+            env.data.qvel[:] = 0.0
+            mujoco.mj_forward(env.model, env.data)
+            env.command_arm("L", q0_l)
+            env.command_arm("R", q0_r)
+            for _ in range(15):
+                env.step_control(phase=SkillPhase.APPROACH)
+
+            p_start, r_start = env.get_site_pose(env.tcp_site_id["L"])
+            q_prev = env.get_arm_qpos("L").copy()
+            errs_mm: list[float] = []
+            z_cur = 0.0
+            # 0.25 m/s linear open-air upward sweep with 6-tick smooth ramp-in
+            for k in range(1, 37):
+                v_z = 0.25 * min(1.0, float(k) / 6.0)
+                z_cur += v_z * 0.02
+                p_tgt = p_start + np.array([0.0, 0.0, z_cur], dtype=np.float64)
+                res = ik.solve_arm_ik(
+                    "L",
+                    p_tgt,
+                    r_start,
+                    site_kind="tcp",
+                    q_init=q_prev,
+                    max_iters=24,
+                    check_clearance=False,
+                )
+                q_prev = res.q.copy()
+                env.step_arm_targets(
+                    q_L=q_prev,
+                    q_R=q0_r,
+                    use_vel_ff=use_vel_ff,
+                    hold_arms=("R",),
+                    phase=SkillPhase.APPROACH,
+                )
+                if use_vel_ff:
+                    assert float(np.max(np.abs(env._qd_cmd["R"]))) == pytest.approx(0.0, abs=1e-12)
+                p_live, _ = env.get_site_pose(env.tcp_site_id["L"])
+                if k >= 8:
+                    errs_mm.append(float(np.linalg.norm(p_live - p_tgt)) * 1000.0)
+            return float(np.mean(errs_mm))
+
+        lag_off_mm = _run_arc(use_vel_ff=False)
+        lag_on_mm = _run_arc(use_vel_ff=True)
+        assert lag_off_mm > 25.0, f"Expected baseline MIT lag > 25 mm without qd_des FF, got {lag_off_mm:.2f} mm"
+        assert lag_on_mm < 8.0, f"Expected MIT lag < 8.0 mm with qd_des FF, got {lag_on_mm:.2f} mm"
+
+        # Continuous lifter static gravity FF holds fixed upright torso < 0.15 deg under
+        # full forward arm extension + simultaneous bimanual brace/peel load (was ~1.04 deg sag).
+        env_up = CalibratedDeflashEnv(
+            station=StationKind.FRONT_95CM,
+            control_mode=ControlMode.MIT_PHASE4,
+        )
+        try:
+            spec_up = _make_spec(
+                StationKind.FRONT_95CM,
+                ControlMode.MIT_PHASE4,
+                tank_x=0.90,
+                tank_y=-0.24,
+                tank_yaw_rad=0.0,
+            )
+            env_up.reset_episode(spec_up)
+            torso_q0 = env_up.data.qpos[env_up.task.lifter_qadr].copy()
+            q_ext_l = np.array([0.85, -1.25, 0.25, -0.55, -2.58, -0.45, -0.88], dtype=np.float64)
+            q_ext_r = np.array([-0.85, -1.25, -0.25, -0.55, 2.58, 0.45, -0.88], dtype=np.float64)
+            env_up.data.qpos[env_up.arm_qpos_idx["L"]] = q_ext_l
+            env_up.data.qpos[env_up.arm_qpos_idx["R"]] = q_ext_r
+            env_up.data.qvel[:] = 0.0
+            mujoco.mj_forward(env_up.model, env_up.data)
+            l_body = int(env_up.model.site_bodyid[env_up.tcp_site_id["L"]])
+            r_body = int(env_up.model.site_bodyid[env_up.tcp_site_id["R"]])
+            env_up.data.xfrc_applied[l_body, :3] = np.array([0.0, 0.0, 32.0])
+            env_up.data.xfrc_applied[r_body, :3] = np.array([0.0, 10.0, -32.0])
+            max_torso_deg = 0.0
+            for _ in range(30):
+                env_up.step_arm_targets(q_L=q_ext_l, q_R=q_ext_r, phase=SkillPhase.SEAM_PEEL)
+                dq_deg = float(
+                    np.max(np.abs(np.rad2deg(env_up.data.qpos[env_up.task.lifter_qadr] - torso_q0)))
+                )
+                max_torso_deg = max(max_torso_deg, dq_deg)
+            env_up.data.xfrc_applied[l_body, :] = 0.0
+            env_up.data.xfrc_applied[r_body, :] = 0.0
+            assert max_torso_deg < 0.15, (
+                f"Expected upright torso drift < 0.15 deg, got {max_torso_deg:.4f} deg"
+            )
+        finally:
+            env_up.close()
+    finally:
+        env.close()
+
+
+def test_upright_ergo_seed_clearance_branch_and_untuck() -> None:
+    """Verify ``UPRIGHT_ERGO_SEED`` clears table/tank by >40 mm with no 177 deg R j4 flip & clean untuck."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.LATEST_MOBILE,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        spec = _make_spec(
+            StationKind.LATEST_MOBILE,
+            ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.44,
+            tank_yaw_rad=0.0,
+        )
+        env.reset_episode(spec)
+        ik = GuardedDiffIK(env)
+
+        q_dc = {s: env.get_arm_qpos(s).copy() for s in ("L", "R")}
+        for s in ("L", "R"):
+            q_seed = UPRIGHT_ERGO_SEED[s]
+            j4_diff_deg = abs(math.degrees(float(q_seed[4] - q_dc[s][4])))
+            assert j4_diff_deg < 15.0, (
+                f"{s} UPRIGHT_ERGO_SEED j4 flipped by {j4_diff_deg:.1f} deg from DATA_COLLECT_POSE_LEFT"
+            )
+            dmin, det, *_ = ik.clearance_breakdown(
+                q_seed,
+                s,
+                allow_tank_contact=False,
+                avoid_flex_sides=("neg_y", "pos_y"),
+            )
+            assert dmin > 0.040, f"{s} UPRIGHT_ERGO_SEED min clearance {dmin * 1000:.1f} mm <= 40 mm ({det})"
+            assert det["d_table"] > 0.040
+            assert det["d_tank_hand"] > 0.040
+            assert det["d_tank_non_hand"] > 0.040
+            assert det["d_flex"] > 0.040
+
+        # Untuck from DATA_COLLECT_POSE_LEFT to ready pose: zero contacts, <2 mm error, zero branch jump
+        _untuck_arms_to_ready(env, ik, lambda ph: env.step_control(phase=ph))
+        sm = env.get_safety_metrics()
+        assert sm["robot_table_contacts"] == 0
+        assert sm["robot_conveyor_contacts"] == 0
+        assert sm["robot_plc_contacts"] == 0
+        assert sm["robot_self_contacts"] == 0
+        assert sm["metal_tank_contacts"] == 0
+        for s in ("L", "R"):
+            q_end = env.get_arm_qpos(s)
+            assert abs(float(q_end[4] - q_dc[s][4])) < 0.25, f"{s} untuck had j4 branch jump"
+            ik._scratch.qpos[:] = env.data.qpos
+            ik._scratch.qpos[ik.arm_qpos_idx[s]] = UPRIGHT_ERGO_SEED[s]
+            mujoco.mj_kinematics(env.model, ik._scratch)
+            p_tgt = ik._scratch.site_xpos[env.tcp_site_id[s]].copy()
+            p_live, _ = env.get_site_pose(env.tcp_site_id[s])
+            err_mm = float(np.linalg.norm(p_live - p_tgt)) * 1000.0
+            assert err_mm < 2.0, f"{s} untuck final error {err_mm:.2f} mm >= 2.0 mm"
+    finally:
+        env.close()
+
+
+def test_mirror_symmetric_human_forehand_outward_c2b_orientation() -> None:
+    """Verify C2b ``+X_pgc`` points outward-forward into open air on BOTH L and R arms in MuJoCo."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.LATEST_MOBILE,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        spec = _make_spec(
+            StationKind.LATEST_MOBILE,
+            ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.44,
+            tank_yaw_rad=0.0,
+        )
+        env.reset_episode(spec)
+        ik = GuardedDiffIK(env)
+        base_pos, u_fwd, u_left, u_up = env.get_base_frame()
+        th = float(env.station_spec.table_height_m)
+
+        for arm, expected_outward, expected_y_sign in (
+            ("L", u_left, +1.0),
+            ("R", -u_left, -1.0),
+        ):
+            r_forehand = human_forehand_clamp_orientation(
+                arm,
+                u_fwd,
+                u_up,
+                pitch_into_sheet_rad=0.04,
+                robot_fwd=u_fwd,
+                robot_left=u_left,
+            )
+            r_clamp_out = clamp_orientation(
+                -u_fwd,
+                u_up,
+                arm,
+                pitch_into_sheet_rad=0.04,
+                robot_fwd=u_fwd,
+                outward_c2b=True,
+            )
+            r_clamp_legacy = clamp_orientation(
+                -u_fwd,
+                u_up,
+                arm,
+                pitch_into_sheet_rad=0.04,
+                robot_fwd=u_fwd,
+                outward_c2b=False,
+            )
+            assert np.allclose(r_forehand, r_clamp_out, atol=1e-6)
+            # Legacy clamp_orientation keeps Y_tcp = +n_sheet on both arms for backward compatibility
+            assert float(np.dot(r_clamp_legacy[:, 1], u_up)) > 0.9
+
+            # Verify actual MuJoCo L_pgc_base_link / R_pgc_base_link +X_pgc camera axis after IK
+            p_tgt = base_pos + 0.56 * u_fwd + (0.20 if arm == "L" else -0.20) * u_left
+            p_tgt[2] = th + 0.30
+            res = ik.solve_arm_ik(
+                arm,
+                p_tgt,
+                r_forehand,
+                site_kind="tcp",
+                q_init=UPRIGHT_ERGO_SEED[arm],
+                max_iters=40,
+                check_clearance=True,
+                allow_reseed=True,
+            )
+            assert res.success, f"{arm} forehand clamp IK failed: {res}"
+            d_sc = ik._scratch
+            d_sc.qpos[:] = env.data.qpos
+            d_sc.qpos[ik.arm_qpos_idx[arm]] = res.q
+            mujoco.mj_kinematics(env.model, d_sc)
+            pgc_bid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_BODY, f"{arm}_pgc_base_link")
+            assert pgc_bid >= 0
+            r_pgc = d_sc.xmat[pgc_bid].reshape(3, 3)
+            x_pgc = r_pgc[:, 0]
+            y_pgc = r_pgc[:, 1]
+            assert float(np.dot(x_pgc, expected_outward)) > 0.85, (
+                f"{arm} C2b +X_pgc={x_pgc} did not point outward along {expected_outward}"
+            )
+            assert float(np.dot(y_pgc, u_up)) * expected_y_sign > 0.85, (
+                f"{arm} +Y_pgc={y_pgc} did not match expected sign {expected_y_sign}"
+            )
+    finally:
+        env.close()
+
+
+def test_coupled_impedance_brace_snap_unload_both_arms() -> None:
+    """Verify ``CoupledImpedanceBrace`` holds peak <=45 N & tilt <=2.0 deg on 45 N snap-unload (L & R)."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.LATEST_MOBILE,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        ik = GuardedDiffIK(env)
+        spec = _make_spec(
+            StationKind.LATEST_MOBILE,
+            ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.44,
+            tank_yaw_rad=0.0,
+        )
+        for arm, loc_xy, peel_loc, u_dir_raw in (
+            ("L", (-0.02, -0.22), np.array([0.14, -0.26, 0.14]), np.array([0.22, -0.46, 0.86])),
+            ("R", (0.04, -0.22), np.array([-0.14, -0.26, 0.14]), np.array([-0.22, -0.46, 0.86])),
+        ):
+            env.reset_episode(spec)
+            _untuck_arms_to_ready(env, ik, lambda ph: env.step_control(phase=ph))
+            other = "R" if arm == "L" else "L"
+            q_other = env.get_arm_qpos(other).copy()
+            br = CoupledImpedanceBrace(env, ik)
+            crack_pos = env.get_crack_tip_frenet("neg_y")["pos_3"]
+            engaged = br.engage(
+                arm,
+                "neg_y",
+                crack_pos,
+                34.0,
+                lambda ph: env.step_control(phase=ph),
+                hold_other_arm_q=q_other,
+                target_local_xy=loc_xy,
+                press_mode="flat_pad",
+                jaw_lift_rad=0.02,
+            )
+            assert engaged is True, f"{arm} CoupledImpedanceBrace failed to engage"
+
+            env._reset_peak_trackers()
+            tk_b = env.task.tank_body
+            u_dir = u_dir_raw / float(np.linalg.norm(u_dir_raw))
+            welds = 33
+            for k in range(55):
+                if k < 10:
+                    pf = 45.0 * (k + 1) / 10.0
+                elif k < 25:
+                    pf = 45.0
+                else:
+                    pf = 0.0
+                    welds = 32
+                r_tk = env.task.tank_rotmat()
+                p_tk = env.data.xpos[tk_b]
+                p_app = p_tk + r_tk @ peel_loc
+                f_app = pf * u_dir
+                env.data.xfrc_applied[tk_b, :3] = f_app
+                env.data.xfrc_applied[tk_b, 3:] = np.cross(p_app - env.data.xipos[tk_b], f_app)
+                br.hold_step(active_welds=welds, peel_force_n=pf, peel_force_vec_world=f_app)
+                env.command_arm(other, q_other)
+                env.step_control(phase=SkillPhase.SEAM_PEEL)
+            env.data.xfrc_applied[tk_b, :] = 0.0
+
+            sm = env.get_safety_metrics()
+            assert sm["peak_brace_force"] <= 45.0, (
+                f"{arm} snap-unload peak_brace_force={sm['peak_brace_force']:.1f} N > 45.0 N"
+            )
+            assert sm["max_tank_tilt_deg"] <= 2.0, (
+                f"{arm} snap-unload tilt={sm['max_tank_tilt_deg']:.2f} deg > 2.0 deg"
+            )
+            assert sm["peak_wrist_j4_j6_torque_nm"] <= 16.0
+            assert sm["metal_tank_contacts"] == 0
+            assert sm["non_hand_tank_contacts"] == 0
+            assert int(env.task.metrics.soft_top_hits) == 0
+    finally:
+        env.close()
+
+
+def test_raycast_tank_collision_hull_and_two_stage_feasibility() -> None:
+    """Verify ``raycast_tank_surface`` hits true collision hulls (~0.238 m, not 0.2157 m visual) & 2-stage check."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.LATEST_MOBILE,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        spec = _make_spec(
+            StationKind.LATEST_MOBILE,
+            ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.44,
+            tank_yaw_rad=0.0,
+        )
+        env.reset_episode(spec)
+        ik = GuardedDiffIK(env)
+
+        hit = env.raycast_tank_surface_local(0.06, 0.12, normal_out=True)
+        assert hit is not None
+        p_w, n_w = hit
+        p_loc = env.task.tank_rotmat().T @ (p_w - env.data.xpos[env.task.tank_body])
+        # True collision hull Z at (+0.06, +0.12) is ~0.2377 m (visual mesh is 0.2157 m, -22 mm error!)
+        assert 0.232 <= float(p_loc[2]) <= 0.244, (
+            f"Expected collision hull z_loc ~0.238 m at (+0.06, +0.12), got {p_loc[2]:.4f} m"
+        )
+        assert float(np.linalg.norm(n_w)) == pytest.approx(1.0, abs=1e-6)
+        assert float(n_w[2]) > 0.85
+
+        # Direct world-frame raycast matches local-frame raycast identically
+        hit_w = env.raycast_tank_surface((float(p_w[0]), float(p_w[1])), normal_out=True)
+        assert hit_w is not None
+        assert np.allclose(hit_w[0], p_w, atol=1e-6)
+        assert np.allclose(hit_w[1], n_w, atol=1e-6)
+
+        # Full two-stage feasibility certifies nominal South long & West short poses and rejects OOB
+        ok_long, info_long = ik.check_full_two_stage_feasibility(
+            0.90, -0.44, 0.0, SkillKind.PEEL_LONG_FIXED
+        )
+        assert ok_long is True, f"Nominal PEEL_LONG_FIXED should be feasible: {info_long}"
+        assert info_long["min_sigma"] >= 0.02
+
+        ok_west, info_west = ik.check_full_two_stage_feasibility(
+            0.96, 0.0, math.pi / 2.0, SkillKind.PEEL_SHORT_WEST
+        )
+        assert ok_west is True, f"Nominal PEEL_SHORT_WEST should be feasible: {info_west}"
+        assert info_west["min_sigma"] >= 0.02
+
+        ok_oob, _ = ik.check_full_two_stage_feasibility(
+            1.65, -0.44, 0.0, SkillKind.PEEL_LONG_FIXED
+        )
+        assert ok_oob is False
     finally:
         env.close()

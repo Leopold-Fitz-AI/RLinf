@@ -146,6 +146,7 @@ class CalibratedDeflashEnv:
         assets_root: Path | None = None,
         render_width: int = 224,
         render_height: int = 224,
+        use_vel_ff: bool = False,
     ) -> None:
         self.station_spec: StationSpec = resolve_station_spec(station, assets_root=assets_root)
         self.control_mode: ControlMode = (
@@ -200,7 +201,22 @@ class CalibratedDeflashEnv:
         self._lifter_dofadr = np.array(
             [int(self.model.jnt_dofadr[j]) for j in self.task.lifter_jids], dtype=np.int32
         )
+        self._lifter_kp = np.maximum(
+            self.model.actuator_gainprm[self.task.lifter_act, 0].astype(np.float64).copy(), 1.0
+        )
+        self._lifter_ctrl_lo = np.where(
+            self.model.actuator_ctrllimited[self.task.lifter_act],
+            self.model.actuator_ctrlrange[self.task.lifter_act, 0],
+            -10.0,
+        ).astype(np.float64)
+        self._lifter_ctrl_hi = np.where(
+            self.model.actuator_ctrllimited[self.task.lifter_act],
+            self.model.actuator_ctrlrange[self.task.lifter_act, 1],
+            10.0,
+        ).astype(np.float64)
+        self._torso_target_q = np.asarray(self.station_spec.torso_work_q, dtype=np.float64).copy()
         self._waist_dofadr = int(self.model.jnt_dofadr[self.task.waist_jid])
+        self._waist_kp = max(float(self.model.actuator_gainprm[self.task.waist_act, 0]), 1.0)
         tank_jid = int(self.model.body_jntadr[self.task.tank_body])
         self._tank_dofadr: int = int(self.model.jnt_dofadr[tank_jid]) if tank_jid >= 0 else -1
         self._head_act_ids: list[int] = []
@@ -252,10 +268,19 @@ class CalibratedDeflashEnv:
         self._base_cam_quat: np.ndarray = self.model.cam_quat.copy()
         self._scene_has_baked_calib: bool = bool(self.task.layout.get("real2sim_physics"))
 
-        # Classify table and silicone pad geoms ONCE
+        # Classify table, silicone pad, PLC/chute, and robot collision geoms ONCE
         self._table_top_gid: int = int(
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
         )
+        self._plc_chute_geom_ids: set[int] = set()
+        for gi in range(int(self.model.ngeom)):
+            if self.model.geom_contype[gi] <= 0:
+                continue
+            gn = (mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gi) or "").lower()
+            if gn.startswith("plc_") or gn.startswith("chute_"):
+                self._plc_chute_geom_ids.add(int(gi))
+        self._robot_all_geom_ids: set[int] = {int(g) for g in self.task.robot_all_geom_ids}
+        self._tank_collision_gids: tuple[int, ...] = tuple(sorted(int(g) for g in self.task.tank_geom_ids))
         self._silicone_pad_gids: list[int] = []
         all_hand_geoms = self.task.hand_geom_ids["L"] | self.task.hand_geom_ids["R"]
         for gi in sorted(all_hand_geoms):
@@ -289,6 +314,8 @@ class CalibratedDeflashEnv:
         self._mit_kp_7 = np.asarray(self.mit_params.kp_arm_7, dtype=np.float64)
         self._mit_kd_7 = np.asarray(self.mit_params.kd_arm_7, dtype=np.float64)
         self._mit_lim_7 = np.asarray(self.mit_params.torque_limit_7, dtype=np.float64)
+        self._mit_qd_lim_7 = np.array([2.5, 2.5, 2.5, 2.5, 3.5, 3.5, 3.5], dtype=np.float64)
+        self.use_vel_ff: bool = bool(use_vel_ff)
         s3 = (self.calib.get("real2sim") or {}).get("s3_params") or {}
         self._mit_armature_7 = np.asarray(
             s3.get("armature_7", [0.8, 0.8, 0.56, 0.8, 0.4, 0.8, 0.56]), dtype=np.float64
@@ -306,7 +333,10 @@ class CalibratedDeflashEnv:
         # Controller runtime state (re-initialized in reset_episode)
         self._current_spec: EpisodeSpec | None = None
         self._q_cmd: dict[str, np.ndarray] = {s: self.home_q[s].copy() for s in _ARM_SIDES}
+        self._q_cmd_prev_step: dict[str, np.ndarray] = {s: self.home_q[s].copy() for s in _ARM_SIDES}
         self._qd_cmd: dict[str, np.ndarray] = {s: np.zeros(7, dtype=np.float64) for s in _ARM_SIDES}
+        self._qd_explicit: dict[str, bool] = {"L": False, "R": False}
+        self._vel_ff_hold_arms: set[str] = set()
         self._grip_cmd_frac: dict[str, float] = {"L": 1.0, "R": 1.0}
         self._mit_delay_steps: int = max(
             0, int(round(self.mit_params.transport_lag_s / float(self.model.opt.timestep)))
@@ -325,10 +355,16 @@ class CalibratedDeflashEnv:
         self._peak_ext_force_R: float = 0.0
         self._peak_brace_force: float = 0.0
         self._peak_wrist_torque_nm: float = 0.0
+        self._peak_wrist_j4_j6_torque_nm: float = 0.0
         self._max_tank_tilt_deg: float = 0.0
         self._robot_table_contacts: int = 0
+        self._robot_conveyor_contacts: int = 0
+        self._robot_plc_contacts: int = 0
+        self._robot_self_contacts: int = 0
         self._metal_tank_contacts: int = 0
         self._non_hand_tank_contacts: int = 0
+        self._last_substep_plc_fn: float = 0.0
+        self._last_substep_self_fn: float = 0.0
         self._last_ft_ext: dict[str, np.ndarray] = {
             "L": np.zeros(6, dtype=np.float64),
             "R": np.zeros(6, dtype=np.float64),
@@ -493,7 +529,9 @@ class CalibratedDeflashEnv:
         for s in _ARM_SIDES:
             q_now = self.get_arm_qpos(s)
             self._q_cmd[s] = q_now.copy()
+            self._q_cmd_prev_step[s] = q_now.copy()
             self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+            self._qd_explicit[s] = False
             if self._mit_delay_steps > 0:
                 self._mit_q_buf[s][:] = q_now[None, :]
                 self._mit_qd_buf[s][:] = 0.0
@@ -547,10 +585,16 @@ class CalibratedDeflashEnv:
         self._peak_ext_force_R = 0.0
         self._peak_brace_force = 0.0
         self._peak_wrist_torque_nm = 0.0
+        self._peak_wrist_j4_j6_torque_nm = 0.0
         self._max_tank_tilt_deg = 0.0
         self._robot_table_contacts = 0
+        self._robot_conveyor_contacts = 0
+        self._robot_plc_contacts = 0
+        self._robot_self_contacts = 0
         self._metal_tank_contacts = 0
         self._non_hand_tank_contacts = 0
+        self._last_substep_plc_fn = 0.0
+        self._last_substep_self_fn = 0.0
         # Zero task contact counters cleanly after settle
         tm = self.task.metrics
         tm.robot_table_contacts = 0
@@ -565,6 +609,10 @@ class CalibratedDeflashEnv:
         tm.whole_body_peak_tank_force_n = 0.0
         tm.soft_top_hits = 0
         tm.safety_stop = False
+        if hasattr(tm, "camera_flash_peak_n"):
+            tm.camera_flash_peak_n = {}
+        if hasattr(tm, "first_failures_s"):
+            tm.first_failures_s.clear()
 
     # ------------------------------------------------------------------ reset
     def reset_episode(self, spec: EpisodeSpec) -> dict[str, Any]:
@@ -618,6 +666,7 @@ class CalibratedDeflashEnv:
         if self.task.has_base_yaw:
             self.data.qpos[self.task.base_yaw_qadr] = float(byaw)
         torso_q = np.asarray(self.station_spec.torso_work_q, dtype=np.float64)
+        self._torso_target_q = torso_q.copy()
         self.data.qpos[self.task.lifter_qadr] = torso_q
         self.data.qpos[self.task.waist_qadr] = float(self.station_spec.waist_yaw_rad)
         for qa, q_tgt in self._head_qpos_targets:
@@ -681,9 +730,13 @@ class CalibratedDeflashEnv:
 
         # Activate requested arm control mode and initialize 500 Hz queues & gripper filters
         self._configure_arm_actuators(self.control_mode)
+        self._vel_ff_hold_arms.clear()
+        self.set_active_front_press(None)
         for s in _ARM_SIDES:
             self._q_cmd[s] = init_home_q[s].copy()
+            self._q_cmd_prev_step[s] = init_home_q[s].copy()
             self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+            self._qd_explicit[s] = False
             self._grip_cmd_frac[s] = 1.0
         self._init_controllers(
             deadtime_s=float(spec.gripper_deadtime_s),
@@ -726,20 +779,70 @@ class CalibratedDeflashEnv:
         }
 
     # ------------------------------------------------------------------ commands
+    def set_vel_ff_hold_arms(self, hold_arms: tuple[str, ...] = ()) -> None:
+        """Mark arms in stiff contact so automatic ``qd_des`` velocity FF zeroes on them."""
+        self._vel_ff_hold_arms = {str(a) for a in hold_arms if a in _ARM_SIDES}
+
+    def set_active_front_press(
+        self,
+        arm: str | None,
+        flash_side: str | None = None,
+    ) -> None:
+        """Forward active front-edge brace state to ``self.task`` so brace ticks do not trip ``soft_top_hits``."""
+        if not hasattr(self.task, "set_active_front_press"):
+            return
+        if arm is None:
+            self.task.set_active_front_press(None, None)
+            return
+        resolved_side = flash_side
+        if resolved_side is None:
+            if self._current_spec is not None:
+                sk_val = str(self._current_spec.skill.value)
+                if "short" in sk_val or "west" in sk_val:
+                    resolved_side = "pos_y"
+                elif "long" in sk_val or "south" in sk_val:
+                    resolved_side = "neg_y"
+            if resolved_side is None:
+                _, u_fwd, _, _ = self.get_base_frame()
+                R_tank = self.task.tank_rotmat()
+                resolved_side = "pos_y" if float(np.dot(R_tank[:, 1], u_fwd)) < 0.0 else "neg_y"
+        self.task.set_active_front_press(str(arm), str(resolved_side))
+
+    def set_use_vel_ff(self, enabled: bool) -> None:
+        """Enable or disable automatic velocity feedforward in ``step_control`` (MIT_PHASE4)."""
+        self.use_vel_ff = bool(enabled)
+
     def command_arm(
         self,
         side: str,
         q_des: np.ndarray,
         qd_des: np.ndarray | None = None,
+        *,
+        hold_contact: bool = False,
     ) -> None:
-        """Command 7-DOF arm target using static gravity+damping FF or MIT Phase-4 queue."""
+        """Command 7-DOF arm target using static gravity+damping FF or MIT Phase-4 queue.
+
+        When ``qd_des is None`` in ``MIT_PHASE4`` (and ``use_vel_ff=True`` and ``side`` is
+        not held in contact), ``step_control`` automatically computes clamped velocity
+        feedforward ``(q_cmd - q_prev_cmd) / dt`` so moving arms cut tracking lag ~8x.
+        """
         lo, hi = self.task.arm_limits[side]
         q_t = np.clip(np.asarray(q_des, dtype=np.float64).reshape(7), lo, hi)
-        qd_t = (
-            np.zeros(7, dtype=np.float64)
-            if qd_des is None
-            else np.asarray(qd_des, dtype=np.float64).reshape(7).copy()
-        )
+        if qd_des is not None:
+            qd_t = np.clip(
+                np.asarray(qd_des, dtype=np.float64).reshape(7),
+                -self._mit_qd_lim_7,
+                self._mit_qd_lim_7,
+            )
+            self._qd_explicit[side] = True
+            self._vel_ff_hold_arms.discard(side)
+        else:
+            qd_t = np.zeros(7, dtype=np.float64)
+            self._qd_explicit[side] = False
+            if hold_contact:
+                self._vel_ff_hold_arms.add(side)
+            else:
+                self._vel_ff_hold_arms.discard(side)
         self._q_cmd[side] = q_t
         self._qd_cmd[side] = qd_t
 
@@ -799,8 +902,66 @@ class CalibratedDeflashEnv:
             for aid in self._finger_act_pair[s]:
                 self._set_position_ctrl(int(aid), target_q)
 
+    def _update_torso_gravity_ff_substep(self) -> None:
+        """Continuously update lifter & waist static gravity bias from live ``data.qfrc_bias``."""
+        tau_g_l = self.data.qfrc_bias[self._lifter_dofadr]
+        q_l_ff = np.clip(
+            self._torso_target_q + np.clip(tau_g_l / self._lifter_kp, -0.08, 0.08),
+            self._lifter_ctrl_lo,
+            self._lifter_ctrl_hi,
+        )
+        self.data.ctrl[self.task.lifter_act] = q_l_ff
+        waist_ff = float(
+            self.station_spec.waist_yaw_rad
+            + np.clip(float(self.data.qfrc_bias[self._waist_dofadr]) / self._waist_kp, -0.08, 0.08)
+        )
+        self._set_position_ctrl(int(self.task.waist_act), waist_ff)
+
+    def _scan_extra_substep_contacts(self) -> tuple[float, float]:
+        """Scan active contacts for robot-PLC/chute and robot-self collisions."""
+        m = self.model
+        d = self.data
+        ncon = int(d.ncon)
+        if ncon <= 0:
+            return 0.0, 0.0
+        plc_fn = 0.0
+        self_fn = 0.0
+        plc_g = self._plc_chute_geom_ids
+        rob_g = self._robot_all_geom_ids
+        con_arr = d.contact
+        g1_arr = con_arr.geom1
+        g2_arr = con_arr.geom2
+        fl_arr = con_arr.flex
+        gmask_rob = self.task._gmask_robot_all
+        rel_idxs = np.flatnonzero(gmask_rob[g1_arr] | gmask_rob[g2_arr])
+        if rel_idxs.size == 0:
+            return 0.0, 0.0
+        cf = self._cforce_buf
+        for ci_np in rel_idxs:
+            ci = int(ci_np)
+            if int(fl_arr[ci, 0]) >= 0 or int(fl_arr[ci, 1]) >= 0:
+                continue
+            a = int(g1_arr[ci])
+            b = int(g2_arr[ci])
+            in_a = a in rob_g
+            in_b = b in rob_g
+            if in_a and in_b:
+                mujoco.mj_contactForce(m, d, ci, cf)
+                fn = abs(float(cf[0]))
+                if fn > self_fn:
+                    self_fn = fn
+                if fn > 3.0 and hasattr(self.task.metrics, "first_failures_s"):
+                    self.task.metrics.first_failures_s.setdefault("self_contact", float(d.time))
+                continue
+            og = b if in_a else a
+            if og in plc_g:
+                mujoco.mj_contactForce(m, d, ci, cf)
+                plc_fn += abs(float(cf[0]))
+        return plc_fn, self_fn
+
     def _step_single_substep(self, *, run_fracture: bool = True) -> tuple[Any, ...]:
         mujoco.mj_step1(self.model, self.data)
+        self._update_torso_gravity_ff_substep()
         self._step_gripper_filters_substep()
         if self.control_mode == ControlMode.MIT_PHASE4:
             for s in _ARM_SIDES:
@@ -808,6 +969,7 @@ class CalibratedDeflashEnv:
         self.task._apply_flash_adhesion_forces(self.task._last_clamp_map)
         mujoco.mj_step2(self.model, self.data)
         scan = self.task._scan_substep_contacts()
+        self._last_substep_plc_fn, self._last_substep_self_fn = self._scan_extra_substep_contacts()
         clamp_map = scan[10]
         self.task._last_clamp_map = clamp_map
         if run_fracture:
@@ -815,13 +977,70 @@ class CalibratedDeflashEnv:
             self.task._apply_rear_conveyor_transport()
         return scan
 
+    def step_arm_targets(
+        self,
+        q_L: np.ndarray | None = None,
+        q_R: np.ndarray | None = None,
+        *,
+        qd_L: np.ndarray | None = None,
+        qd_R: np.ndarray | None = None,
+        grip_L: float | None = None,
+        grip_R: float | None = None,
+        n_substeps: int = 10,
+        phase: SkillPhase = SkillPhase.IDLE,
+        use_vel_ff: bool = True,
+        hold_arms: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """Atomically command arm/gripper targets and advance physics with smooth velocity FF."""
+        if q_L is not None:
+            self.command_arm("L", q_L, qd_des=qd_L, hold_contact=("L" in hold_arms))
+        if q_R is not None:
+            self.command_arm("R", q_R, qd_des=qd_R, hold_contact=("R" in hold_arms))
+        if grip_L is not None:
+            self.command_gripper("L", grip_L)
+        if grip_R is not None:
+            self.command_gripper("R", grip_R)
+        return self.step_control(
+            n_substeps=n_substeps,
+            phase=phase,
+            use_vel_ff=use_vel_ff,
+            hold_arms=hold_arms,
+        )
+
     def step_control(
         self,
         n_substeps: int = 10,
         phase: SkillPhase = SkillPhase.IDLE,
+        *,
+        use_vel_ff: bool | None = None,
+        hold_arms: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Advance physics by ``n_substeps`` (2 ms each -> 50 Hz at ``n_substeps=10``)."""
         n = max(1, int(n_substeps))
+        dt_ctrl = float(n) * float(self.model.opt.timestep)
+        vel_ff_on = self.use_vel_ff if use_vel_ff is None else bool(use_vel_ff)
+        held_set = set(hold_arms) | self._vel_ff_hold_arms
+        if self.control_mode == ControlMode.MIT_PHASE4:
+            for s in _ARM_SIDES:
+                if not self._qd_explicit[s]:
+                    if vel_ff_on and s not in held_set:
+                        dq_step = self._q_cmd[s] - self._q_cmd_prev_step[s]
+                        f_ext_prev = float(np.linalg.norm(self._last_ft_ext[s][:3]))
+                        tfn_prev = float(self.task._filtered_tank_fn.get(s, 0.0))
+                        if (
+                            float(np.max(np.abs(dq_step))) <= 0.35
+                            and max(f_ext_prev, tfn_prev) < 4.0
+                        ):
+                            self._qd_cmd[s] = np.clip(
+                                dq_step / max(dt_ctrl, 1e-6),
+                                -self._mit_qd_lim_7,
+                                self._mit_qd_lim_7,
+                            )
+                        else:
+                            self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+                    else:
+                        self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+
         acc_ft_L = np.zeros(6, dtype=np.float64)
         acc_ft_R = np.zeros(6, dtype=np.float64)
         tfn_L = 0.0
@@ -831,11 +1050,14 @@ class CalibratedDeflashEnv:
         wb_non_hand_max = 0.0
         wb_metal_hand_max = 0.0
         wb_conv_max = 0.0
+        wb_plc_max = 0.0
+        wb_self_max = 0.0
         wb_table_max = 0.0
         wb_soft_top = False
         wb_tilt_max = 0.0
         tau_util_max = 0.0
         wrist_tau_max = 0.0
+        wrist_j4_j6_tau_max = 0.0
 
         acts_L = self.arm_act_idx["L"]
         acts_R = self.arm_act_idx["R"]
@@ -869,6 +1091,10 @@ class CalibratedDeflashEnv:
                 wb_metal_hand_max = float(mh_fn)
             if conv_fn > wb_conv_max:
                 wb_conv_max = float(conv_fn)
+            if self._last_substep_plc_fn > wb_plc_max:
+                wb_plc_max = float(self._last_substep_plc_fn)
+            if self._last_substep_self_fn > wb_self_max:
+                wb_self_max = float(self._last_substep_self_fn)
             if table_fn > wb_table_max:
                 wb_table_max = float(table_fn)
             if top_hit:
@@ -887,6 +1113,13 @@ class CalibratedDeflashEnv:
             w_t = float(max(np.max(np.abs(tau_L[5:7])), np.max(np.abs(tau_R[5:7]))))
             if w_t > wrist_tau_max:
                 wrist_tau_max = w_t
+            w_t46 = float(max(np.max(np.abs(tau_L[4:7])), np.max(np.abs(tau_R[4:7]))))
+            if w_t46 > wrist_j4_j6_tau_max:
+                wrist_j4_j6_tau_max = w_t46
+
+        for s in _ARM_SIDES:
+            self._q_cmd_prev_step[s] = self._q_cmd[s].copy()
+            self._qd_explicit[s] = False
 
         inv_n = 1.0 / float(n)
         ft_ext_L = acc_ft_L * inv_n
@@ -927,10 +1160,18 @@ class CalibratedDeflashEnv:
             self._peak_brace_force = brace_f
         if wrist_tau_max > self._peak_wrist_torque_nm:
             self._peak_wrist_torque_nm = wrist_tau_max
+        if wrist_j4_j6_tau_max > self._peak_wrist_j4_j6_torque_nm:
+            self._peak_wrist_j4_j6_torque_nm = wrist_j4_j6_tau_max
         if wb_tilt_max > self._max_tank_tilt_deg:
             self._max_tank_tilt_deg = wb_tilt_max
         if wb_table_max > 1.0:
             self._robot_table_contacts += 1
+        if wb_conv_max > 1.0:
+            self._robot_conveyor_contacts += 1
+        if wb_plc_max > 1.0:
+            self._robot_plc_contacts += 1
+        if wb_self_max > 3.0:
+            self._robot_self_contacts += 1
         if wb_metal_hand_max > 3.0:
             self._metal_tank_contacts += 1
         if wb_non_hand_max > 3.0:
@@ -1369,11 +1610,127 @@ class CalibratedDeflashEnv:
             "total_force_n": float(fn_sum),
         }
 
+    def raycast_tank_surface(
+        self,
+        xy_world: np.ndarray | tuple[float, float],
+        z_from: float = 1.65,
+        normal_out: bool = True,
+        *,
+        data: mujoco.MjData | None = None,
+        stencil_m: float = 0.008,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Raycast vertically against the TRUE MuJoCo tank collision hulls (never visual meshes).
+
+        Ignores robot, flex, and visual geoms so hits cannot be occluded by an arm above
+        the tank and always reflect the true physics collision surface (eliminating the
+        -22.3 mm visual-vs-collision discrepancy).
+        """
+        m = self.model
+        d = self.data if data is None else data
+        x0 = float(xy_world[0])
+        y0 = float(xy_world[1])
+        zf = float(z_from)
+        vec = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        mesh_type = int(mujoco.mjtGeom.mjGEOM_MESH)
+
+        def _hit_z(x: float, y: float) -> float | None:
+            pnt = np.array([x, y, zf], dtype=np.float64)
+            best = -1.0
+            for gi in self._tank_collision_gids:
+                if int(m.geom_type[gi]) == mesh_type:
+                    dist = float(mujoco.mj_rayMesh(m, d, gi, pnt, vec))
+                else:
+                    dist = float(
+                        mujoco.mju_rayGeom(
+                            d.geom_xpos[gi],
+                            d.geom_xmat[gi],
+                            m.geom_size[gi],
+                            pnt,
+                            vec,
+                            int(m.geom_type[gi]),
+                        )
+                    )
+                if dist >= 0.0 and (best < 0.0 or dist < best):
+                    best = dist
+            if best < 0.0:
+                return None
+            return zf - best
+
+        z0 = _hit_z(x0, y0)
+        if z0 is None:
+            return None
+        pos_world = np.array([x0, y0, z0], dtype=np.float64)
+        up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        if not normal_out:
+            return pos_world, up
+
+        eps = max(float(stencil_m), 1e-3)
+        z_xp = _hit_z(x0 + eps, y0)
+        z_xm = _hit_z(x0 - eps, y0)
+        z_yp = _hit_z(x0, y0 + eps)
+        z_ym = _hit_z(x0, y0 - eps)
+
+        if z_xp is not None and z_xm is not None:
+            tx = np.array([2.0 * eps, 0.0, z_xp - z_xm], dtype=np.float64)
+        elif z_xp is not None:
+            tx = np.array([eps, 0.0, z_xp - z0], dtype=np.float64)
+        elif z_xm is not None:
+            tx = np.array([eps, 0.0, z0 - z_xm], dtype=np.float64)
+        else:
+            tx = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+        if z_yp is not None and z_ym is not None:
+            ty = np.array([0.0, 2.0 * eps, z_yp - z_ym], dtype=np.float64)
+        elif z_yp is not None:
+            ty = np.array([0.0, eps, z_yp - z0], dtype=np.float64)
+        elif z_ym is not None:
+            ty = np.array([0.0, eps, z0 - z_ym], dtype=np.float64)
+        else:
+            ty = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        n_raw = np.cross(tx, ty)
+        if float(n_raw[2]) < 0.0:
+            n_raw = -n_raw
+        n_world = _normalize(n_raw, up)
+        return pos_world, n_world
+
+    def raycast_tank_surface_local(
+        self,
+        lx: float,
+        ly: float,
+        z_from: float = 1.65,
+        normal_out: bool = True,
+        *,
+        data: mujoco.MjData | None = None,
+        stencil_m: float = 0.008,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Raycast true tank collision hull at tank-local ``(lx, ly)`` in live or scratch ``data``."""
+        d = self.data if data is None else data
+        p_tk = d.xpos[self.task.tank_body]
+        R_tk = d.xmat[self.task.tank_body].reshape(3, 3)
+        p_w = p_tk + R_tk @ np.array([float(lx), float(ly), 0.0], dtype=np.float64)
+        return self.raycast_tank_surface(
+            (float(p_w[0]), float(p_w[1])),
+            z_from=z_from,
+            normal_out=normal_out,
+            data=d,
+            stencil_m=stencil_m,
+        )
+
     def get_arm_mit_kp(self, arm: str) -> np.ndarray:
         """Return calibrated 7-DOF MIT proportional gains for ``arm``."""
         if arm not in _ARM_SIDES:
             raise ValueError(f"Expected arm in {_ARM_SIDES}, got {arm!r}")
         return np.asarray(self.mit_params.kp_arm_7, dtype=np.float64).copy()
+
+    def get_arm_effective_kp(self, arm: str) -> np.ndarray:
+        """Return active 7-DOF joint stiffness ``Kp`` (Nm/rad) for the current control mode."""
+        if arm not in _ARM_SIDES:
+            raise ValueError(f"Expected arm in {_ARM_SIDES}, got {arm!r}")
+        if self.control_mode == ControlMode.MIT_PHASE4:
+            return self.get_arm_mit_kp(arm)
+        acts = self.arm_act_idx[arm]
+        return np.maximum(self.model.actuator_gainprm[acts, 0].astype(np.float64).copy(), 1.0)
 
     def get_safety_metrics(self) -> dict[str, Any]:
         """Return consolidated episode safety, contact, and seam-fracture metrics."""
@@ -1397,6 +1754,9 @@ class CalibratedDeflashEnv:
             and self._peak_wrist_torque_nm <= 20.5
             and self._max_tank_tilt_deg <= 3.0
             and self._robot_table_contacts == 0
+            and self._robot_conveyor_contacts == 0
+            and self._robot_plc_contacts == 0
+            and self._robot_self_contacts == 0
             and self._metal_tank_contacts == 0
             and self._non_hand_tank_contacts == 0
         )
@@ -1406,8 +1766,12 @@ class CalibratedDeflashEnv:
             "peak_ext_force_max": round(float(peak_max), 3),
             "peak_brace_force": round(float(self._peak_brace_force), 3),
             "peak_wrist_torque_nm": round(float(self._peak_wrist_torque_nm), 3),
+            "peak_wrist_j4_j6_torque_nm": round(float(self._peak_wrist_j4_j6_torque_nm), 3),
             "max_tank_tilt_deg": round(float(self._max_tank_tilt_deg), 3),
             "robot_table_contacts": int(self._robot_table_contacts),
+            "robot_conveyor_contacts": int(self._robot_conveyor_contacts),
+            "robot_plc_contacts": int(self._robot_plc_contacts),
+            "robot_self_contacts": int(self._robot_self_contacts),
             "metal_tank_contacts": int(self._metal_tank_contacts),
             "non_hand_tank_contacts": int(self._non_hand_tank_contacts),
             "clamped_break_ratio": round(clamped_ratio, 4),
@@ -1524,7 +1888,12 @@ class CalibratedDeflashEnv:
             "unwrapped_yaw_delta": float(t._unwrapped_yaw_delta),
             "control_mode": self.control_mode.value,
             "q_cmd": {s: self._q_cmd[s].copy() for s in _ARM_SIDES},
+            "q_cmd_prev_step": {s: self._q_cmd_prev_step[s].copy() for s in _ARM_SIDES},
             "qd_cmd": {s: self._qd_cmd[s].copy() for s in _ARM_SIDES},
+            "qd_explicit": dict(self._qd_explicit),
+            "vel_ff_hold_arms": sorted(self._vel_ff_hold_arms),
+            "active_front_press": getattr(t, "_active_front_press", None),
+            "camera_flash_peak_n": dict(getattr(t.metrics, "camera_flash_peak_n", {})),
             "grip_cmd_frac": dict(self._grip_cmd_frac),
             "mit_q_buf": {s: self._mit_q_buf[s].copy() for s in _ARM_SIDES},
             "mit_qd_buf": {s: self._mit_qd_buf[s].copy() for s in _ARM_SIDES},
@@ -1534,8 +1903,12 @@ class CalibratedDeflashEnv:
             "peak_ext_force_R": float(self._peak_ext_force_R),
             "peak_brace_force": float(self._peak_brace_force),
             "peak_wrist_torque_nm": float(self._peak_wrist_torque_nm),
+            "peak_wrist_j4_j6_torque_nm": float(self._peak_wrist_j4_j6_torque_nm),
             "max_tank_tilt_deg": float(self._max_tank_tilt_deg),
             "robot_table_contacts": int(self._robot_table_contacts),
+            "robot_conveyor_contacts": int(self._robot_conveyor_contacts),
+            "robot_plc_contacts": int(self._robot_plc_contacts),
+            "robot_self_contacts": int(self._robot_self_contacts),
             "metal_tank_contacts": int(self._metal_tank_contacts),
             "non_hand_tank_contacts": int(self._non_hand_tank_contacts),
             "last_ft_ext": {s: self._last_ft_ext[s].copy() for s in _ARM_SIDES},
@@ -1633,7 +2006,13 @@ class CalibratedDeflashEnv:
 
         for s in _ARM_SIDES:
             self._q_cmd[s] = snap["q_cmd"][s].copy()
+            self._q_cmd_prev_step[s] = (
+                snap["q_cmd_prev_step"][s].copy()
+                if "q_cmd_prev_step" in snap
+                else snap["q_cmd"][s].copy()
+            )
             self._qd_cmd[s] = snap["qd_cmd"][s].copy()
+            self._qd_explicit[s] = bool(snap.get("qd_explicit", {}).get(s, False))
             self._grip_cmd_frac[s] = float(snap["grip_cmd_frac"][s])
             self._mit_q_buf[s] = snap["mit_q_buf"][s].copy()
             self._mit_qd_buf[s] = snap["mit_qd_buf"][s].copy()
@@ -1652,12 +2031,22 @@ class CalibratedDeflashEnv:
             gf._queue.extend(float(x) for x in gs["queue"])
             self._grip_filters[s] = gf
 
+        self._vel_ff_hold_arms = set(snap.get("vel_ff_hold_arms", ()))
+        if hasattr(t, "_active_front_press"):
+            t._active_front_press = snap.get("active_front_press")
+        if hasattr(t.metrics, "camera_flash_peak_n"):
+            t.metrics.camera_flash_peak_n = dict(snap.get("camera_flash_peak_n", {}))
+
         self._peak_ext_force_L = float(snap["peak_ext_force_L"])
         self._peak_ext_force_R = float(snap["peak_ext_force_R"])
         self._peak_brace_force = float(snap["peak_brace_force"])
         self._peak_wrist_torque_nm = float(snap["peak_wrist_torque_nm"])
+        self._peak_wrist_j4_j6_torque_nm = float(snap.get("peak_wrist_j4_j6_torque_nm", 0.0))
         self._max_tank_tilt_deg = float(snap["max_tank_tilt_deg"])
         self._robot_table_contacts = int(snap["robot_table_contacts"])
+        self._robot_conveyor_contacts = int(snap.get("robot_conveyor_contacts", 0))
+        self._robot_plc_contacts = int(snap.get("robot_plc_contacts", 0))
+        self._robot_self_contacts = int(snap.get("robot_self_contacts", 0))
         self._metal_tank_contacts = int(snap["metal_tank_contacts"])
         self._non_hand_tank_contacts = int(snap["non_hand_tank_contacts"])
         self._last_ft_ext = {s: snap["last_ft_ext"][s].copy() for s in _ARM_SIDES}

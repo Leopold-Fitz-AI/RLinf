@@ -31,15 +31,18 @@ import numpy as np
 
 from .config import SkillKind
 
-# Canonical ergonomic arm joint seeds for Cruzr S2 (robot-base-frame invariant joint angles).
-DEFAULT_ERGO_SEED: dict[str, np.ndarray] = {
+# Verified collision-free mirror-symmetric upright-torso ready seed for Cruzr S2,
+# matched to DATA_COLLECT_POSE_LEFT wrist branches (eliminates -30 mm table penetration
+# and the 176.9 deg R j4 flip; >+95 mm clearance to table and tank on South and West).
+UPRIGHT_ERGO_SEED: dict[str, np.ndarray] = {
     "L": np.array(
-        [0.520, -0.902, 0.502, -1.236, -2.592, -1.393, 0.324], dtype=np.float64
+        [1.700, -1.420, 0.540, -1.250, -2.580, -0.460, -0.880], dtype=np.float64
     ),
     "R": np.array(
-        [-0.368, -0.963, -0.251, -1.255, -0.478, -1.318, -0.105], dtype=np.float64
+        [-1.700, -1.420, -0.540, -1.250, 2.580, 0.460, -0.880], dtype=np.float64
     ),
 }
+DEFAULT_ERGO_SEED: dict[str, np.ndarray] = UPRIGHT_ERGO_SEED
 
 # Soft elastomer/silicone geom substrings allowed to contact the tank when
 # ``allow_tank_contact=True`` (bracing / sidewall sliding).
@@ -161,6 +164,105 @@ def _resolve_base_axes(
     return None, None, u_up
 
 
+def human_forehand_clamp_orientation(
+    arm: str,
+    approach_dir: np.ndarray,
+    sheet_normal: np.ndarray,
+    *,
+    pitch_into_sheet_rad: float = 0.04,
+    inward_toe_rad: float = 0.0,
+    robot_fwd: np.ndarray | None = None,
+    robot_left: np.ndarray | None = None,
+    env: Any | None = None,
+    base_yaw: float | None = None,
+) -> np.ndarray:
+    """Mirror-symmetric human forehand jaw-straddle orientation keeping C2b camera outward.
+
+    On ``lpg300_latest`` (both ``L_pgc_base_link`` and ``R_pgc_base_link``), the D405 C2b
+    camera and bracket protrude along ``+X_pgc`` (``+12.55 cm``). Setting ``Y_jaw = +n_sheet``
+    (``+Z``) for ``L`` and ``Y_jaw = -n_sheet`` (``-Z``) for ``R`` guarantees via the
+    right-hand rule (``X_pgc = Y_jaw x Z_approach``) that ``+X_pgc`` ALWAYS points
+    outward-forward into open air on both arms (matching 40/40 human teleop demos).
+    Optional ``inward_toe_rad > 0`` toes ``+Z_approach`` inward toward robot midline
+    (``+u_left`` for ``R``, ``-u_left`` for ``L``), matching natural human forehand reach
+    at close workspace distances while swinging ``+X_pgc`` even further forward-outward.
+    """
+    if arm not in ("L", "R"):
+        raise ValueError(f"Expected arm in ('L', 'R'), got {arm!r}")
+    ns = _normalize(sheet_normal, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    if ns[2] < 0.0:
+        ns = -ns
+    u_fwd, u_left, _ = _resolve_base_axes(
+        robot_fwd=robot_fwd, robot_left=robot_left, env=env, base_yaw=base_yaw
+    )
+    z_in = _normalize(
+        np.asarray(approach_dir, dtype=np.float64),
+        u_fwd if u_fwd is not None else np.array([1.0, 0.0, 0.0], dtype=np.float64),
+    )
+    if abs(float(inward_toe_rad)) > 1e-9 and u_left is not None:
+        inward_dir = (-u_left) if arm == "L" else u_left
+        # Rotate z_in in the horizontal plane toward inward_dir by inward_toe_rad.
+        z_h = z_in - float(np.dot(z_in, ns)) * ns
+        z_h_n = float(np.linalg.norm(z_h))
+        if z_h_n > 1e-6:
+            z_h_u = z_h / z_h_n
+            t_in = inward_dir - float(np.dot(inward_dir, z_h_u)) * z_h_u
+            t_in = t_in - float(np.dot(t_in, ns)) * ns
+            if float(np.linalg.norm(t_in)) > 1e-6:
+                t_in_u = _normalize(t_in)
+                z_rot = math.cos(float(inward_toe_rad)) * z_h_u + math.sin(float(inward_toe_rad)) * t_in_u
+                z_in = _normalize(z_rot * z_h_n + float(np.dot(z_in, ns)) * ns)
+    if abs(float(pitch_into_sheet_rad)) > 1e-9:
+        z_dir = _normalize(z_in - math.sin(float(pitch_into_sheet_rad)) * ns)
+    else:
+        z_dir = z_in
+    y_dir = ns if arm == "L" else -ns
+    return tool_rot(z_dir, y_dir)
+
+
+def silicone_back_brace_orientation(
+    surface_normal: np.ndarray,
+    side: str,
+    forward_hint: np.ndarray | None = None,
+    pitch_rad: float = -0.10,
+    robot_fwd: np.ndarray | None = None,
+    robot_left: np.ndarray | None = None,
+    env: Any | None = None,
+    base_yaw: float | None = None,
+) -> np.ndarray:
+    """Human open-jaw silicone-back press orientation (C2b ``+X_pgc`` UP, ``-X_pgc`` pressing).
+
+    Aligns ``+X_pgc`` (dorsal C2b camera side) with ``+surface_normal`` so the wide-open
+    curved silicone jaw backs (``-X_pgc``, ``jaw1/2_silicone_back_col``) press cleanly onto
+    the tank surface with zero ``wrist_roll_link`` or ``side_adapter`` penetration.
+    """
+    n_s = _normalize(surface_normal, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    u_fwd, u_left, u_up = _resolve_base_axes(
+        robot_fwd=robot_fwd, robot_left=robot_left, env=env, base_yaw=base_yaw
+    )
+    if forward_hint is not None:
+        fwd = np.asarray(forward_hint, dtype=np.float64)
+        if u_fwd is None:
+            fh_xy = np.array([float(fwd[0]), float(fwd[1]), 0.0], dtype=np.float64)
+            u_fwd = _normalize(fh_xy, np.array([1.0, 0.0, 0.0], dtype=np.float64))
+            u_left = np.array([-u_fwd[1], u_fwd[0], 0.0], dtype=np.float64)
+    else:
+        if u_fwd is None or u_left is None:
+            u_fwd = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            u_left = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+        inward_sign = -1.0 if side == "L" else 1.0
+        fwd = 0.90 * u_fwd + (0.38 * inward_sign) * u_left
+    t_proj = fwd - float(np.dot(fwd, n_s)) * n_s
+    if float(np.linalg.norm(t_proj)) < 1e-5:
+        alt = u_fwd if abs(float(np.dot(n_s, u_fwd))) < 0.8 else (-u_left)
+        t_proj = alt - float(np.dot(alt, n_s)) * n_s
+    t_dir = _normalize(t_proj)
+    z_dir = _normalize(math.cos(float(pitch_rad)) * t_dir + math.sin(float(pitch_rad)) * n_s)
+    x_dir = _normalize(n_s - float(np.dot(n_s, z_dir)) * z_dir, u_up)
+    y_dir = _normalize(np.cross(z_dir, x_dir))
+    return np.column_stack([x_dir, y_dir, z_dir])
+
+
 def clamp_orientation(
     n_out: np.ndarray,
     n_sheet: np.ndarray,
@@ -169,6 +271,7 @@ def clamp_orientation(
     robot_fwd: np.ndarray | None = None,
     env: Any | None = None,
     base_yaw: float | None = None,
+    outward_c2b: bool = False,
 ) -> np.ndarray:
     """Compute robot-base-frame equivariant jaw-straddle TCP orientation.
 
@@ -176,6 +279,8 @@ def clamp_orientation(
     the robot's forward hemisphere ``u_fwd`` when ``robot_fwd``/``env``/``base_yaw``
     is provided and ``n_out`` points strongly sideways so the wrist never twists
     90 deg into side obstacles) and ``Y_tcp`` along the local sheet normal ``n_sheet``.
+    When ``outward_c2b=True``, mirrors ``Y_tcp = -n_sheet`` on ``R`` so the dorsal C2b
+    camera ``+X_pgc`` always points outward-forward into open air on both arms.
     """
     ns = _normalize(n_sheet, np.array([0.0, 0.0, 1.0]))
     if ns[2] < 0.0:
@@ -193,9 +298,8 @@ def clamp_orientation(
     if u_fwd is not None and float(np.dot(z_in, u_fwd)) < 0.45:
         z_in = _normalize(0.55 * z_in + 0.55 * u_fwd)
     z_dir = _normalize(z_in - math.sin(pitch_into_sheet_rad) * ns)
-    # Align +Y_tcp with +n_sheet (+Z) matching both L_ergo and R_ergo cleanly
-    # (zero 180-deg wrist flip; R side pad faces UP away from table_top).
-    return tool_rot(z_dir, ns)
+    y_dir = -ns if (outward_c2b and side == "R") else ns
+    return tool_rot(z_dir, y_dir)
 
 
 def pad_brace_orientation(
@@ -319,10 +423,9 @@ class GuardedDiffIK:
         self._alt_wrist_seeds: dict[str, list[np.ndarray]] = {"L": [], "R": []}
         for side in ("L", "R"):
             lo, hi = self.arm_limits[side]
-            if hasattr(env, "task") and hasattr(env.task, "ergo_seed"):
-                seed = np.asarray(env.task.ergo_seed[side], dtype=np.float64)
-            else:
-                seed = DEFAULT_ERGO_SEED[side]
+            # Always use the verified upright collision-free seed matched to
+            # DATA_COLLECT_POSE_LEFT wrist branches (never the crouched-torso table-penetrating seed).
+            seed = UPRIGHT_ERGO_SEED[side]
             base = np.clip(seed, lo, hi).copy()
             self.ergo_seed[side] = base
             # Precompute wrist-unwrapped variants (elbow_yaw rotated by +-pi/2, +-pi)
@@ -405,7 +508,16 @@ class GuardedDiffIK:
                 if bid >= 0:
                     upper_arm_bodies[side].add(bid)
 
-        for bname in ("torso_link", "waist_yaw_link", "head_pitch_link"):
+        for bname in (
+            "torso_link",
+            "waist_yaw_link",
+            "head_pitch_link",
+            "lifter_base_link",
+            "lifter_pitch_1_link",
+            "lifter_pitch_2_link",
+            "lifter_pitch_3_link",
+            "base_link",
+        ):
             bid = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bname))
             if bid >= 0:
                 torso_bodies.add(bid)
@@ -432,7 +544,11 @@ class GuardedDiffIK:
             gn = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, gi) or ""
             bn = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
 
-            if bid == self.tank_body_id:
+            if (
+                bid == self.tank_body_id
+                or gn.startswith("clip_boss_")
+                or bn.startswith("clip_boss_")
+            ):
                 tank_geoms.append(gi)
                 continue
             if gn.startswith("table_") and any(
@@ -448,7 +564,7 @@ class GuardedDiffIK:
             ):
                 conveyor_geoms.append(gi)
                 continue
-            if bid in torso_bodies:
+            if bid in torso_bodies or gn == "base_chassis_col":
                 torso_geoms.append(gi)
                 continue
 
@@ -686,6 +802,103 @@ class GuardedDiffIK:
                 best_ft[:] = ft
         return dmin, best_ga, best_gb, best_ft
 
+    def _collect_close_pairs(
+        self,
+        d: mujoco.MjData,
+        geoms_a: np.ndarray,
+        r_a: np.ndarray,
+        geoms_b: np.ndarray,
+        r_b: np.ndarray,
+        distmax: float,
+        max_pairs: int = 4,
+    ) -> list[tuple[float, int, int, np.ndarray]]:
+        """Return up to ``max_pairs`` closest geom pairs with signed distance ``< distmax``."""
+        if geoms_a.size == 0 or geoms_b.size == 0:
+            return []
+        pos_a = d.geom_xpos[geoms_a]
+        pos_b = d.geom_xpos[geoms_b]
+        diff = pos_a[:, None, :] - pos_b[None, :, :]
+        center_dist = np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
+        lb = center_dist - (r_a[:, None] + r_b[None, :])
+        mask = lb < distmax
+        if not np.any(mask):
+            return []
+        ia, ib = np.nonzero(mask)
+        lb_vals = lb[ia, ib]
+        if lb_vals.size > 1:
+            order = np.argsort(lb_vals)
+            ia = ia[order]
+            ib = ib[order]
+            lb_vals = lb_vals[order]
+        m = self.model
+        ft = self._fromto
+        hits: list[tuple[float, int, int, np.ndarray]] = []
+        for idx in range(min(lb_vals.size, 24)):
+            if float(lb_vals[idx]) >= distmax:
+                break
+            ga = int(geoms_a[ia[idx]])
+            gb = int(geoms_b[ib[idx]])
+            val = float(mujoco.mj_geomDistance(m, d, ga, gb, distmax, ft))
+            if val < distmax:
+                hits.append((val, ga, gb, ft.copy()))
+        if len(hits) > max_pairs:
+            hits.sort(key=lambda item: item[0])
+            hits = hits[:max_pairs]
+        return hits
+
+    def _flex_non_hand_pairs(
+        self,
+        d: mujoco.MjData,
+        side: str,
+        avoid_flex_sides: tuple[str, ...],
+        distmax: float,
+        max_pairs: int = 3,
+    ) -> tuple[float, list[tuple[float, int, int, np.ndarray]]]:
+        """Fast sphere-point clearance from non-hand/camera geoms to live deformable flex vertices."""
+        if not avoid_flex_sides:
+            return distmax, []
+        task = getattr(self.env, "task", None)
+        if task is None or not hasattr(task, "flex_vertices_world"):
+            return distmax, []
+        chunks: list[np.ndarray] = []
+        flex_sides_map = getattr(task, "flex_sides", {})
+        for fside in avoid_flex_sides:
+            if fside in flex_sides_map:
+                chunks.append(np.asarray(task.flex_vertices_world(fside), dtype=np.float64)[::2])
+                if fside == "neg_y" and getattr(task, "has_neg_y_ear", False):
+                    ev = np.asarray(task.ear_vertices_world(), dtype=np.float64)
+                    if ev.size > 0:
+                        chunks.append(ev[::2])
+        if not chunks:
+            return distmax, []
+        verts = np.vstack(chunks)
+        geoms_a = self.arm_non_hand_geoms[side]
+        r_a = self._r_arm_non_hand[side]
+        if geoms_a.size == 0 or verts.shape[0] == 0:
+            return distmax, []
+        pos_a = d.geom_xpos[geoms_a]
+        diff = pos_a[:, None, :] - verts[None, :, :]
+        cdist = np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
+        v_idx = np.argmin(cdist, axis=1)
+        g_dists = cdist[np.arange(geoms_a.size), v_idx] - (r_a + 0.005)
+        dmin = float(np.min(g_dists))
+        if dmin >= distmax:
+            return distmax, []
+        order = np.argsort(g_dists)
+        pairs: list[tuple[float, int, int, np.ndarray]] = []
+        for gi_loc in order[:max_pairs]:
+            dist_val = float(g_dists[gi_loc])
+            if dist_val >= distmax:
+                break
+            ga = int(geoms_a[gi_loc])
+            p_v = verts[int(v_idx[gi_loc])]
+            p_g = pos_a[gi_loc]
+            n_gv = _normalize(p_g - p_v, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+            p_a = p_g - float(r_a[gi_loc]) * n_gv
+            ft = np.concatenate([p_a, p_v])
+            pairs.append((dist_val, ga, -1, ft))
+        return dmin, pairs
+
     def _resolve_data(
         self, qpos_or_data: mujoco.MjData | np.ndarray, side: str
     ) -> mujoco.MjData:
@@ -712,12 +925,14 @@ class GuardedDiffIK:
         side: str,
         allow_tank_contact: bool = False,
         distmax: float = 0.18,
+        *,
+        avoid_flex_sides: tuple[str, ...] = (),
     ) -> tuple[float, dict[str, float], int, int, np.ndarray]:
         """Compute detailed clearance breakdown and closest-pair witness for ``side``.
 
-        When ``allow_tank_contact=True`` (silicone-pad bracing), soft silicone pad
-        geoms may touch the tank while non-hand links, bare metal hand geoms,
-        table, conveyor, and self-collision remain strictly guarded.
+        When ``allow_tank_contact=True`` (silicone-pad or silicone-back bracing), soft
+        silicone geoms may touch the tank while non-hand links, bare metal hand geoms,
+        table, conveyor/PLC/chute, torso/lifter/chassis, and self-collision remain strictly guarded.
         """
         d = self._resolve_data(qpos_or_data, side)
 
@@ -750,8 +965,14 @@ class GuardedDiffIK:
         d_other, ga_ot, gb_ot, ft_ot = self._min_pair_dist_fast(
             d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.arm_distal_geoms[other], self._r_arm_distal[other], distmax
         )
+        d_flex, flex_pairs = self._flex_non_hand_pairs(d, side, avoid_flex_sides, distmax)
+        if flex_pairs:
+            f0 = flex_pairs[0]
+            flex_cand = (f0[0], f0[1], f0[2], f0[3])
+        else:
+            flex_cand = (distmax, -1, -1, np.zeros(6, dtype=np.float64))
 
-        # Pick global minimum pair witness for clearance-gradient pushout.
+        # Pick global minimum pair witness for reporting.
         candidates = (
             (d_tbl, ga_tbl, gb_tbl, ft_tbl),
             (d_conv, ga_conv, gb_conv, ft_conv),
@@ -761,6 +982,7 @@ class GuardedDiffIK:
             (d_torso, ga_tr, gb_tr, ft_tr),
             (d_self, ga_sf, gb_sf, ft_sf),
             (d_other, ga_ot, gb_ot, ft_ot),
+            flex_cand,
         )
         best = min(candidates, key=lambda c: c[0])
         elbow_z = float(d.xpos[self.elbow_body_id[side], 2])
@@ -777,7 +999,133 @@ class GuardedDiffIK:
             "d_other_arm": float(d_other),
             "elbow_z_margin": float(elbow_margin),
         }
+        if avoid_flex_sides:
+            details["d_flex"] = float(d_flex)
         return float(best[0]), details, int(best[1]), int(best[2]), best[3]
+
+    def _collect_all_active_clearance_pairs(
+        self,
+        d: mujoco.MjData,
+        side: str,
+        allow_tank_contact: bool,
+        safe_margin: float,
+        *,
+        avoid_flex_sides: tuple[str, ...] = (),
+    ) -> list[tuple[float, int, int, np.ndarray]]:
+        """Collect ALL obstacle pairs with signed distance ``< safe_margin`` for simultaneous barrier repulsion."""
+        pairs: list[tuple[float, int, int, np.ndarray]] = []
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.arm_all_geoms[side], self._r_arm_all[side], self.table_geoms, self._r_table, safe_margin, max_pairs=3
+            )
+        )
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.arm_all_geoms[side], self._r_arm_all[side], self.conveyor_geoms, self._r_conv, safe_margin, max_pairs=3
+            )
+        )
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.arm_non_hand_geoms[side], self._r_arm_non_hand[side], self.tank_geoms, self._r_tank, safe_margin, max_pairs=3
+            )
+        )
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.hand_metal_geoms[side], self._r_hand_metal[side], self.tank_geoms, self._r_tank, safe_margin, max_pairs=3
+            )
+        )
+        if not allow_tank_contact:
+            pairs.extend(
+                self._collect_close_pairs(
+                    d, self.hand_all_geoms[side], self._r_hand_all[side], self.tank_geoms, self._r_tank, safe_margin, max_pairs=3
+                )
+            )
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.torso_geoms, self._r_torso, safe_margin, max_pairs=3
+            )
+        )
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.hand_all_geoms[side], self._r_hand_all[side], self.upper_arm_geoms[side], self._r_upper_arm[side], safe_margin, max_pairs=2
+            )
+        )
+        other = "R" if side == "L" else "L"
+        pairs.extend(
+            self._collect_close_pairs(
+                d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.arm_distal_geoms[other], self._r_arm_distal[other], safe_margin, max_pairs=2
+            )
+        )
+        if avoid_flex_sides:
+            _, flex_pairs = self._flex_non_hand_pairs(d, side, avoid_flex_sides, safe_margin, max_pairs=3)
+            pairs.extend(flex_pairs)
+        return pairs
+
+    def _multi_pair_clearance_pushout(
+        self,
+        d: mujoco.MjData,
+        side: str,
+        close_pairs: list[tuple[float, int, int, np.ndarray]],
+        safe_margin: float,
+        max_push_rad: float = 0.06,
+    ) -> np.ndarray:
+        """Simultaneous smooth multi-pair barrier repulsion summing ALL active ``< safe_margin`` pairs.
+
+        Prevents 2-cycle oscillation between competing constraints (e.g. tank vs table) by
+        combining weighted repulsive gradients across every close pair in one step.
+        """
+        if not close_pairs:
+            return np.zeros(7, dtype=np.float64)
+        dof = self.arm_dof_idx[side]
+        m = self.model
+        inv_margin = 1.0 / max(float(safe_margin), 1e-3)
+        dq_sum = np.zeros(7, dtype=np.float64)
+        w_sum = 0.0
+        for dist_i, ga, _gb, fromto in close_pairs:
+            if ga < 0 or dist_i >= safe_margin:
+                continue
+            body_a = int(m.geom_bodyid[ga])
+            p_a = fromto[:3]
+            p_b = fromto[3:6]
+            sep = p_a - p_b
+            sep_norm = float(np.linalg.norm(sep))
+            if sep_norm > 1e-6:
+                n_push = sep / sep_norm
+                if dist_i < 0.0:
+                    n_push = _normalize(d.geom_xpos[ga] - p_b, n_push)
+            else:
+                n_push = _normalize(d.geom_xpos[ga] - p_b, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+            mujoco.mj_jac(m, d, self._jp_aux, self._jr_aux, p_a, body_a)
+            J_a = self._jp_aux[:, dof]
+            jn = n_push @ J_a
+            denom = float(np.dot(jn, jn)) + 2.5e-3
+            pen = float(safe_margin - dist_i)
+            w_i = 0.35 + (pen * inv_margin)
+            step_i = min(0.042, 1.25 * pen)
+            dq_sum += w_i * (step_i / denom) * jn
+            w_sum += w_i
+        if w_sum > 1.0:
+            dq_sum /= 1.0 + 0.35 * (w_sum - 1.0)
+        return np.clip(dq_sum, -max_push_rad, max_push_rad)
+
+    def _adaptive_dls_pinv(
+        self,
+        Jm: np.ndarray,
+        lam_base: float,
+        sigma_thresh: float = 0.03,
+    ) -> tuple[np.ndarray, float]:
+        """Manipulability-adaptive DLS pseudoinverse guarding near-singular ``sigma_min < 0.03``."""
+        sv = np.linalg.svd(Jm, compute_uv=False)
+        sigma_min = float(sv[-1]) if sv.size > 0 else 0.0
+        if sigma_min < sigma_thresh:
+            r = max(0.0, 1.0 - sigma_min / max(sigma_thresh, 1e-6))
+            lam = math.sqrt(lam_base * lam_base + (0.14 * r) ** 2)
+        else:
+            lam = lam_base
+        dim = int(Jm.shape[0])
+        jjt = Jm @ Jm.T + (lam * lam) * np.eye(dim, dtype=np.float64)
+        J_pinv = Jm.T @ np.linalg.solve(jjt, np.eye(dim, dtype=np.float64))
+        return J_pinv, sigma_min
 
     def min_clearance(
         self,
@@ -881,6 +1229,7 @@ class GuardedDiffIK:
         pitch_into_sheet_rad: float = 0.04,
         robot_fwd: np.ndarray | None = None,
         use_scratch_qpos: bool = False,
+        outward_c2b: bool = False,
     ) -> np.ndarray:
         """Equivariant ``clamp_orientation`` using live (or scratch) robot base frame."""
         if robot_fwd is None:
@@ -893,6 +1242,62 @@ class GuardedDiffIK:
             side,
             pitch_into_sheet_rad=pitch_into_sheet_rad,
             robot_fwd=u_fwd,
+            outward_c2b=outward_c2b,
+        )
+
+    def human_forehand_clamp_orientation(
+        self,
+        arm: str,
+        approach_dir: np.ndarray,
+        sheet_normal: np.ndarray,
+        *,
+        pitch_into_sheet_rad: float = 0.04,
+        inward_toe_rad: float = 0.0,
+        robot_fwd: np.ndarray | None = None,
+        robot_left: np.ndarray | None = None,
+        use_scratch_qpos: bool = False,
+    ) -> np.ndarray:
+        """Equivariant ``human_forehand_clamp_orientation`` using live or scratch base frame."""
+        if robot_fwd is None or robot_left is None:
+            _, u_fwd, u_left, _ = self.get_base_frame(use_scratch_qpos=use_scratch_qpos)
+            rf = u_fwd if robot_fwd is None else robot_fwd
+            rl = u_left if robot_left is None else robot_left
+        else:
+            rf, rl = robot_fwd, robot_left
+        return human_forehand_clamp_orientation(
+            arm,
+            approach_dir,
+            sheet_normal,
+            pitch_into_sheet_rad=pitch_into_sheet_rad,
+            inward_toe_rad=inward_toe_rad,
+            robot_fwd=rf,
+            robot_left=rl,
+        )
+
+    def silicone_back_brace_orientation(
+        self,
+        surface_normal: np.ndarray,
+        side: str,
+        forward_hint: np.ndarray | None = None,
+        pitch_rad: float = -0.10,
+        robot_fwd: np.ndarray | None = None,
+        robot_left: np.ndarray | None = None,
+        use_scratch_qpos: bool = False,
+    ) -> np.ndarray:
+        """Equivariant ``silicone_back_brace_orientation`` using live or scratch base frame."""
+        if robot_fwd is None or robot_left is None:
+            _, u_fwd, u_left, _ = self.get_base_frame(use_scratch_qpos=use_scratch_qpos)
+            rf = u_fwd if robot_fwd is None else robot_fwd
+            rl = u_left if robot_left is None else robot_left
+        else:
+            rf, rl = robot_fwd, robot_left
+        return silicone_back_brace_orientation(
+            surface_normal,
+            side,
+            forward_hint=forward_hint,
+            pitch_rad=pitch_rad,
+            robot_fwd=rf,
+            robot_left=rl,
         )
 
     def pad_brace_orientation(
@@ -971,6 +1376,7 @@ class GuardedDiffIK:
         max_step_rad: float = 0.14,
         allow_reseed: bool = False,
         use_scratch_qpos: bool = False,
+        avoid_flex_sides: tuple[str, ...] = (),
     ) -> IKResult:
         """Solve clearance-guarded damped-least-squares IK on scratch ``MjData``.
 
@@ -999,11 +1405,15 @@ class GuardedDiffIK:
         else:
             q_start = np.clip(np.asarray(q_init, dtype=np.float64), lo, hi).copy()
 
-        # Blend current/start posture with ergonomic seed to prevent branch flips.
+        # Blend current/start posture with ergonomic seed only on matching branches so
+        # wrist configurations on the opposite branch (e.g. flat-pad brace) are never dragged.
         if q_ref_bias is not None:
             q_bias = np.clip(np.asarray(q_ref_bias, dtype=np.float64), lo, hi)
         else:
-            q_bias = 0.70 * q_start + 0.30 * self.ergo_seed[side]
+            q_ergo = self.ergo_seed[side]
+            q_bias = 0.70 * q_start + 0.30 * q_ergo
+            branch_diff = np.abs(q_start - q_ergo) > 1.2
+            q_bias[branch_diff] = q_start[branch_diff]
 
         def _run_once(q0: np.ndarray, bias: np.ndarray) -> IKResult:
             q_cur = q0.copy()
@@ -1040,7 +1450,6 @@ class GuardedDiffIK:
                     rw_eff = rot_weight * (0.35 if pos_err > 0.15 else 1.0)
                     Jm = np.vstack([jp[:, dof], jr[:, dof] * rw_eff])
                     em = np.concatenate([ep_step, rv_step * rw_eff])
-                    dim = 6
                 else:
                     rot_err = 0.0
                     if pos_err <= pos_tol_m:
@@ -1048,11 +1457,9 @@ class GuardedDiffIK:
                     mujoco.mj_jacSite(m, d, jp, jr, site)
                     Jm = jp[:, dof]
                     em = err_p
-                    dim = 3
 
-                lam = 0.022 if pos_err < 0.05 else 0.042
-                jjt = Jm @ Jm.T + (lam * lam) * np.eye(dim, dtype=np.float64)
-                J_pinv = Jm.T @ np.linalg.solve(jjt, np.eye(dim, dtype=np.float64))
+                lam_base = 0.022 if pos_err < 0.05 else 0.042
+                J_pinv, _sigma_min = self._adaptive_dls_pinv(Jm, lam_base=lam_base)
                 N_proj = eye7 - J_pinv @ Jm
 
                 dq_task = J_pinv @ em
@@ -1067,15 +1474,15 @@ class GuardedDiffIK:
 
                 q_cur = np.clip(q_cur + np.clip(dq, -max_step_rad, max_step_rad), lo, hi)
 
-            # Phase 2: exact broadphased clearance check + pushout refinement ONLY if needed.
+            # Phase 2: simultaneous multi-pair barrier clearance refinement ONLY if needed.
             d.qpos[qadr] = q_cur
             mujoco.mj_kinematics(m, d)
             if check_clearance:
-                dmin_f, details, ga_c, _, ft_c = self.clearance_breakdown(
-                    d, side, allow_tank_contact=allow_tank_contact
+                dmin_f, details, _, _, _ = self.clearance_breakdown(
+                    d, side, allow_tank_contact=allow_tank_contact, avoid_flex_sides=avoid_flex_sides
                 )
                 if dmin_f < safe_margin:
-                    for _ in range(6):
+                    for _ in range(10):
                         mujoco.mj_comPos(m, d)
                         err_p = tgt_p - d.site_xpos[site]
                         mujoco.mj_jacSite(m, d, jp, jr, site)
@@ -1084,18 +1491,28 @@ class GuardedDiffIK:
                             rv = rotmat_to_rotvec(tgt_r @ cur_r.T)
                             Jm = np.vstack([jp[:, dof], jr[:, dof] * rot_weight])
                             em = np.concatenate([err_p, rv * rot_weight])
-                            dim = 6
                         else:
                             Jm = jp[:, dof]
                             em = err_p
-                            dim = 3
-                        jjt = Jm @ Jm.T + (0.03**2) * np.eye(dim, dtype=np.float64)
-                        J_pinv = Jm.T @ np.linalg.solve(jjt, np.eye(dim, dtype=np.float64))
+                        J_pinv, _sigma_min = self._adaptive_dls_pinv(Jm, lam_base=0.030)
                         N_proj = eye7 - J_pinv @ Jm
-                        dq_push = self._clearance_pushout(
-                            d, side, dmin_f, ga_c, ft_c, safe_margin=safe_margin
+                        close_pairs = self._collect_all_active_clearance_pairs(
+                            d,
+                            side,
+                            allow_tank_contact=allow_tank_contact,
+                            safe_margin=safe_margin,
+                            avoid_flex_sides=avoid_flex_sides,
                         )
-                        dq = J_pinv @ em + N_proj @ dq_push + 0.45 * dq_push
+                        dq_push = self._multi_pair_clearance_pushout(
+                            d, side, close_pairs, safe_margin=safe_margin
+                        )
+                        # Resolve margins purely in nullspace when safe; relax task smoothly if penetrating.
+                        relax = (
+                            0.0
+                            if dmin_f >= 0.005
+                            else float(np.clip(0.45 * (0.005 - dmin_f) / 0.005, 0.05, 0.45))
+                        )
+                        dq = J_pinv @ em + N_proj @ dq_push + relax * dq_push
                         q_cur = np.clip(
                             q_cur + np.clip(dq, -max_step_rad * 0.6, max_step_rad * 0.6),
                             lo,
@@ -1103,8 +1520,8 @@ class GuardedDiffIK:
                         )
                         d.qpos[qadr] = q_cur
                         mujoco.mj_kinematics(m, d)
-                        dmin_f, details, ga_c, _, ft_c = self.clearance_breakdown(
-                            d, side, allow_tank_contact=allow_tank_contact
+                        dmin_f, details, _, _, _ = self.clearance_breakdown(
+                            d, side, allow_tank_contact=allow_tank_contact, avoid_flex_sides=avoid_flex_sides
                         )
                         if dmin_f >= safe_margin:
                             break
@@ -1112,6 +1529,17 @@ class GuardedDiffIK:
                 elbow_margin = float(d.xpos[self.elbow_body_id[side], 2]) - self.elbow_floor_z
                 dmin_f = 0.20
                 details = {"elbow_z_margin": elbow_margin}
+
+            # Evaluate final manipulability sigma_min at converged posture.
+            mujoco.mj_comPos(m, d)
+            mujoco.mj_jacSite(m, d, jp, jr, site)
+            J_final = (
+                np.vstack([jp[:, dof], jr[:, dof] * rot_weight])
+                if tgt_r is not None
+                else jp[:, dof]
+            )
+            sv_final = np.linalg.svd(J_final, compute_uv=False)
+            details["sigma_min"] = float(sv_final[-1]) if sv_final.size > 0 else 0.0
 
             pos_err = float(np.linalg.norm(tgt_p - d.site_xpos[site]))
             if tgt_r is not None:
@@ -1144,9 +1572,19 @@ class GuardedDiffIK:
             wrist_seed = self._best_wrist_seed(
                 side, tgt_r, site_kind, use_scratch_qpos=True
             )
+            # Forward elbow-out forehand seed in the natural DATA_COLLECT_POSE_LEFT branch.
+            forehand_seed = np.clip(
+                np.array(
+                    [0.95 * s_sign, -1.32, 0.72 * s_sign, -1.55, -2.45 * s_sign, -1.10 * s_sign, -0.15],
+                    dtype=np.float64,
+                ),
+                lo,
+                hi,
+            )
             alt_seeds = (
-                wrist_seed,
+                forehand_seed,
                 self.ergo_seed[side],
+                wrist_seed,
                 np.clip(
                     wrist_seed
                     + np.array([0.0, -0.22, 0.35 * s_sign, -0.15, 0.0, 0.0, 0.0]),
@@ -1183,11 +1621,13 @@ class GuardedDiffIK:
         q_cur: np.ndarray | None = None,
         rot_weight: float = 0.35,
         safe_margin: float = 0.014,
+        avoid_flex_sides: tuple[str, ...] = (),
     ) -> np.ndarray:
         """Ultra-fast single-step differential velocity IK (<0.25 ms per tick).
 
-        Returns the next 7-DoF arm joint target ``q_des`` clipped to joint limits
-        and ``max_dq_rad`` step bounds.
+        Uses manipulability-adaptive DLS damping and simultaneous multi-pair smooth
+        barrier repulsion across all active obstacles. Returns the next 7-DoF arm
+        joint target ``q_des`` clipped to joint limits and ``max_dq_rad`` step bounds.
         """
         m = self.model
         qadr = self.arm_qpos_idx[side]
@@ -1216,43 +1656,59 @@ class GuardedDiffIK:
             dr = np.asarray(w_rot, dtype=np.float64) * float(dt) * float(rot_weight)
             Jm = np.vstack([jp[:, dof], jr[:, dof] * float(rot_weight)])
             em = np.concatenate([dp, dr])
-            dim = 6
         else:
             Jm = jp[:, dof]
             em = dp
-            dim = 3
 
-        lam = 0.032
-        jjt = Jm @ Jm.T + (lam * lam) * np.eye(dim, dtype=np.float64)
-        J_pinv = Jm.T @ np.linalg.solve(jjt, np.eye(dim, dtype=np.float64))
+        J_pinv, _ = self._adaptive_dls_pinv(Jm, lam_base=0.032)
         N_proj = self._eye7 - J_pinv @ Jm
 
-        dq_null = 0.025 * (self.ergo_seed[side] - q_now) + 0.03 * self._joint_limit_barrier(
-            side, q_now
-        )
-        dq = J_pinv @ em + N_proj @ dq_null
+        q_ergo = self.ergo_seed[side]
+        ergo_delta = np.clip(q_ergo - q_now, -0.5, 0.5)
+        # Never pull across a >1.2 rad wrist branch gap (prevents nullspace saturation drift).
+        for k_w in (4, 5, 6):
+            if abs(float(q_ergo[k_w] - q_now[k_w])) > 1.2:
+                ergo_delta[k_w] = 0.0
+        dq_null_raw = 0.020 * ergo_delta + 0.03 * self._joint_limit_barrier(side, q_now)
+        dq_null_proj = N_proj @ dq_null_raw
+        null_cap = 0.25 * float(max_dq_rad)
+        null_peak = float(np.max(np.abs(dq_null_proj)))
+        if null_peak > null_cap and null_peak > 1e-12:
+            dq_null_proj = dq_null_proj * (null_cap / null_peak)
+        dq = J_pinv @ em + dq_null_proj
 
         dq_elbow = self._elbow_floor_push(d, side, margin=0.020)
         if np.any(dq_elbow):
             dq = dq + N_proj @ dq_elbow + 0.25 * dq_elbow
 
         if check_clearance:
-            dmin_c, _, ga_c, _, ft_c = self.clearance_breakdown(
-                d, side, allow_tank_contact=allow_tank_contact, distmax=0.08
+            close_pairs = self._collect_all_active_clearance_pairs(
+                d,
+                side,
+                allow_tank_contact=allow_tank_contact,
+                safe_margin=safe_margin,
+                avoid_flex_sides=avoid_flex_sides,
             )
-            if dmin_c < safe_margin:
-                dq_push = self._clearance_pushout(
+            if close_pairs:
+                dmin_c = min(p[0] for p in close_pairs)
+                dq_push = self._multi_pair_clearance_pushout(
                     d,
                     side,
-                    dmin_c,
-                    ga_c,
-                    ft_c,
+                    close_pairs,
                     safe_margin=safe_margin,
                     max_push_rad=max_dq_rad * 0.65,
                 )
-                dq = dq + N_proj @ dq_push + 0.40 * dq_push
+                relax = (
+                    0.0
+                    if dmin_c >= 0.005
+                    else float(np.clip(0.40 * (0.005 - dmin_c) / 0.005, 0.08, 0.40))
+                )
+                dq = dq + N_proj @ dq_push + relax * dq_push
 
-        dq = np.clip(dq, -max_dq_rad, max_dq_rad)
+        # Scale uniformly rather than elementwise clipping so Cartesian motion direction is preserved.
+        dq_peak = float(np.max(np.abs(dq)))
+        if dq_peak > float(max_dq_rad) and dq_peak > 1e-12:
+            dq = dq * (float(max_dq_rad) / dq_peak)
         return np.clip(q_now + dq, lo, hi)
 
     def choose_bimanual_roles(
@@ -1471,8 +1927,21 @@ class GuardedDiffIK:
         out_s = R_tank @ ft["out_start"]
         p_lip_m = p_tank + R_tank @ ft["lip_mid"]
         out_m = R_tank @ ft["out_mid"]
-        p_brace = p_tank + R_tank @ bt[0]
-        n_brace = R_tank @ bt[1]
+        # Use collision-hull raycast on verified flat-crown zone when available to avoid visual Z bias.
+        if flash_side == "pos_y":
+            brace_loc_xy = (0.04, 0.20)
+        else:
+            brace_loc_xy = (-0.10, -0.24)
+        ray_hit = (
+            self.env.raycast_tank_surface_local(brace_loc_xy[0], brace_loc_xy[1], data=d)
+            if hasattr(self.env, "raycast_tank_surface_local")
+            else None
+        )
+        if ray_hit is not None:
+            p_brace, n_brace = ray_hit
+        else:
+            p_brace = p_tank + R_tank @ bt[0]
+            n_brace = R_tank @ bt[1]
 
         # Robot shoulder positions in scratch.
         p_sh_l = d.xpos[self.shoulder_body_id["L"]]
@@ -1496,11 +1965,11 @@ class GuardedDiffIK:
                 "dist_brace_m": dist_brace,
             }
 
-        # Solve brace pad IK (silicone pad pressing tank top/rim with lifted jaws).
+        # Solve brace pad IK (flat silicone pad pressing raycasted tank crown).
         rot_brace = pad_brace_orientation(
             n_brace,
             brace_arm,
-            jaw_lift_rad=0.18,
+            jaw_lift_rad=0.04,
             robot_fwd=u_fwd,
             robot_left=u_left,
         )
@@ -1509,12 +1978,12 @@ class GuardedDiffIK:
         )
         res_brace = self.solve_arm_ik(
             brace_arm,
-            p_brace + 0.022 * n_brace,
+            p_brace + 0.010 * n_brace,
             rot_brace,
             site_kind="pad",
             q_init=q_seed_brace,
             rot_weight=0.35,
-            max_iters=18,
+            max_iters=22,
             pos_tol_m=0.008,
             rot_tol_rad=0.10,
             check_clearance=True,
@@ -1526,16 +1995,30 @@ class GuardedDiffIK:
         )
         d.qpos[self.arm_qpos_idx[brace_arm]] = res_brace.q
 
-        # Solve peel grasp IK at initial lip point (matching real horizontal straddle bite).
+        # Solve peel grasp IK at initial lip point (outward C2b forehand straddle bite).
         n_sheet = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         pitch_r = 0.08 if flash_side == "neg_y" else 0.05
-        rot_peel_s = clamp_orientation(
-            out_s,
-            n_sheet,
-            peel_arm,
-            pitch_into_sheet_rad=pitch_r,
-            robot_fwd=u_fwd,
-        )
+        if flash_side == "pos_y":
+            z_appr = -out_s.copy()
+            z_appr[2] = 0.0
+            rot_peel_s = human_forehand_clamp_orientation(
+                peel_arm,
+                z_appr,
+                n_sheet,
+                pitch_into_sheet_rad=pitch_r,
+                inward_toe_rad=math.radians(28.0),
+                robot_fwd=u_fwd,
+                robot_left=u_left,
+            )
+        else:
+            rot_peel_s = clamp_orientation(
+                out_s,
+                n_sheet,
+                peel_arm,
+                pitch_into_sheet_rad=pitch_r,
+                robot_fwd=u_fwd,
+                outward_c2b=True,
+            )
         p_bite_s = p_lip_s + 0.045 * rot_peel_s[:, 2]
         p_bite_s[2] = max(float(p_bite_s[2]), self.table_height_m + 0.072)
         q_seed_peel = self._best_wrist_seed(peel_arm, rot_peel_s, "tcp", use_scratch_qpos=True)
@@ -1546,7 +2029,7 @@ class GuardedDiffIK:
             site_kind="tcp",
             q_init=q_seed_peel,
             rot_weight=0.28,
-            max_iters=18,
+            max_iters=22,
             pos_tol_m=0.008,
             rot_tol_rad=0.10,
             check_clearance=True,
@@ -1554,6 +2037,7 @@ class GuardedDiffIK:
             safe_margin=0.012,
             max_step_rad=0.22,
             use_scratch_qpos=True,
+            allow_reseed=True,
         )
         d.qpos[self.arm_qpos_idx[peel_arm]] = res_peel_s.q
         mujoco.mj_kinematics(m, d)
@@ -1583,6 +2067,8 @@ class GuardedDiffIK:
             use_scratch_qpos=True,
         )
 
+        smin_b = float(res_brace.details.get("sigma_min", 0.05))
+        smin_p = float(res_peel_s.details.get("sigma_min", 0.05))
         ok = (
             res_brace.pos_err_m <= 0.018
             and res_brace.min_clearance_m >= 0.002
@@ -1592,14 +2078,273 @@ class GuardedDiffIK:
             and res_peel_s.elbow_z_margin_m >= 0.0
             and res_peel_m.pos_err_m <= 0.025
             and d_arms >= 0.025
+            and min(smin_b, smin_p) >= 0.015
         )
         return bool(ok), {
             "brace_err_m": res_brace.pos_err_m,
             "brace_clear_m": res_brace.min_clearance_m,
+            "brace_sigma_min": smin_b,
             "peel_start_err_m": res_peel_s.pos_err_m,
             "peel_start_clear_m": res_peel_s.min_clearance_m,
+            "peel_start_sigma_min": smin_p,
             "peel_mid_err_m": res_peel_m.pos_err_m,
             "inter_arm_clear_m": float(d_arms),
             "dist_peel_start_m": dist_peel_s,
             "dist_brace_m": dist_brace,
         }
+
+    def check_full_two_stage_feasibility(
+        self,
+        tank_x: float,
+        tank_y: float,
+        tank_yaw_rad: float,
+        skill: SkillKind | str,
+        base_se2: tuple[float, float, float] | None = None,
+        *,
+        min_sigma: float = 0.02,
+        min_clearance_m: float = 0.004,
+        max_pos_err_m: float = 0.018,
+    ) -> tuple[bool, dict[str, float]]:
+        """Certify BOTH Stage 1 and Stage 2 (raycasted brace + outward-C2b clamp + peel endpoints).
+
+        Runs entirely on ``self._scratch`` (never mutates ``env.data``). Checks Stage-1
+        (``L`` brace, ``R`` clamp + peel lift) and Stage-2 (``R`` brace, ``L`` clamp + peel
+        lift) clearances, position errors, inter-arm spacing, and manipulability ``sigma_min``.
+        """
+        sk = SkillKind(skill) if isinstance(skill, str) else skill
+        if sk not in (
+            SkillKind.PEEL_LONG_FIXED,
+            SkillKind.PEEL_SHORT_WEST,
+            SkillKind.PEEL_SHORT_FIXED,
+        ):
+            return self.check_pose_reachability(
+                tank_x, tank_y, tank_yaw_rad, sk, base_se2=base_se2
+            )
+
+        m = self.model
+        d = self._scratch
+        d.qpos[:] = self.env.data.qpos
+        if base_se2 is not None:
+            bx, by, byaw = float(base_se2[0]), float(base_se2[1]), float(base_se2[2])
+        else:
+            bx, by, byaw = self.station_spec.get_base_se2(sk)
+        u_fwd, u_left, u_up = _base_frame_from_yaw(byaw)
+
+        if self._base_qadr.size == 2:
+            d.qpos[self._base_qadr[0]] = bx
+            d.qpos[self._base_qadr[1]] = by
+        if self._base_yaw_qadr >= 0:
+            d.qpos[self._base_yaw_qadr] = byaw
+        if self._waist_qadr >= 0:
+            d.qpos[self._waist_qadr] = float(self.station_spec.waist_yaw_rad)
+        if self._lifter_qadr.size == 3:
+            d.qpos[self._lifter_qadr] = np.asarray(self.station_spec.torso_work_q, dtype=np.float64)
+        for s in ("L", "R"):
+            d.qpos[self.arm_qpos_idx[s]] = self.ergo_seed[s]
+
+        c = math.cos(float(tank_yaw_rad))
+        s_y = math.sin(float(tank_yaw_rad))
+        R_tank = np.array([[c, -s_y, 0.0], [s_y, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        p_tank = np.array([float(tank_x), float(tank_y), self.table_height_m], dtype=np.float64)
+        if self.tank_qpos_adr >= 0:
+            d.qpos[self.tank_qpos_adr : self.tank_qpos_adr + 3] = p_tank
+            half = 0.5 * float(tank_yaw_rad)
+            d.qpos[self.tank_qpos_adr + 3 : self.tank_qpos_adr + 7] = [
+                math.cos(half),
+                0.0,
+                0.0,
+                math.sin(half),
+            ]
+        mujoco.mj_kinematics(m, d)
+        mujoco.mj_comPos(m, d)
+
+        tx0, tx1 = self.station_spec.table_x_range
+        ty0, ty1 = self.station_spec.table_y_range
+        if not (tx0 + 0.15 <= tank_x <= tx1 - 0.15 and ty0 + 0.25 <= tank_y <= ty1 - 0.25):
+            return False, {"reason_table_oob": 1.0}
+
+        flash_side = "neg_y" if sk == SkillKind.PEEL_LONG_FIXED else "pos_y"
+        task = getattr(self.env, "task", None)
+        layout = getattr(task, "layout", None) or {}
+        fs = (layout.get("flex_sides") or {}).get(flash_side)
+        if not fs:
+            return False, {"reason_missing_layout": 1.0}
+        nu, nv = int(fs["nu"]), int(fs["nv"])
+        verts = np.asarray(fs["vertices_in_tank"], dtype=np.float64).reshape(nv, nu, 3)
+
+        if flash_side == "neg_y":
+            s1_brace_xy = (-0.10, -0.24)
+            s2_brace_xy = (-0.08, -0.24)
+            s1_col = max(0, nu - 5)
+            s2_col = min(11, nu - 1)
+            s1_lift_loc = np.array([0.08, -0.58, 0.36], dtype=np.float64)
+            s2_lift_loc = np.array([-0.26, -0.52, 0.36], dtype=np.float64)
+        else:
+            s1_brace_xy = (0.04, 0.20)
+            s2_brace_xy = (-0.12, 0.16)
+            s1_col = min(4, nu - 1)
+            s2_col = max(0, nu - 3)
+            s1_lift_loc = np.array([-0.14, 0.62, 0.36], dtype=np.float64)
+            s2_lift_loc = np.array([0.14, 0.62, 0.36], dtype=np.float64)
+
+        def _eval_stage(
+            brace_arm: str,
+            peel_arm: str,
+            brace_xy: tuple[float, float],
+            col_idx: int,
+            lift_loc: np.ndarray,
+        ) -> tuple[bool, dict[str, float]]:
+            for s in ("L", "R"):
+                d.qpos[self.arm_qpos_idx[s]] = self.ergo_seed[s]
+            mujoco.mj_kinematics(m, d)
+            hit = (
+                self.env.raycast_tank_surface_local(brace_xy[0], brace_xy[1], data=d)
+                if hasattr(self.env, "raycast_tank_surface_local")
+                else None
+            )
+            if hit is None:
+                return False, {"raycast_miss": 1.0}
+            p_br, n_br = hit
+            rot_br = pad_brace_orientation(
+                n_br, brace_arm, jaw_lift_rad=0.02, robot_fwd=u_fwd, robot_left=u_left
+            )
+            q_br_seed = self._best_wrist_seed(brace_arm, rot_br, "pad", use_scratch_qpos=True)
+            res_br = self.solve_arm_ik(
+                brace_arm,
+                p_br + 0.008 * n_br,
+                rot_br,
+                site_kind="pad",
+                q_init=q_br_seed,
+                rot_weight=0.35,
+                max_iters=24,
+                pos_tol_m=0.006,
+                rot_tol_rad=0.10,
+                check_clearance=True,
+                allow_tank_contact=True,
+                safe_margin=0.010,
+                max_step_rad=0.22,
+                use_scratch_qpos=True,
+                allow_reseed=True,
+            )
+            d.qpos[self.arm_qpos_idx[brace_arm]] = res_br.q
+            mujoco.mj_kinematics(m, d)
+
+            p_seam_loc = verts[0, col_idx]
+            p_lip_loc = verts[nv - 1, col_idx]
+            p_lip = p_tank + R_tank @ p_lip_loc
+            n_out = _normalize(R_tank @ (p_lip_loc - p_seam_loc), -u_fwd)
+            if flash_side == "pos_y" and peel_arm == "R":
+                z_appr = -n_out.copy()
+                z_appr[2] = 0.0
+                rot_cl = human_forehand_clamp_orientation(
+                    peel_arm,
+                    z_appr,
+                    u_up,
+                    pitch_into_sheet_rad=0.06,
+                    inward_toe_rad=math.radians(28.0),
+                    robot_fwd=u_fwd,
+                    robot_left=u_left,
+                )
+            else:
+                rot_cl = clamp_orientation(
+                    n_out,
+                    u_up,
+                    peel_arm,
+                    pitch_into_sheet_rad=0.06,
+                    robot_fwd=u_fwd,
+                    outward_c2b=True,
+                )
+            p_bite = p_lip + 0.042 * rot_cl[:, 2]
+            p_bite[2] = max(float(p_bite[2]), self.table_height_m + 0.075)
+            q_cl_seed = self._best_wrist_seed(peel_arm, rot_cl, "tcp", use_scratch_qpos=True)
+            res_cl = self.solve_arm_ik(
+                peel_arm,
+                p_bite,
+                rot_cl,
+                site_kind="tcp",
+                q_init=q_cl_seed,
+                rot_weight=0.30,
+                max_iters=24,
+                pos_tol_m=0.006,
+                rot_tol_rad=0.10,
+                check_clearance=True,
+                allow_tank_contact=False,
+                safe_margin=0.012,
+                max_step_rad=0.22,
+                use_scratch_qpos=True,
+                allow_reseed=True,
+            )
+            d.qpos[self.arm_qpos_idx[peel_arm]] = res_cl.q
+            mujoco.mj_kinematics(m, d)
+            d_arms, _, _, _ = self._min_pair_dist_fast(
+                d,
+                self.arm_all_geoms["L"],
+                self._r_arm_all["L"],
+                self.arm_all_geoms["R"],
+                self._r_arm_all["R"],
+                distmax=0.15,
+            )
+
+            p_lift = p_tank + R_tank @ lift_loc
+            res_lift = self.solve_arm_ik(
+                peel_arm,
+                p_lift,
+                None,
+                site_kind="tcp",
+                q_init=res_cl.q,
+                max_iters=18,
+                pos_tol_m=0.010,
+                check_clearance=True,
+                allow_tank_contact=False,
+                safe_margin=0.012,
+                max_step_rad=0.22,
+                use_scratch_qpos=True,
+            )
+
+            sig_br = float(res_br.details.get("sigma_min", 0.0))
+            sig_cl = float(res_cl.details.get("sigma_min", 0.0))
+            sig_lift = float(res_lift.details.get("sigma_min", 0.0))
+            stage_ok = bool(
+                res_br.pos_err_m <= max_pos_err_m
+                and res_br.min_clearance_m >= min_clearance_m
+                and res_br.elbow_z_margin_m >= 0.0
+                and res_cl.pos_err_m <= max_pos_err_m
+                and res_cl.min_clearance_m >= min_clearance_m
+                and res_cl.elbow_z_margin_m >= 0.0
+                and res_lift.pos_err_m <= max(max_pos_err_m, 0.025)
+                and res_lift.min_clearance_m >= min_clearance_m
+                and d_arms >= 0.025
+                and min(sig_br, sig_cl, sig_lift) >= min_sigma
+            )
+            return stage_ok, {
+                "brace_err_m": res_br.pos_err_m,
+                "brace_clear_m": res_br.min_clearance_m,
+                "brace_sigma_min": sig_br,
+                "clamp_err_m": res_cl.pos_err_m,
+                "clamp_clear_m": res_cl.min_clearance_m,
+                "clamp_sigma_min": sig_cl,
+                "lift_err_m": res_lift.pos_err_m,
+                "lift_clear_m": res_lift.min_clearance_m,
+                "lift_sigma_min": sig_lift,
+                "inter_arm_clear_m": float(d_arms),
+            }
+
+        ok1, m1 = _eval_stage("L", "R", s1_brace_xy, s1_col, s1_lift_loc)
+        ok2, m2 = _eval_stage("R", "L", s2_brace_xy, s2_col, s2_lift_loc)
+        merged: dict[str, float] = {}
+        for k, v in m1.items():
+            merged[f"s1_{k}"] = float(v)
+        for k, v in m2.items():
+            merged[f"s2_{k}"] = float(v)
+        merged["s1_ok"] = 1.0 if ok1 else 0.0
+        merged["s2_ok"] = 1.0 if ok2 else 0.0
+        sig_keys = (
+            "s1_brace_sigma_min",
+            "s1_clamp_sigma_min",
+            "s1_lift_sigma_min",
+            "s2_brace_sigma_min",
+            "s2_clamp_sigma_min",
+            "s2_lift_sigma_min",
+        )
+        merged["min_sigma"] = float(min((merged[k] for k in sig_keys if k in merged), default=0.0))
+        return bool(ok1 and ok2), merged

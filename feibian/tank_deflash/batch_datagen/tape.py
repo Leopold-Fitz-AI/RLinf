@@ -172,6 +172,8 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
     res_metrics = _extract_attr_or_key(result, ("metrics",), {})
     if isinstance(res_metrics, dict):
         metrics.update(res_metrics)
+    if env is not None and hasattr(env, "use_vel_ff"):
+        metrics.setdefault("use_vel_ff", bool(env.use_vel_ff))
 
     # Populate tape-derived summary values if absent so downstream consumers always see them.
     ft_l_norm = np.linalg.norm(ft_ext_L[:, :3], axis=1)
@@ -513,6 +515,24 @@ def evaluate_quality_gate(
             f"robot_table_contacts:{robot_table_contacts}>{gate.max_robot_table_contacts}"
         )
 
+    robot_conveyor_contacts = int(metrics.get("robot_conveyor_contacts", 0))
+    if robot_conveyor_contacts > gate.max_robot_conveyor_contacts:
+        reasons.append(
+            f"robot_conveyor_contacts:{robot_conveyor_contacts}>{gate.max_robot_conveyor_contacts}"
+        )
+
+    robot_plc_contacts = int(metrics.get("robot_plc_contacts", 0))
+    if robot_plc_contacts > gate.max_robot_plc_contacts:
+        reasons.append(
+            f"robot_plc_contacts:{robot_plc_contacts}>{gate.max_robot_plc_contacts}"
+        )
+
+    robot_self_contacts = int(metrics.get("robot_self_contacts", 0))
+    if robot_self_contacts > gate.max_robot_self_contacts:
+        reasons.append(
+            f"robot_self_contacts:{robot_self_contacts}>{gate.max_robot_self_contacts}"
+        )
+
     metal_tank_contacts = int(metrics.get("metal_tank_contacts", 0))
     if metal_tank_contacts > gate.max_metal_tank_contacts:
         reasons.append(f"metal_tank_contacts:{metal_tank_contacts}>{gate.max_metal_tank_contacts}")
@@ -521,6 +541,24 @@ def evaluate_quality_gate(
     if non_hand_tank_contacts > gate.max_non_hand_tank_contacts:
         reasons.append(
             f"non_hand_tank_contacts:{non_hand_tank_contacts}>{gate.max_non_hand_tank_contacts}"
+        )
+
+    raw_cam_flash = metrics.get("camera_flash_peak_n", 0.0)
+    if isinstance(raw_cam_flash, dict):
+        camera_flash_peak_n = max((float(v) for v in raw_cam_flash.values()), default=0.0)
+    else:
+        camera_flash_peak_n = float(raw_cam_flash)
+    if (
+        spec.skill
+        not in (
+            SkillKind.FUNNEL_SOUTH_DROP,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.ALIGN_SOUTH_FIXED,
+        )
+        and camera_flash_peak_n > gate.max_camera_flash_peak_n
+    ):
+        reasons.append(
+            f"camera_flash_peak_exceeded:{camera_flash_peak_n:.2f}N>{gate.max_camera_flash_peak_n:.2f}N"
         )
 
     if gate.require_no_ear_premature_break and bool(metrics.get("ear_premature_break", False)):
@@ -638,6 +676,25 @@ def verify_tape_replay(
     rec_metrics = tape.metrics
 
     # 1. Reset env with the exact EpisodeSpec so physics DR, friction, adhesion, and mode match.
+    prev_vel_ff = bool(getattr(env, "use_vel_ff", False))
+    rec_vel_ff = rec_metrics.get("use_vel_ff", None)
+    if rec_vel_ff is not None and hasattr(env, "set_use_vel_ff"):
+        env.set_use_vel_ff(bool(rec_vel_ff))
+    try:
+        return _run_verify_tape_replay_body(tape, env, spec, rec_metrics, n_steps, max_rmse_mm)
+    finally:
+        if rec_vel_ff is not None and hasattr(env, "set_use_vel_ff"):
+            env.set_use_vel_ff(prev_vel_ff)
+
+
+def _run_verify_tape_replay_body(
+    tape: CompactPhysicsTape,
+    env: Any,
+    spec: EpisodeSpec,
+    rec_metrics: dict[str, Any],
+    n_steps: int,
+    max_rmse_mm: float,
+) -> dict[str, Any]:
     env.reset_episode(spec)
 
     # 2. Restore exact recorded initial physics state.
