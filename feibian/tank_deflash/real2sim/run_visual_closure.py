@@ -9,7 +9,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-import cv2
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw
@@ -34,7 +33,9 @@ from feibian.tank_deflash.real2sim.replay_align import (
     DEFAULT_MCAP_DIR,
     DEFAULT_OUT_DIR,
 )
-from feibian.tank_deflash.real2sim.run_compliant_contact_calib import build_shifted_scene_xml
+from feibian.tank_deflash.real2sim.run_compliant_contact_calib import (
+    build_shifted_scene_xml,
+)
 
 CALIB_JSON = Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
 HEAD_RENDER_WH = (538, 216)  # exact 0.5x aspect match to undistorted cropped stereo_left (1076x432)
@@ -42,6 +43,8 @@ WRIST_RENDER_WH = (320, 240)  # exact 0.5x aspect match to D405 (640x480)
 
 
 def _edge_map(rgb: np.ndarray, blur_k: int = 9, sigma: float = 2.5) -> np.ndarray:
+    import cv2
+
     g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     e = cv2.Canny(g, 50, 125)
     b = cv2.GaussianBlur(e.astype(np.float32), (blur_k, blur_k), sigma)
@@ -57,6 +60,8 @@ def _rot_quat(q_orig: np.ndarray, rx_d: float, ry_d: float, rz_d: float) -> np.n
 
 
 def _prep_real_frame(ep: RealEpisode, t_s: float, undist: StereoLeftUndistorter) -> dict[str, Any]:
+    import cv2
+
     s_idx = int(np.argmin(np.abs(ep.state_t - t_s)))
     q20 = ep.state_q[s_idx]
     gl = float(ep.grip_state_pos["L"][np.argmin(np.abs(ep.grip_state_t["L"] - t_s))])
@@ -81,6 +86,8 @@ def _prep_real_frame(ep: RealEpisode, t_s: float, undist: StereoLeftUndistorter)
 
 def _phase_shift_px(real_rgb: np.ndarray, sim_rgb: np.ndarray, scale_to_native: float = 2.0) -> dict[str, float]:
     """Bounded normalized cross-correlation shift (avoids FFT periodic wraparound on vertical jaws)."""
+    import cv2
+
     re = _edge_map(real_rgb, blur_k=9, sigma=2.5)
     se = _edge_map(sim_rgb, blur_k=9, sigma=2.5)
     margin = 24
@@ -99,6 +106,8 @@ def _phase_shift_px(real_rgb: np.ndarray, sim_rgb: np.ndarray, scale_to_native: 
 
 
 def main() -> None:
+    import cv2
+
     calib = json.loads(CALIB_JSON.read_text(encoding="utf-8"))
     tank_x = float(calib.get("best_tank_x_m", 0.70))
     tank_y = float(calib.get("best_tank_y_m", 0.0))

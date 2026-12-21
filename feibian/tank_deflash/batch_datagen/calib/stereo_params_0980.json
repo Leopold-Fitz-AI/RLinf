@@ -1,5 +1,9 @@
 {
   "version": "1.2.8",
+  "width": 1920,
+  "height": 1536,
+  "publish_is_rectified": true,
+  "fov_note": "Raw 0980 camL/camR images are 1920x1536 (camL.fy=1016.01 -> 74.17 deg vFOV); rectified publish_params stream is 1920x1536 (publish_params.fy=767.22 -> 90.06 deg vFOV) and must NOT be undistorted twice.",
   "focal_length": 767.2204080459876,
   "baseline": 0.06021176345845509,
   "dilate_ks": 2,
@@ -9,6 +13,8 @@
     "edge_max": 50
   },
   "camL": {
+    "width": 1920,
+    "height": 1536,
     "fx": 1015.902669455,
     "fy": 1016.0127589689,
     "cx": 957.6392535843,
@@ -31,6 +37,8 @@
     ]
   },
   "camR": {
+    "width": 1920,
+    "height": 1536,
     "fx": 1014.3228533938,
     "fy": 1014.3901994355,
     "cx": 959.9855841697,
@@ -80,6 +88,9 @@
   ],
   "alpha_stereo_rectify": 0.0,
   "publish_params": {
+    "width": 1920,
+    "height": 1536,
+    "is_rectified": true,
     "fx": 767.2204080459876,
     "fy": 767.2204080459876,
     "cx": 914.9542846679688,

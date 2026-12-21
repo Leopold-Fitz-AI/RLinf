@@ -5,12 +5,11 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import json
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import av
 import matplotlib
 import mujoco
 import numpy as np
@@ -19,13 +18,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from feibian.tank_deflash.real2sim.line2_cross_gain_audit import (
-    CALIB_JSON,
     DATA_ROOT,
     PRIMARY_LINE2_DIRS,
     discover_deduplicated_line2_mcaps,
 )
 from feibian.tank_deflash.real2sim.mcap_loader import ARM_IDS, load_real_episode
 from feibian.tank_deflash.real2sim.mit_controller import DEFAULT_SCENE_XML
+from feibian.tank_deflash.real2sim.vla_contract import compensate_real_ft_gravity
 
 PRIORS_JSON = Path(__file__).resolve().parent / "calib" / "line2_factory_priors.json"
 DEFAULT_CHART_PATH = (
@@ -46,13 +45,36 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
             "duration_s": float(ep.duration_s),
         }
 
-    # Baseline-subtracted force (or gravity-compensated when 6214 static F/T calib is supplied)
-    n_tl = max(1, int(np.sum(ep.ft_t["L"] < 0.5)))
-    n_tr = max(1, int(np.sum(ep.ft_t["R"] < 0.5)))
-    fl0 = np.median(ep.ft_wrench["L"][:n_tl, :3], axis=0)
-    fr0 = np.median(ep.ft_wrench["R"][:n_tr, :3], axis=0)
-    dfl = np.linalg.norm(ep.ft_wrench["L"][:, :3] - fl0, axis=1)
-    dfr = np.linalg.norm(ep.ft_wrench["R"][:, :3] - fr0, axis=1)
+    # Dynamic pose-dependent gravity compensation when valid F/T calib + FK is available;
+    # otherwise fall back to 0.5 s median baseline subtraction and report gravity_compensated=False.
+    ft_comp_ok = True
+    net_forces: dict[str, np.ndarray] = {}
+    for side in ("L", "R"):
+        ft_t_s = ep.ft_t[side]
+        ft_w_s = ep.ft_wrench[side]
+        if ft_calib is not None:
+            q_at_ft = np.column_stack(
+                [np.interp(ft_t_s, ep.state_t, ep.state_q[:, j]) for j in range(ep.state_q.shape[1])]
+            )
+            ft_net_6, did_comp = compensate_real_ft_gravity(
+                ft_t_s,
+                q_at_ft,
+                ft_w_s,
+                side,
+                ft_calib,
+                tare_window_s=0.5,
+                apply_residual_tare=True,
+            )
+            if did_comp:
+                net_forces[side] = np.linalg.norm(ft_net_6[:, :3], axis=1)
+                continue
+        ft_comp_ok = False
+        n_t = max(1, int(np.sum((ft_t_s - ft_t_s[0]) < 0.5)))
+        f0 = np.median(ft_w_s[:n_t, :3], axis=0)
+        net_forces[side] = np.linalg.norm(ft_w_s[:, :3] - f0, axis=1)
+
+    dfl = net_forces["L"]
+    dfr = net_forces["R"]
 
     dt_l = float(np.median(np.diff(ep.ft_t["L"])))
     dt_r = float(np.median(np.diff(ep.ft_t["R"])))
@@ -84,12 +106,16 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
     wrist_ang_span = float(
         np.max(np.ptp(ep.state_q[:, [9, 10, 16, 17]], axis=0))
     )
-    grav_leak_est_n = 0.0 if ft_calib is not None else round(min(30.0, 20.0 * abs(np.sin(min(np.pi / 2, wrist_ang_span)))), 1)
+    grav_leak_est_n = (
+        0.0
+        if ft_comp_ok
+        else round(min(30.0, 20.0 * abs(np.sin(min(np.pi / 2, wrist_ang_span)))), 1)
+    )
 
     return {
         **rec,
         "valid": True,
-        "gravity_compensated": ft_calib is not None,
+        "gravity_compensated": ft_comp_ok,
         "grav_leak_est_n": grav_leak_est_n,
         "duration_s": round(float(ep.duration_s), 2),
         "L_Fmax_N": round(float(dfl.max()), 2),
@@ -203,6 +229,8 @@ def calibrate_deterministic_safety_rules(rows: list[dict[str, Any]]) -> dict[str
 def _decode_sparse_frames(packets: list[bytes], n_want: int = 4) -> list[np.ndarray]:
     if not packets:
         return []
+    import av
+
     codec = av.CodecContext.create("h264", "r")
     decoded: list[np.ndarray] = []
     stride = max(1, len(packets) // (n_want * 2))
@@ -441,14 +469,18 @@ def main() -> None:
 
     fail_all = [r["max_F_N"] for r in valid_rows if r["status"] == "不可用"]
 
+    all_gravity_compensated = bool(valid_rows) and all(
+        bool(r.get("gravity_compensated", False)) for r in valid_rows
+    )
+
     # Conservative gravity-leak deduction (~15 N) when uncompensated -> wide DR bracket
-    grav_deduct = 0.0 if ft_calib is not None else 15.0
+    grav_deduct = 0.0 if all_gravity_compensated else 15.0
     warm_low = max(25.0, round(float(np.percentile(ok_short, 10)) - grav_deduct, 1))
     warm_high = round(float(np.percentile(ok_long, 90)), 1)
     hard_high = round(max(warm_high + 20.0, float(np.percentile(fail_all, 90))), 1)
 
     dr_recommendations = {
-        "gravity_compensated": ft_calib is not None,
+        "gravity_compensated": all_gravity_compensated,
         "empirical_factory_peel_force_bracket_N": {
             "line2_ok_short_p10_p90_raw": [
                 round(float(np.percentile(ok_short, 10)), 1),
@@ -477,7 +509,7 @@ def main() -> None:
     output = {
         "n_deduplicated_mcaps": len(records),
         "n_valid_mcaps": len(valid_rows),
-        "gravity_compensated": ft_calib is not None,
+        "gravity_compensated": all_gravity_compensated,
         "by_batch_and_status": by_batch,
         "deterministic_safety_rules": safety_rules,
         "dr_recommendations": dr_recommendations,

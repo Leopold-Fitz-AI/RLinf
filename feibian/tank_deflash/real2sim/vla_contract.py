@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from typing import Any
 
@@ -16,18 +16,20 @@ import numpy as np
 from feibian.tank_deflash.real2sim.mcap_loader import (
     ARM_IDS,
     DEFAULT_STEREO_CALIB_PATH,
-    RealEpisode,
+    REAL_JOINT_NAMES,
     StereoLeftUndistorter,
     decode_h264_rgb,
     load_real_episode,
 )
 from feibian.tank_deflash.real2sim.mit_controller import (
+    DEFAULT_ROBOT_XML,
+    FT_CALIBRATION,
     PHASE4_ARM_KD,
     PHASE4_ARM_KP,
-    PHASE4_ARM_TORQUE_LIMIT,
 )
 
 CONTRACT_VERSION = "2.0-real2sim2real"
+_FK_MODEL_CACHE: dict[Path, tuple[Any, Any, list[int], dict[str, int]]] = {}
 
 
 @dataclass(frozen=True)
@@ -193,12 +195,141 @@ def _resample_piecewise_const(t_grid: np.ndarray, src_t: np.ndarray, src_v: np.n
     return out
 
 
+def _get_fk_context(
+    robot_xml: Path | None = None,
+) -> tuple[Any, Any, list[int], dict[str, int]] | None:
+    """Return cached MuJoCo FK context ``(model, data, joint_qadr, ft_site_id)`` or None if unavailable."""
+    xml_path = Path(robot_xml or DEFAULT_ROBOT_XML).resolve()
+    if xml_path in _FK_MODEL_CACHE:
+        return _FK_MODEL_CACHE[xml_path]
+    if not xml_path.is_file():
+        return None
+    try:
+        import mujoco
+
+        model = mujoco.MjModel.from_xml_path(str(xml_path))
+        data = mujoco.MjData(model)
+        qadr = [
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+            for jn in REAL_JOINT_NAMES
+        ]
+        ft_sid = {
+            s: int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"{s}_ft_site"))
+            for s in ("L", "R")
+        }
+        if min(ft_sid.values()) < 0:
+            return None
+        ctx = (model, data, qadr, ft_sid)
+        _FK_MODEL_CACHE[xml_path] = ctx
+        return ctx
+    except Exception:
+        return None
+
+
+def compensate_real_ft_gravity(
+    t_grid: np.ndarray,
+    q_all: np.ndarray | None,
+    ft_raw_6: np.ndarray,
+    side: str,
+    ft_calib: dict[str, Any] | None,
+    *,
+    tare_window_s: float = 0.50,
+    apply_residual_tare: bool = True,
+    robot_xml: Path | None = None,
+    g_mag: float = 9.80665,
+) -> tuple[np.ndarray, bool]:
+    """Subtract pose-dependent tool gravity & bias from raw 6-axis F/T using FK + Probe-1 calib.
+
+    Falls back to static initial-window tare when calibration or FK is unavailable, and
+    returns ``(ft_net_6, gravity_compensated)``.
+    """
+    ft_raw = np.asarray(ft_raw_6, dtype=np.float64)
+    n_steps = len(ft_raw)
+    if n_steps == 0:
+        return ft_raw.copy(), False
+    t_arr = np.asarray(t_grid, dtype=np.float64)
+    tare_mask = (t_arr - t_arr[0]) <= tare_window_s
+    if int(np.sum(tare_mask)) < 3:
+        tare_mask = np.zeros(n_steps, dtype=bool)
+        tare_mask[: min(5, n_steps)] = True
+
+    cal = ft_calib.get(side) if isinstance(ft_calib, dict) else None
+    has_force_model = isinstance(cal, dict) and (
+        "M_grav_kg" in cal or ("m_tool_kg" in cal and "R_sensor_from_mjsite" in cal)
+    )
+    fk_ctx = (
+        _get_fk_context(robot_xml)
+        if (has_force_model and q_all is not None and len(q_all) == n_steps)
+        else None
+    )
+    if not has_force_model or fk_ctx is None or q_all is None:
+        return ft_raw - np.mean(ft_raw[tare_mask], axis=0), False
+
+    import mujoco
+
+    model, data, qadr, ft_sid = fk_ctx
+    sid = ft_sid[side]
+    q_arr = np.asarray(q_all, dtype=np.float64)
+    g_world = np.array([0.0, 0.0, -float(g_mag)], dtype=np.float64)
+
+    use_affine = "M_grav_kg" in cal
+    m_grav = np.asarray(cal["M_grav_kg"], dtype=np.float64) if use_affine else None
+    r_s_from_mj = (
+        np.asarray(cal["R_sensor_from_mjsite"], dtype=np.float64)
+        if "R_sensor_from_mjsite" in cal
+        else None
+    )
+    m_tool = float(cal.get("m_tool_kg", 0.0))
+    f_bias = np.asarray(
+        cal.get("f_bias_affine_N", cal.get("f_bias_N", np.zeros(3)))
+        if use_affine
+        else cal.get("f_bias_N", np.zeros(3)),
+        dtype=np.float64,
+    )
+    com_s = (
+        np.asarray(cal["com_sensor_m"], dtype=np.float64)
+        if "com_sensor_m" in cal
+        else None
+    )
+    t_bias = np.asarray(cal.get("t_bias_Nm", np.zeros(3)), dtype=np.float64)
+
+    n_cols = min(len(qadr), q_arr.shape[1])
+    ft_net = np.empty_like(ft_raw, dtype=np.float64)
+    for i in range(n_steps):
+        data.qpos[:] = 0.0
+        for k in range(n_cols):
+            data.qpos[qadr[k]] = float(q_arr[i, k])
+        mujoco.mj_kinematics(model, data)
+        r_ws = data.site_xmat[sid].reshape(3, 3)
+        g_site = r_ws.T @ g_world
+        if m_grav is not None:
+            f_grav = m_grav @ g_site
+        else:
+            assert r_s_from_mj is not None
+            f_grav = m_tool * (r_s_from_mj @ g_site)
+        ft_net[i, :3] = ft_raw[i, :3] - f_bias - f_grav
+
+        if com_s is not None and r_s_from_mj is not None and m_tool > 0.0:
+            t_grav = np.cross(com_s, m_tool * (r_s_from_mj @ g_site))
+        elif com_s is not None:
+            t_grav = np.cross(com_s, f_grav)
+        else:
+            t_grav = np.zeros(3, dtype=np.float64)
+        ft_net[i, 3:6] = ft_raw[i, 3:6] - t_bias - t_grav
+
+    if apply_residual_tare and tare_window_s > 0.0:
+        ft_net -= np.mean(ft_net[tare_mask], axis=0)
+    return ft_net, True
+
+
 def export_real_mcap_to_vla_h5(
     mcap_path: Path | str,
     out_h5_path: Path | str,
     spec: VlaContractSpec = VlaContractSpec(),
     calib_path: Path = DEFAULT_STEREO_CALIB_PATH,
     decode_images: bool = True,
+    ft_gravity_calib_path: Path | str | None = FT_CALIBRATION,
+    ft_calib: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert one raw 6214 MCAP episode into the unified 4-end VLA HDF5 contract."""
     ep = load_real_episode(mcap_path, load_video_bytes=decode_images)
@@ -208,6 +339,11 @@ def export_real_mcap_to_vla_h5(
         side_crop_frac=spec.stereo_side_crop_frac,
     )
 
+    if ft_calib is None and ft_gravity_calib_path is not None:
+        ft_path = Path(ft_gravity_calib_path)
+        if ft_path.is_file():
+            ft_calib = json.loads(ft_path.read_text(encoding="utf-8"))
+
     # Uniform header.stamp grid over active overlap of state & cmd
     t_start = float(max(ep.state_t[0], ep.cmd_t[0]))
     t_end = float(min(ep.state_t[-1], ep.cmd_t[-1]))
@@ -216,22 +352,34 @@ def export_real_mcap_to_vla_h5(
     n_steps = len(t_grid)
 
     # Interpolate proprioception onto header.stamp grid
+    q_all = np.column_stack(
+        [np.interp(t_grid, ep.state_t, ep.state_q[:, j]) for j in range(ep.state_q.shape[1])]
+    )
     arm_cols = list(ARM_IDS)
-    q_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_q[:, j]) for j in arm_cols])
+    q_arm = q_all[:, arm_cols]
     dq_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_dq[:, j]) for j in arm_cols])
     tau_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_tau[:, j]) for j in arm_cols])
 
     grip_l = np.clip(np.interp(t_grid, ep.grip_state_t["L"], ep.grip_state_pos["L"]) / 0.050, 0.0, 1.0)
     grip_r = np.clip(np.interp(t_grid, ep.grip_state_t["R"], ep.grip_state_pos["R"]) / 0.050, 0.0, 1.0)
 
-    # 6-axis F/T with 0.5 s initial tare
-    ft_net = {}
+    # Dynamic pose-dependent 6-axis F/T gravity compensation via FK + Probe-1 calib (clean fallback if unavailable)
+    ft_net: dict[str, np.ndarray] = {}
+    ft_comp_flags: list[bool] = []
     for side in ("L", "R"):
         ft_raw = np.column_stack([np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k]) for k in range(6)])
-        tare_mask = (t_grid - t_grid[0]) <= spec.ft_tare_window_s
-        if np.sum(tare_mask) < 3:
-            tare_mask[: min(5, n_steps)] = True
-        ft_net[side] = ft_raw - np.mean(ft_raw[tare_mask], axis=0)
+        ft_side, did_comp = compensate_real_ft_gravity(
+            t_grid,
+            q_all,
+            ft_raw,
+            side,
+            ft_calib,
+            tare_window_s=spec.ft_tare_window_s,
+            apply_residual_tare=True,
+        )
+        ft_net[side] = ft_side
+        ft_comp_flags.append(did_comp)
+    ft_gravity_compensated = all(ft_comp_flags)
 
     obs_state = np.concatenate(
         [q_arm, dq_arm, tau_arm, grip_l[:, None], grip_r[:, None], ft_net["L"], ft_net["R"]],
@@ -286,6 +434,7 @@ def export_real_mcap_to_vla_h5(
         h5f.attrs["control_hz"] = spec.control_hz
         h5f.attrs["num_steps"] = n_steps
         h5f.attrs["spec_json"] = json.dumps(spec.to_dict(), sort_keys=True)
+        h5f.attrs["ft_gravity_compensated"] = bool(ft_gravity_compensated)
         h5f.attrs["complete"] = True
 
         g_obs = h5f.create_group("obs")
@@ -307,5 +456,6 @@ def export_real_mcap_to_vla_h5(
         "action_shape": list(action.shape),
         "image_shapes": {k: list(v.shape) for k, v in obs_imgs.items()},
         "effective_cam_age_p50_ms": {k: round(v, 1) for k, v in cam_align_lags_ms.items()},
+        "ft_gravity_compensated": bool(ft_gravity_compensated),
         "finite_ok": bool(np.all(np.isfinite(obs_state)) and np.all(np.isfinite(action))),
     }

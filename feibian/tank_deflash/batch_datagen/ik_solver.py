@@ -1929,9 +1929,9 @@ class GuardedDiffIK:
         out_m = R_tank @ ft["out_mid"]
         # Use collision-hull raycast on verified flat-crown zone when available to avoid visual Z bias.
         if flash_side == "pos_y":
-            brace_loc_xy = (0.04, 0.20)
+            brace_loc_xy = (0.05, 0.20)
         else:
-            brace_loc_xy = (-0.10, -0.24)
+            brace_loc_xy = (0.00, -0.30)
         ray_hit = (
             self.env.raycast_tank_surface_local(brace_loc_xy[0], brace_loc_xy[1], data=d)
             if hasattr(self.env, "raycast_tank_surface_local")
@@ -2173,15 +2173,15 @@ class GuardedDiffIK:
         verts = np.asarray(fs["vertices_in_tank"], dtype=np.float64).reshape(nv, nu, 3)
 
         if flash_side == "neg_y":
-            s1_brace_xy = (-0.10, -0.24)
-            s2_brace_xy = (-0.08, -0.24)
+            s1_brace_xy = (0.00, -0.30)
+            s2_brace_xy = (-0.10, -0.26)
             s1_col = max(0, nu - 5)
             s2_col = min(11, nu - 1)
             s1_lift_loc = np.array([0.08, -0.58, 0.36], dtype=np.float64)
             s2_lift_loc = np.array([-0.26, -0.52, 0.36], dtype=np.float64)
         else:
-            s1_brace_xy = (0.04, 0.20)
-            s2_brace_xy = (-0.12, 0.16)
+            s1_brace_xy = (0.05, 0.20)
+            s2_brace_xy = (-0.14, 0.14)
             s1_col = min(4, nu - 1)
             s2_col = max(0, nu - 3)
             s1_lift_loc = np.array([-0.14, 0.62, 0.36], dtype=np.float64)

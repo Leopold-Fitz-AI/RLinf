@@ -138,6 +138,78 @@ def _peak_rss_mb() -> float:
     return float(ru) / 1024.0
 
 
+# Calibrated Filament PBR baseline intensities (lux for directional, candela/lm for spot)
+# for XML scene lights that omit ``intensity`` (which MuJoCo 4.1 Filament loads as 0.0).
+DEFAULT_FILAMENT_LIGHT_INTENSITIES: dict[str, float] = {
+    "overhead_key": 22000.0,
+    "chute_glare_bay": 60000.0,
+    "overhead_fill": 10000.0,
+}
+
+
+def calibrated_filament_light_intensity(model: mujoco.MjModel, light_id: int) -> float:
+    """Return a calibrated non-zero Filament intensity for a scene light when XML omitted it."""
+    if hasattr(model, "light_intensity"):
+        base_i = float(model.light_intensity[light_id])
+        if base_i > 0.0:
+            return base_i
+    if hasattr(model, "light_type") and int(model.light_type[light_id]) == int(
+        mujoco.mjtLightType.mjLIGHT_IMAGE
+    ):
+        return 0.0
+    name = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_LIGHT, light_id) or "").lower()
+    if name in DEFAULT_FILAMENT_LIGHT_INTENSITIES:
+        return DEFAULT_FILAMENT_LIGHT_INTENSITIES[name]
+    if hasattr(model, "light_type") and int(model.light_type[light_id]) == int(
+        mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
+    ):
+        return 15000.0
+    return 40000.0
+
+
+def init_calibrated_filament_lights(model: mujoco.MjModel) -> dict[int, float]:
+    """Initialize zero-intensity non-IBL scene lights to calibrated Filament baselines in-place."""
+    backup: dict[int, float] = {}
+    if not hasattr(model, "light_intensity"):
+        return backup
+    for lid in range(model.nlight):
+        orig = float(model.light_intensity[lid])
+        if orig <= 0.0:
+            cal = calibrated_filament_light_intensity(model, lid)
+            if cal > 0.0:
+                backup[lid] = orig
+                model.light_intensity[lid] = cal
+    return backup
+
+
+def _material_tex_id(model: mujoco.MjModel, mat_id: int, role: int) -> int:
+    """Safely look up texture ID for ``(mat_id, role)`` across MuJoCo versions."""
+    mat_texid = model.mat_texid
+    if mat_texid.ndim == 2:
+        if 0 <= role < mat_texid.shape[1]:
+            return int(mat_texid[mat_id, role])
+        return -1
+    if role == int(mujoco.mjtTextureRole.mjTEXROLE_RGB):
+        return int(mat_texid[mat_id])
+    return -1
+
+
+def _material_roughness_texture_mean(model: mujoco.MjModel, mat_id: int) -> float | None:
+    """Return mean value in ``[0, 1]`` of a material's roughness texture layer, or None if untextured."""
+    tex_id = _material_tex_id(model, mat_id, int(mujoco.mjtTextureRole.mjTEXROLE_ROUGHNESS))
+    if tex_id < 0:
+        return None
+    adr = int(model.tex_adr[tex_id])
+    w = int(model.tex_width[tex_id])
+    h = int(model.tex_height[tex_id])
+    nc = int(model.tex_nchannel[tex_id])
+    n_bytes = w * h * nc
+    if n_bytes <= 0 or adr + n_bytes > len(model.tex_data):
+        return None
+    arr = model.tex_data[adr : adr + n_bytes].reshape(h, w, nc)
+    return float(arr[:, :, 0].mean()) / 255.0
+
+
 def assign_parent_splits(
     parent_ids: list[int | str],
     val_fraction: float = 0.15,
@@ -391,6 +463,7 @@ class VisualDRSample:
     light_diffuse_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     light_ambient_delta: float = 0.0
     light_pos_jitter_m: list[list[float]] = field(default_factory=list)
+    light_dir_jitter: list[list[float]] = field(default_factory=list)
     table_roughness: float = 0.35
     table_specular: float = 0.55
     table_shininess: float = 0.55
@@ -435,6 +508,10 @@ class CoherentVisualDR:
         self._table_mat_ids: list[int] = []
         self._tank_mat_ids: list[int] = []
         self._flash_mat_ids: list[int] = []
+        self._flash_flex_ids: list[int] = []
+        self._mat_rough_tex_mean: dict[int, float | None] = {}
+        self._mat_has_rgb_tex: dict[int, bool] = {}
+        self._calibrated_light_intensity: np.ndarray | None = None
         self._cam_ids: dict[str, int] = {}
         self._grid_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._tone_lut_cache: dict[
@@ -452,6 +529,7 @@ class CoherentVisualDR:
             "light_ambient": model.light_ambient.copy(),
             "light_specular": model.light_specular.copy(),
             "light_pos": model.light_pos.copy(),
+            "light_dir": model.light_dir.copy(),
             "cam_pos": model.cam_pos.copy(),
             "cam_quat": model.cam_quat.copy(),
             "cam_fovy": model.cam_fovy.copy(),
@@ -460,10 +538,17 @@ class CoherentVisualDR:
             self._baseline["mat_roughness"] = model.mat_roughness.copy()
         if hasattr(model, "light_intensity"):
             self._baseline["light_intensity"] = model.light_intensity.copy()
+            self._calibrated_light_intensity = np.array(
+                [calibrated_filament_light_intensity(model, lid) for lid in range(model.nlight)],
+                dtype=np.float64,
+            )
+        if hasattr(model, "flex_rgba") and model.nflex > 0:
+            self._baseline["flex_rgba"] = model.flex_rgba.copy()
 
         table_ids: set[int] = set()
         tank_ids: set[int] = set()
         flash_ids: set[int] = set()
+        rgb_role = int(mujoco.mjtTextureRole.mjTEXROLE_RGB)
 
         for mid in range(model.nmat):
             name = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or "").lower()
@@ -473,6 +558,8 @@ class CoherentVisualDR:
                 tank_ids.add(mid)
             if name.startswith("flash") or "clip_hdpe" in name:
                 flash_ids.add(mid)
+            self._mat_rough_tex_mean[mid] = _material_roughness_texture_mean(model, mid)
+            self._mat_has_rgb_tex[mid] = _material_tex_id(model, mid, rgb_role) >= 0
 
         # Also inspect named geoms in case table_top or tank uses a non-obvious material name
         for gname, bucket in (("table_top", table_ids),):
@@ -480,9 +567,20 @@ class CoherentVisualDR:
             if gid >= 0 and model.geom_matid[gid] >= 0:
                 bucket.add(int(model.geom_matid[gid]))
 
+        # Capture all <flexcomp> flash bodies because XML flexcomp rgba overrides mat_rgba
+        flash_flex_ids: list[int] = []
+        if hasattr(model, "flex_rgba") and model.nflex > 0:
+            for fi in range(model.nflex):
+                fname = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_FLEX, fi) or "").lower()
+                if "flash" in fname or "ear" in fname:
+                    flash_flex_ids.append(fi)
+            if not flash_flex_ids:
+                flash_flex_ids = list(range(model.nflex))
+
         self._table_mat_ids = sorted(table_ids)
         self._tank_mat_ids = sorted(tank_ids)
         self._flash_mat_ids = sorted(flash_ids)
+        self._flash_flex_ids = flash_flex_ids
         self._cam_ids = {
             c: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, c)
             for c in self.cameras
@@ -503,15 +601,20 @@ class CoherentVisualDR:
         sp = self.spec
 
         ibl_scale = float(rng.uniform(sp.ibl_intensity_range[0], sp.ibl_intensity_range[1]))
-        # Subtle warm/cool factory overhead LED temperature tint
-        temp_shift = float(rng.uniform(-0.07, 0.07))
+        # Subtle warm/cool factory overhead LED temperature tint (pure chromaticity around 1.0
+        # so Filament light_intensity carries irradiance scaling cleanly without double-scaling).
+        temp_shift = float(rng.uniform(-0.09, 0.09))
         light_rgb = (
-            float(np.clip(ibl_scale * (1.0 + temp_shift), 0.55, 1.65)),
-            float(np.clip(ibl_scale * (1.0 + 0.25 * temp_shift), 0.55, 1.65)),
-            float(np.clip(ibl_scale * (1.0 - temp_shift), 0.55, 1.65)),
+            float(np.clip(1.0 + temp_shift, 0.80, 1.25)),
+            float(np.clip(1.0 + 0.25 * temp_shift, 0.85, 1.15)),
+            float(np.clip(1.0 - temp_shift, 0.80, 1.25)),
         )
         light_pos_jitter = [
             [float(rng.uniform(-0.22, 0.22)), float(rng.uniform(-0.22, 0.22)), float(rng.uniform(-0.12, 0.12))]
+            for _ in range(max(1, n_lights))
+        ]
+        light_dir_jitter = [
+            [float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.06, 0.06))]
             for _ in range(max(1, n_lights))
         ]
 
@@ -628,6 +731,7 @@ class CoherentVisualDR:
             light_diffuse_scale=light_rgb,
             light_ambient_delta=float(rng.uniform(-0.04, 0.06)),
             light_pos_jitter_m=light_pos_jitter,
+            light_dir_jitter=light_dir_jitter,
             table_roughness=tbl_rough,
             table_specular=tbl_spec,
             table_shininess=tbl_shine,
@@ -648,56 +752,122 @@ class CoherentVisualDR:
             wrist_distractor_params=wrist_distractor_params,
         )
 
+    def _albedo_upper(self, mat_id: int) -> float:
+        """Allow >1.0 multiplier on textured materials whose XML mat_rgba baseline is [1,1,1,1]."""
+        return 2.0 if self._mat_has_rgb_tex.get(mat_id, False) else 1.0
+
+    def _roughness_factor(self, mat_id: int, target_effective_roughness: float) -> float:
+        """Convert desired effective roughness into ``mat_roughness`` compensating texture mean.
+
+        Filament multiplies ``mat_roughness * roughness_texture``; setting ``mat_roughness``
+        directly to ``target`` doubly multiplies textured materials into mirror-like collapse.
+        """
+        tex_mean = self._mat_rough_tex_mean.get(mat_id)
+        if tex_mean is not None and tex_mean > 1e-3:
+            return float(np.clip(target_effective_roughness / tex_mean, 0.10, 3.50))
+        return float(np.clip(target_effective_roughness, 0.05, 1.0))
+
+    def _apply_calibrated_scene_light_baselines(self, model: mujoco.MjModel) -> None:
+        """Populate zero-intensity XML scene lights with calibrated Filament baselines."""
+        if not hasattr(model, "light_intensity") or self._calibrated_light_intensity is None:
+            return
+        assert self._baseline is not None
+        for lid in range(model.nlight):
+            if float(self._baseline["light_intensity"][lid]) <= 0.0:
+                cal_i = float(self._calibrated_light_intensity[lid])
+                if cal_i > 0.0:
+                    model.light_intensity[lid] = cal_i
+
     def apply_to_model(self, model: mujoco.MjModel, sample: VisualDRSample) -> None:
         """Apply PBR material, light, IBL, and camera-extrinsic DR in-place on ``model``."""
         self._capture_baseline(model)
         self.restore(model)
         if sample.is_clean:
+            self._apply_calibrated_scene_light_baselines(model)
             return
         assert self._baseline is not None
 
         # 1. Table material (stainless steel workbench)
         for mid in self._table_mat_ids:
             model.mat_rgba[mid, :3] = np.clip(
-                self._baseline["mat_rgba"][mid, :3] * sample.table_albedo_scale, 0.02, 1.0
+                self._baseline["mat_rgba"][mid, :3] * sample.table_albedo_scale,
+                0.02,
+                self._albedo_upper(mid),
             )
             model.mat_specular[mid] = float(sample.table_specular)
             model.mat_shininess[mid] = float(sample.table_shininess)
             if hasattr(model, "mat_roughness"):
-                model.mat_roughness[mid] = float(sample.table_roughness)
+                model.mat_roughness[mid] = self._roughness_factor(mid, float(sample.table_roughness))
 
         # 2. Tank HDPE material(s)
         tk_scale = np.asarray(sample.tank_albedo_scale, dtype=np.float32)
         for mid in self._tank_mat_ids:
-            model.mat_rgba[mid, :3] = np.clip(self._baseline["mat_rgba"][mid, :3] * tk_scale, 0.01, 1.0)
+            model.mat_rgba[mid, :3] = np.clip(
+                self._baseline["mat_rgba"][mid, :3] * tk_scale,
+                0.01,
+                self._albedo_upper(mid),
+            )
             if hasattr(model, "mat_roughness"):
-                model.mat_roughness[mid] = float(sample.tank_roughness)
+                model.mat_roughness[mid] = self._roughness_factor(mid, float(sample.tank_roughness))
 
-        # 3. Flash & clip HDPE materials
+        # 3. Flash & clip HDPE materials + <flexcomp> flex_rgba override
         fl_scale = np.asarray(sample.flash_albedo_scale, dtype=np.float32)
         for mid in self._flash_mat_ids:
-            model.mat_rgba[mid, :3] = np.clip(self._baseline["mat_rgba"][mid, :3] * fl_scale, 0.01, 1.0)
+            model.mat_rgba[mid, :3] = np.clip(
+                self._baseline["mat_rgba"][mid, :3] * fl_scale,
+                0.01,
+                self._albedo_upper(mid),
+            )
             if hasattr(model, "mat_roughness"):
-                model.mat_roughness[mid] = float(sample.flash_roughness)
+                model.mat_roughness[mid] = self._roughness_factor(mid, float(sample.flash_roughness))
+        if "flex_rgba" in self._baseline and hasattr(model, "flex_rgba"):
+            for fi in self._flash_flex_ids:
+                model.flex_rgba[fi, :3] = np.clip(
+                    self._baseline["flex_rgba"][fi, :3] * fl_scale,
+                    0.01,
+                    2.0,
+                )
 
-        # 4. Lights + IBL intensity
+        # 4. Lights + IBL intensity (initializing zero-intensity XML scene lights cleanly)
         rgb_scale = np.asarray(sample.light_diffuse_scale, dtype=np.float32)
+        img_light_type = int(mujoco.mjtLightType.mjLIGHT_IMAGE)
+        dir_light_type = int(mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
         for lid in range(model.nlight):
-            model.light_diffuse[lid] = np.clip(self._baseline["light_diffuse"][lid] * rgb_scale, 0.0, 2.0)
+            is_ibl = hasattr(model, "light_type") and int(model.light_type[lid]) == img_light_type
+            is_dir = hasattr(model, "light_type") and int(model.light_type[lid]) == dir_light_type
+            model.light_diffuse[lid] = np.clip(
+                self._baseline["light_diffuse"][lid] * rgb_scale, 0.0, 2.0
+            )
             model.light_specular[lid] = np.clip(
                 self._baseline["light_specular"][lid] * sample.ibl_intensity_scale, 0.0, 2.0
             )
             model.light_ambient[lid] = np.clip(
                 self._baseline["light_ambient"][lid] + sample.light_ambient_delta, 0.0, 0.6
             )
-            if hasattr(model, "light_intensity"):
-                base_i = float(self._baseline["light_intensity"][lid])
-                if base_i > 0.0:
-                    model.light_intensity[lid] = base_i * float(sample.ibl_intensity_scale)
-            if lid < len(sample.light_pos_jitter_m) and np.linalg.norm(self._baseline["light_pos"][lid]) > 1e-3:
-                model.light_pos[lid] = self._baseline["light_pos"][lid] + np.asarray(
-                    sample.light_pos_jitter_m[lid], dtype=np.float64
-                )
+            if hasattr(model, "light_intensity") and self._calibrated_light_intensity is not None:
+                cal_i = float(self._calibrated_light_intensity[lid])
+                if cal_i > 0.0:
+                    model.light_intensity[lid] = cal_i * float(sample.ibl_intensity_scale)
+            dp_light: np.ndarray | None = None
+            if (
+                lid < len(sample.light_pos_jitter_m)
+                and np.linalg.norm(self._baseline["light_pos"][lid]) > 1e-3
+            ):
+                dp_light = np.asarray(sample.light_pos_jitter_m[lid], dtype=np.float64)
+                model.light_pos[lid] = self._baseline["light_pos"][lid] + dp_light
+            if not is_ibl:
+                ddir: np.ndarray | None = None
+                if lid < len(sample.light_dir_jitter):
+                    ddir = np.asarray(sample.light_dir_jitter[lid], dtype=np.float64)
+                elif is_dir and dp_light is not None:
+                    # Directional lights in Filament use light_dir rather than light_pos;
+                    # map overhead lamp lateral shift into an equivalent incident ray tilt.
+                    ddir = np.array([-0.5 * dp_light[0], -0.5 * dp_light[1], 0.0], dtype=np.float64)
+                if ddir is not None and float(np.linalg.norm(ddir)) > 1e-9:
+                    new_dir = self._baseline["light_dir"][lid] + ddir
+                    nrm = float(np.linalg.norm(new_dir))
+                    if nrm > 1e-6:
+                        model.light_dir[lid] = new_dir / nrm
 
         # 5. Small camera extrinsics jitter
         for cam_name, cid in self._cam_ids.items():
@@ -715,7 +885,7 @@ class CoherentVisualDR:
                 model.cam_quat[cid] = q_out
 
     def restore(self, model: mujoco.MjModel) -> None:
-        """Restore ``model`` materials, lights, and cameras to their exact baseline arrays."""
+        """Restore ``model`` materials, lights, flexcomp colors, and cameras to baseline arrays."""
         if self._baseline is None:
             return
         model.mat_rgba[:] = self._baseline["mat_rgba"]
@@ -723,10 +893,13 @@ class CoherentVisualDR:
         model.mat_shininess[:] = self._baseline["mat_shininess"]
         if "mat_roughness" in self._baseline and hasattr(model, "mat_roughness"):
             model.mat_roughness[:] = self._baseline["mat_roughness"]
+        if "flex_rgba" in self._baseline and hasattr(model, "flex_rgba"):
+            model.flex_rgba[:] = self._baseline["flex_rgba"]
         model.light_diffuse[:] = self._baseline["light_diffuse"]
         model.light_ambient[:] = self._baseline["light_ambient"]
         model.light_specular[:] = self._baseline["light_specular"]
         model.light_pos[:] = self._baseline["light_pos"]
+        model.light_dir[:] = self._baseline["light_dir"]
         if "light_intensity" in self._baseline and hasattr(model, "light_intensity"):
             model.light_intensity[:] = self._baseline["light_intensity"]
         model.cam_pos[:] = self._baseline["cam_pos"]
@@ -884,6 +1057,7 @@ class SharedSceneRenderer:
         calib: dict[str, Any] | None = None,
         head_render_wh: tuple[int, int] = (480, 384),
         wrist_render_wh: tuple[int, int] = (320, 240),
+        reflections: bool = False,
     ) -> None:
         self.model = model
         self.contract = vla_contract or VlaContractConfig()
@@ -892,6 +1066,9 @@ class SharedSceneRenderer:
         self.render_backend_used: str = self.requested_backend
         self.fallback_triggered: bool = False
         self.headlight_intensity: float = 0.0
+        # Screen-space reflections (SSR) sample across the shared multi-camera atlas,
+        # bleeding wrist views into head_cam; keep disabled by default on shared atlas.
+        self.reflections: bool = bool(reflections)
 
         self.cameras = tuple(self.contract.cameras)
         self.out_w, self.out_h = int(self.contract.image_size[0]), int(self.contract.image_size[1])
@@ -1118,14 +1295,15 @@ class SharedSceneRenderer:
                 for cam in self.cameras:
                     scn = self._fl_scns[cam]
                     mujoco.mjv_updateCamera(self.model, data, self._vcams[cam], scn)
+                    glcam = mujoco.mjv_averageCamera(scn.camera[0], scn.camera[1])
                     views.append(
                         self._fl_mod.View(
                             scene="main",
                             target="atlas",
                             viewport=self._fl_viewports[cam],
-                            camera=scn.camera[0],
+                            camera=glcam,
                             shadows=True,
-                            reflections=True,
+                            reflections=self.reflections,
                             skybox=True,
                             haze=False,
                             headlight=use_hl,
@@ -1718,13 +1896,24 @@ def _init_pass2_worker(worker_init: dict[str, Any]) -> None:
     vla_contract = VlaContractConfig(**worker_init["vla_contract"])
     visual_dr_spec = VisualDRSpec(**worker_init["visual_dr"])
 
-    calib_bundle = load_calibration_bundle(calib_dir)
+    calib_bundle = load_calibration_bundle(calib_dir, station=worker_init.get("station"))
     real2sim_calib = calib_bundle.get("real2sim", {})
     factory_priors = calib_bundle.get("factory_priors", {})
 
     model = mujoco.MjModel.from_xml_path(str(scene_xml))
     data = mujoco.MjData(model)
     apply_calibrated_cameras(model, real2sim_calib)
+
+    native_wh = (real2sim_calib.get("head_cam_opt") or {}).get("native_wh")
+    if (
+        isinstance(native_wh, (list, tuple))
+        and len(native_wh) == 2
+        and int(native_wh[0]) == 1280
+        and int(native_wh[1]) == 720
+    ):
+        head_render_wh = (640, 360)
+    else:
+        head_render_wh = (480, 384)
 
     visual_dr = CoherentVisualDR(
         spec=visual_dr_spec,
@@ -1737,6 +1926,7 @@ def _init_pass2_worker(worker_init: dict[str, Any]) -> None:
         backend=visual_dr_spec.render_backend,
         allow_backend_fallback=visual_dr_spec.allow_backend_fallback,
         calib=real2sim_calib,
+        head_render_wh=head_render_wh,
     )
 
     _WORKER_STATE.clear()
@@ -2146,10 +2336,16 @@ def run_parallel_render_and_export(
 
     station_spec = resolve_station_spec(cfg.station, cfg.assets_root)
     use_parquet = bool(HAS_PYARROW)
-    data_format = "parquet" if use_parquet else "hdf5"
+    if not use_parquet:
+        _LOGGER.warning(
+            "pyarrow is not installed; falling back to HDF5 tabular export "
+            "(data_format='hdf5_fallback', .h5 episode files instead of Parquet)."
+        )
+    data_format = "parquet" if use_parquet else "hdf5_fallback"
 
     worker_init = {
         "scene_xml": str(station_spec.scene_xml),
+        "station": cfg.station.value,
         "calib_dir": str(cfg.calib_dir),
         "vla_contract": asdict(cfg.vla_contract),
         "visual_dr": asdict(cfg.visual_dr),
@@ -2283,7 +2479,9 @@ def run_parallel_render_and_export(
     meta_stats.update(image_stats_lerobot)
     _atomic_write_json(meta_dir / "stats.json", meta_stats)
 
-    # 4. Root norm_stats.json (OpenPI-compatible, train-only, safe std floor)
+    # 4. Root norm_stats.json (OpenPI-compatible, train-only, safe std floor).
+    # Every value under "norm_stats" must match OpenPI NormStats (mean/std/q01/q99);
+    # image channel summaries live at top-level "image_stats" (and meta/stats.json).
     norm_stats_payload = {
         "norm_stats": {
             "state": {k: state_stats_norm[k] for k in ("mean", "std", "min", "max", "q01", "q99")},
@@ -2291,8 +2489,8 @@ def run_parallel_render_and_export(
                 k: state56_stats_norm[k] for k in ("mean", "std", "min", "max", "q01", "q99")
             },
             "actions": {k: action_stats_norm[k] for k in ("mean", "std", "min", "max", "q01", "q99")},
-            "images": image_stats_lerobot,
         },
+        "image_stats": image_stats_lerobot,
         "computed_on_split": "train" if train_results else "all",
         "num_train_episodes": len(train_results),
         "num_train_frames": int(agg_state.count),
@@ -2364,6 +2562,7 @@ def run_parallel_render_and_export(
         "fps": fps_int,
         "splits": splits_dict,
         "data_format": data_format,
+        "pyarrow_available": use_parquet,
         "video_codec": "h264",
         "data_path": f"data/chunk-{{episode_chunk:03d}}/episode_{{episode_index:06d}}.{data_ext}",
         "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
@@ -2421,6 +2620,7 @@ def run_parallel_render_and_export(
         "render_backend_used": backend_summary,
         "fallback_triggered": any(bool(r["fallback_triggered"]) for r in ordered_results),
         "data_format": data_format,
+        "pyarrow_available": use_parquet,
         "video_codec": "h264",
         "total_disk_mb": round(total_disk_mb, 3),
         "video_disk_mb": round(total_video_bytes / (1024.0 * 1024.0), 3),
@@ -2474,7 +2674,17 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
             f"Placeholder 0.5/0.25 image stats detected for {vk}"
         )
 
-    # Verify norm_stats finiteness and positive std
+    # Verify OpenPI-compatible norm_stats (no nested "images" dict; every entry has finite arrays & std > 0)
+    assert "images" not in norm, "Nested 'images' dict inside norm_stats breaks openpi.shared.normalize.load()"
+    for nk, nval in norm.items():
+        assert isinstance(nval, dict), f"norm[{nk}] must be a NormStats dict, got {type(nval).__name__}"
+        for sk in ("mean", "std", "q01", "q99"):
+            assert sk in nval, f"norm[{nk}] missing required OpenPI key {sk!r}"
+            vec = np.asarray(nval[sk], dtype=np.float64)
+            assert vec.ndim == 1 and vec.size > 0, f"norm[{nk}][{sk}] must be a non-empty 1-D vector"
+            assert np.all(np.isfinite(vec)), f"Non-finite norm[{nk}][{sk}]"
+        assert np.all(np.asarray(nval["std"], dtype=np.float64) > 0.0), f"Non-positive std in norm[{nk}]"
+
     state_dim = int(info["features"]["observation.state"]["shape"][0])
     for nk, dim in (("state", state_dim), ("state_full56", 56), ("actions", 16)):
         for sk in ("mean", "std", "min", "max", "q01", "q99"):
@@ -2485,6 +2695,7 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
 
     # Verify every tabular episode & video file
     data_fmt = str(info["data_format"])
+    assert data_fmt in ("parquet", "hdf5_fallback", "hdf5"), f"Unexpected data_format {data_fmt!r}"
     chunks_size = int(info["chunks_size"])
     total_frames = 0
     for ep in episodes:

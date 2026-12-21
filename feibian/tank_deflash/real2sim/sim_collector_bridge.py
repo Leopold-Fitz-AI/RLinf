@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,9 +26,85 @@ from feibian.tank_deflash.real2sim.vla_contract import (
     VlaContractSpec,
 )
 
+try:
+    from rlinf.utils.logging import get_logger as _get_rlinf_logger
+
+    _LOGGER = _get_rlinf_logger()
+except Exception:
+    _LOGGER = logging.getLogger("real2sim.sim_collector_bridge")
+
 CALIB_DIR = Path(__file__).resolve().parent / "calib"
 DEFAULT_CALIB_JSON = CALIB_DIR / "real2sim_6214_calibrated.json"
 DEFAULT_PRIORS_JSON = CALIB_DIR / "line2_factory_priors.json"
+
+
+def _calib_is_0980_pack(calib: dict[str, Any] | None) -> bool:
+    """Return True iff ``calib`` explicitly carries 0980 (1920x1536 / 90.06 deg) camera metadata."""
+    if not calib:
+        return False
+    hopt = calib.get("head_cam_opt") or {}
+    native_wh = hopt.get("native_wh")
+    src = str(hopt.get("stereo_calib_source", "")).lower()
+    return (isinstance(native_wh, (list, tuple)) and list(native_wh) == [1920, 1536]) or "0980" in src
+
+
+def _is_0980_station(
+    model: mujoco.MjModel | None = None,
+    calib: dict[str, Any] | None = None,
+    station: Any = None,
+) -> bool:
+    """Return True when targeting the 0980 / FRONT_95CM station (5:4 -> 5:3, 90.06 deg head FOV)."""
+    if station is not None:
+        st_str = str(getattr(station, "value", station)).lower()
+        return any(tok in st_str for tok in ("95cm", "0980"))
+    if model is not None:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "L_lg_cam_bracket_c2b_vis") >= 0:
+            return True
+        cid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
+        if cid >= 0:
+            fovy = float(model.cam_fovy[cid])
+            if abs(fovy - 90.06) < 0.5:
+                return True
+            if abs(fovy - 80.08) < 0.5:
+                return False
+        return False
+    if calib is not None:
+        if _calib_is_0980_pack(calib):
+            return True
+        hopt = calib.get("head_cam_opt") or {}
+        fovy = hopt.get("fovy")
+        if fovy is not None and abs(float(fovy) - 90.06) < 0.5:
+            return True
+    return False
+
+
+def resolve_canonical_task_prompt(skill: str) -> str:
+    """Return the canonical task prompt from ``batch_datagen.config.SKILL_TASK_PROMPTS``."""
+    from feibian.tank_deflash.batch_datagen.config import SKILL_TASK_PROMPTS, SkillKind
+
+    try:
+        return SKILL_TASK_PROMPTS[SkillKind(str(skill))]
+    except ValueError:
+        return SKILL_TASK_PROMPTS[SkillKind.PEEL_LONG_FIXED]
+
+
+def _resize_rgb(rgb: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Resize RGB uint8 frame using OpenCV if installed, else PIL."""
+    if rgb.shape[1] == out_w and rgb.shape[0] == out_h:
+        return np.ascontiguousarray(rgb, dtype=np.uint8)
+    try:
+        import cv2
+
+        return cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    except ImportError:
+        from PIL import Image
+
+        return np.asarray(
+            Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB").resize(
+                (out_w, out_h), resample=Image.Resampling.BILINEAR
+            ),
+            dtype=np.uint8,
+        )
 
 
 def load_real2sim_profile(
@@ -46,12 +124,20 @@ def load_real2sim_profile(
 def apply_calibrated_cameras_to_model(
     model: mujoco.MjModel,
     calib: dict[str, Any],
+    *,
+    station: Any = None,
 ) -> dict[int, tuple[np.ndarray, np.ndarray, float]]:
-    """Apply calibrated 6214 head_cam and L/R_wrist_cam extrinsics/FOV in-place; returns backup for restore."""
+    """Apply station-specific head_cam and L/R_wrist_cam extrinsics/FOV in-place; returns backup.
+
+    Preserves 0980 / FRONT_95CM 90.06 deg head FOV and C2b wrist mounts rather than
+    overwriting them with 6214 / FRONT_77CM Probe-4 80.08 deg extrinsics.
+    """
     fp = calib.get("field_probes_6214", {})
     vc = calib.get("visual_closure", {})
+    hc_opt = calib.get("head_cam_opt", {})
     hc_old = calib.get("head_cam_cropped_opt", {})
     d405_fovy = float(calib.get("wrist_cam_d405_fovy_deg", 62.82))
+    is_0980 = _is_0980_station(model=model, calib=calib, station=station)
     backup: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
 
     def _backup(cid: int) -> None:
@@ -93,13 +179,42 @@ def apply_calibrated_cameras_to_model(
             mujoco.mju_mulQuat(q_out, model.cam_quat[cid], dq)
             model.cam_quat[cid] = q_out
 
+    if is_0980:
+        if _calib_is_0980_pack(calib):
+            fovy_0980 = float(hc_opt.get("fovy", 90.06)) if hc_opt.get("fovy") else 90.06
+            _apply_cam_delta(
+                "head_cam",
+                fovy_0980,
+                hc_opt.get("pos_delta_m", [0.0, 0.0, 0.0]),
+                hc_opt.get("rpy_delta_deg", [0.0, 0.0, 0.0]),
+            )
+            wrist_opt = calib.get("wrist_cam_opt", {})
+            wrist_map = vc.get("wrist_cams", {})
+            for wcam in ("L_wrist_cam", "R_wrist_cam"):
+                wcfg = wrist_opt.get(wcam) or wrist_map.get(wcam) or {}
+                pos_m = wcfg.get("pos_delta_m")
+                if pos_m is None and "pos_delta_mm" in wcfg:
+                    pos_m = [float(v) * 1e-3 for v in wcfg["pos_delta_mm"]]
+                _apply_cam_delta(
+                    wcam,
+                    float(wcfg.get("fovy_deg", wcfg.get("fovy", d405_fovy))),
+                    pos_m,
+                    wcfg.get("rpy_delta_deg"),
+                )
+        else:
+            # Avoid overwriting 0980 / FRONT_95CM XML cameras with legacy 6214 deltas (e.g. 82.5 deg).
+            _apply_cam_delta("head_cam", 90.06, None, None)
+            for wcam in ("L_wrist_cam", "R_wrist_cam"):
+                _apply_cam_delta(wcam, d405_fovy, None, None)
+        return backup
+
     p4h = fp.get("probe4_head_stereo", {}).get("head_left", {})
     if "pos_m" in p4h and "mj_xyaxes" in p4h:
         _apply_cam_abs("head_cam", p4h["pos_m"], p4h["mj_xyaxes"], 80.08)
     else:
         _apply_cam_delta(
             "head_cam",
-            float(vc.get("head_cam_cropped_fovy_deg", hc_old.get("fovy_deg", 55.51))),
+            float(vc.get("head_cam_cropped_fovy_deg", hc_old.get("fovy_deg", 80.08))),
             vc.get("head_cam_pos_delta_m", hc_old.get("pos_delta_m", [0.04, 0.0, 0.04])),
             vc.get("head_cam_rpy_delta_deg", hc_old.get("rpy_delta_deg", [18.0, 0.0, 0.0])),
         )
@@ -154,13 +269,22 @@ def restore_cameras_on_model(
         model.cam_fovy[cid] = fovy
 
 
-def get_camera_native_render_wh(cam_name: str, calib: dict[str, Any] | None = None) -> tuple[int, int]:
-    """Return aspect-matched pre-resize render size (W, H) matching real 6214 camera geometry."""
+def get_camera_native_render_wh(
+    cam_name: str,
+    calib: dict[str, Any] | None = None,
+    *,
+    station: Any = None,
+    model: mujoco.MjModel | None = None,
+) -> tuple[int, int]:
+    """Return aspect-matched pre-resize render size ``(W, H)`` for the active station camera."""
     fp = (calib or {}).get("field_probes_6214", {})
     vc = (calib or {}).get("visual_closure", {})
     if cam_name == "head_cam":
+        if _is_0980_station(model=model, calib=calib, station=station):
+            # 0980 native 1920x1536 is 5:4; applying top=0.15 / bottom=0.10 yields exact 5:3 (480x288).
+            return (480, 384)
         if "probe4_head_stereo" in fp:
-            return (640, 360)  # full 16:9 pinhole; ROI crop applied post-render for exact optical center
+            return (640, 360)  # 6214 native 1280x720 is 16:9
         wh = vc.get("head_cam_render_wh", [538, 216])
         return (int(wh[0]), int(wh[1]))
     if cam_name in ("L_wrist_cam", "R_wrist_cam"):
@@ -169,34 +293,73 @@ def get_camera_native_render_wh(cam_name: str, calib: dict[str, Any] | None = No
     return (320, 240)
 
 
+def get_head_cam_crop_fracs(
+    calib: dict[str, Any] | None = None,
+    *,
+    station: Any = None,
+    model: mujoco.MjModel | None = None,
+) -> tuple[float, float, float]:
+    """Return ``(top_crop_frac, bottom_crop_frac, side_crop_frac)`` matching station geometry."""
+    vla = (calib or {}).get("vla_contract", {})
+    if _is_0980_station(model=model, calib=calib, station=station):
+        if _calib_is_0980_pack(calib) or (
+            float(vla.get("stereo_bottom_crop_frac", 0.0)) > 0.0
+            and float(vla.get("stereo_side_crop_frac", 0.0)) == 0.0
+        ):
+            top_f = float(vla.get("stereo_top_crop_frac", 0.15))
+            bot_f = float(vla.get("stereo_bottom_crop_frac", 0.10))
+            side_f = float(vla.get("stereo_side_crop_frac", 0.0))
+            return (top_f, bot_f, side_f)
+        return (0.15, 0.10, 0.0)
+    # 6214 16:9 stereo_left requires side crop to avoid 2.09:1 horizontal distortion.
+    if float(vla.get("stereo_side_crop_frac", 0.0)) > 0.0:
+        return (
+            float(vla.get("stereo_top_crop_frac", 0.28)),
+            float(vla.get("stereo_bottom_crop_frac", 0.0)),
+            float(vla.get("stereo_side_crop_frac", 0.298)),
+        )
+    return (0.28, 0.0, 0.298)
+
+
 def render_calibrated_camera(
     task: Any,
     cam_name: str,
     out_size: tuple[int, int] = (224, 224),
     backend: str = "filament",
     calib: dict[str, Any] | None = None,
+    *,
+    station: Any = None,
 ) -> np.ndarray:
-    """Render camera at exact real pinhole geometry, apply head ROI crop if calibrated, then resize."""
-    rw, rh = get_camera_native_render_wh(cam_name, calib)
+    """Render camera at exact station pinhole geometry (Filament + mjv_averageCamera default), crop, resize."""
+    model = getattr(task, "model", None)
+    rw, rh = get_camera_native_render_wh(cam_name, calib, station=station, model=model)
     try:
         rgb_native = task.render(cam_name, width=rw, height=rh, backend=backend)
-    except Exception:
-        rgb_native = task.render(cam_name, width=rw, height=rh, backend="classic")
-    if cam_name == "head_cam" and "probe4_head_stereo" in ((calib or {}).get("field_probes_6214", {})):
-        vla = (calib or {}).get("vla_contract", {})
-        top_f = float(vla.get("stereo_top_crop_frac", 0.28))
-        side_f = float(vla.get("stereo_side_crop_frac", 0.298))
-        h, w = rgb_native.shape[:2]
-        x0 = int(round(w * side_f))
-        x1 = int(round(w * (1.0 - side_f)))
-        y0 = int(round(h * top_f))
-        rgb_native = rgb_native[y0:h, x0:x1]
+    except Exception as exc:
+        if str(backend).lower() != "classic":
+            _LOGGER.warning(
+                "render_calibrated_camera(%s, backend=%r) failed (%s); falling back to 'classic'.",
+                cam_name,
+                backend,
+                exc,
+            )
+            rgb_native = task.render(cam_name, width=rw, height=rh, backend="classic")
+        else:
+            raise
+    if cam_name == "head_cam":
+        is_0980 = _is_0980_station(model=model, calib=calib, station=station)
+        has_p4 = "probe4_head_stereo" in ((calib or {}).get("field_probes_6214", {}))
+        if is_0980 or has_p4:
+            top_f, bot_f, side_f = get_head_cam_crop_fracs(calib, station=station, model=model)
+            h, w = rgb_native.shape[:2]
+            x0 = int(round(w * side_f)) if side_f > 0.0 else 0
+            x1 = int(round(w * (1.0 - side_f))) if side_f > 0.0 else w
+            y0 = int(round(h * top_f)) if top_f > 0.0 else 0
+            y1 = int(round(h * (1.0 - bot_f))) if bot_f > 0.0 else h
+            if 0 <= y0 < y1 <= h and 0 <= x0 < x1 <= w:
+                rgb_native = rgb_native[y0:y1, x0:x1]
     out_w, out_h = int(out_size[0]), int(out_size[1])
-    if rgb_native.shape[1] == out_w and rgb_native.shape[0] == out_h:
-        return rgb_native
-    import cv2
-
-    return cv2.resize(rgb_native, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    return _resize_rgb(rgb_native, out_w, out_h)
 
 
 def apply_rich_visual_dr_to_model(
@@ -230,21 +393,28 @@ def apply_rich_visual_dr_to_model(
         "light_diffuse": model.light_diffuse.copy(),
         "light_specular": model.light_specular.copy(),
         "light_pos": model.light_pos.copy(),
+        "light_dir": model.light_dir.copy(),
         "cam_pos": model.cam_pos.copy(),
         "cam_quat": model.cam_quat.copy(),
         "headlight_diffuse": model.vis.headlight.diffuse.copy(),
         "headlight_ambient": model.vis.headlight.ambient.copy(),
     }
+    if hasattr(model, "light_intensity"):
+        backup["light_intensity"] = model.light_intensity.copy()
+    if hasattr(model, "flex_rgba") and model.nflex > 0:
+        backup["flex_rgba"] = model.flex_rgba.copy()
 
     if not is_rich:
         meta = {
             "visual_mode": "clean",
+            "episode_seed": int(seed),
             "dr_idx": int(dr_idx),
             "exposure_gain": 1.0,
             "ibl_intensity": 38000.0,
             "table_roughness": 0.35,
             "rgb_gain": [1.0, 1.0, 1.0],
             "strong_glare": False,
+            "glare_params": None,
             "colored_light": False,
             "sensor_noise_std": 0.0,
             "jpeg_quality": 100,
@@ -258,12 +428,19 @@ def apply_rich_visual_dr_to_model(
 
     strong_glare = bool(rng.random() < 0.20)
     colored_light = bool(rng.random() < 0.15)
+    glare_params: dict[str, Any] | None = None
+    if strong_glare:
+        glare_params = {
+            "center_uv": [round(float(rng.uniform(0.18, 0.82)), 4), round(float(rng.uniform(0.25, 0.75)), 4)],
+            "radius_frac": round(float(rng.uniform(0.10, 0.22)), 4),
+            "strength": round(float(rng.uniform(45.0, 95.0)), 2),
+        }
 
     for mname in ("stainless_steel_mat", "chute_polished_steel_mat"):
         mid = _mat_id(mname)
         if mid >= 0:
             tint = rng.uniform(0.82, 1.15, size=3)
-            model.mat_rgba[mid, :3] = np.clip(backup["mat_rgba"][mid, :3] * tint, 0.2, 1.0)
+            model.mat_rgba[mid, :3] = np.clip(backup["mat_rgba"][mid, :3] * tint, 0.2, 2.0)
             model.mat_specular[mid] = float(rng.uniform(0.55, 0.98) if strong_glare else rng.uniform(0.25, 0.78))
             model.mat_shininess[mid] = float(rng.uniform(0.55, 0.95) if strong_glare else rng.uniform(0.30, 0.80))
             model.mat_reflectance[mid] = float(rng.uniform(0.03, 0.24))
@@ -281,15 +458,19 @@ def apply_rich_visual_dr_to_model(
         mid = _mat_id(mname)
         if mid >= 0:
             shift = rng.uniform(0.55, 1.35, size=3)
-            model.mat_rgba[mid, :3] = np.clip(backup["mat_rgba"][mid, :3] * shift, 0.05, 0.98)
+            model.mat_rgba[mid, :3] = np.clip(backup["mat_rgba"][mid, :3] * shift, 0.05, 1.5)
 
+    flash_gain_shared = rng.uniform(0.84, 1.18, size=3)
     for mname in ("tank_hdpe_mat", "flash_hdpe_mat", "flash_neg_y_mat", "flash_pos_y_mat"):
         mid = _mat_id(mname)
         if mid >= 0:
-            hdpe_gain = rng.uniform(0.84, 1.18, size=3)
-            model.mat_rgba[mid, :3] = np.clip(backup["mat_rgba"][mid, :3] * hdpe_gain, 0.04, 1.0)
+            hdpe_gain = flash_gain_shared if "flash" in mname else rng.uniform(0.84, 1.18, size=3)
+            model.mat_rgba[mid, :3] = np.clip(backup["mat_rgba"][mid, :3] * hdpe_gain, 0.04, 2.0)
             model.mat_specular[mid] = float(rng.uniform(0.28, 0.78))
             model.mat_shininess[mid] = float(rng.uniform(0.35, 0.82))
+    if "flex_rgba" in backup and hasattr(model, "flex_rgba"):
+        for fi in range(model.nflex):
+            model.flex_rgba[fi, :3] = np.clip(backup["flex_rgba"][fi, :3] * flash_gain_shared, 0.04, 2.0)
 
     # 2. Lighting DR (InSpatio 15% colored light + 20% strong overhead glare)
     l_scale = float(rng.uniform(1.15, 1.55) if strong_glare else rng.uniform(0.68, 1.28))
@@ -299,6 +480,15 @@ def apply_rich_visual_dr_to_model(
         backup["light_specular"] * (1.4 if strong_glare else float(rng.uniform(0.7, 1.3))), 0.05, 1.5
     )
     model.light_pos[:] = backup["light_pos"] + rng.uniform(-0.35, 0.35, size=backup["light_pos"].shape)
+    if "light_intensity" in backup and hasattr(model, "light_intensity"):
+        from feibian.tank_deflash.batch_datagen.render_export import (
+            calibrated_filament_light_intensity,
+        )
+
+        for lid in range(model.nlight):
+            cal_i = calibrated_filament_light_intensity(model, lid)
+            if cal_i > 0.0:
+                model.light_intensity[lid] = cal_i * l_scale
     model.vis.headlight.diffuse[:] = np.clip(backup["headlight_diffuse"] * l_scale * l_tint, 0.1, 1.2)
     model.vis.headlight.ambient[:] = np.clip(backup["headlight_ambient"] * float(rng.uniform(0.7, 1.3)), 0.08, 0.7)
 
@@ -321,12 +511,14 @@ def apply_rich_visual_dr_to_model(
     ch_jit = rng.uniform(0.91, 1.09, size=3)
     meta = {
         "visual_mode": "rich_dr",
+        "episode_seed": int(seed),
         "dr_idx": int(dr_idx),
         "exposure_gain": round(exp, 3),
         "ibl_intensity": round(float(rng.uniform(ibl_lo, ibl_hi)), 1),
         "table_roughness": round(float(rng.uniform(tbl_lo, tbl_hi)), 3),
         "rgb_gain": [round(float(exp * c), 3) for c in ch_jit],
         "strong_glare": strong_glare,
+        "glare_params": glare_params,
         "colored_light": colored_light,
         "light_scale": round(l_scale, 3),
         "cam_jitter": cam_jitter,
@@ -339,15 +531,21 @@ def apply_rich_visual_dr_to_model(
 
 
 def restore_rich_visual_dr_on_model(model: mujoco.MjModel, backup: dict[str, Any]) -> None:
-    """Restore model materials, lights, and camera extrinsics after a Rich Visual DR episode."""
+    """Restore model materials, lights, flexcomp colors, and camera extrinsics after a Rich Visual DR episode."""
     model.mat_rgba[:] = backup["mat_rgba"]
     model.mat_specular[:] = backup["mat_specular"]
     model.mat_shininess[:] = backup["mat_shininess"]
     model.mat_reflectance[:] = backup["mat_reflectance"]
     model.mat_texrepeat[:] = backup["mat_texrepeat"]
+    if "flex_rgba" in backup and hasattr(model, "flex_rgba"):
+        model.flex_rgba[:] = backup["flex_rgba"]
     model.light_diffuse[:] = backup["light_diffuse"]
     model.light_specular[:] = backup["light_specular"]
     model.light_pos[:] = backup["light_pos"]
+    if "light_dir" in backup:
+        model.light_dir[:] = backup["light_dir"]
+    if "light_intensity" in backup and hasattr(model, "light_intensity"):
+        model.light_intensity[:] = backup["light_intensity"]
     model.cam_pos[:] = backup["cam_pos"]
     model.cam_quat[:] = backup["cam_quat"]
     model.vis.headlight.diffuse[:] = backup["headlight_diffuse"]
@@ -361,38 +559,68 @@ def apply_imaging_dr(
     cam_name: str,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Apply realistic 6214 camera imaging perturbations (exposure, glare, noise, blur, H.264/JPEG artifacts)."""
+    """Apply episode-consistent camera imaging perturbations (exposure, glare, noise, blur, JPEG)."""
     if dr_meta.get("visual_mode", "clean") == "clean":
         return rgb
     out = rgb.astype(np.float32)
     gain = np.asarray(dr_meta.get("rgb_gain", [1.0, 1.0, 1.0]), dtype=np.float32).reshape(1, 1, 3)
     out = out * gain
     if dr_meta.get("strong_glare", False) and cam_name == "head_cam":
-        # Add subtle stainless-steel specular glare patch matching 4.5% real factory saturation
+        # Episode-fixed stainless-steel specular glare patch (never random per-frame flicker).
         h, w = out.shape[:2]
-        cx = int(rng.integers(w // 6, 5 * w // 6))
-        cy = int(rng.integers(h // 4, 3 * h // 4))
+        gparams = dr_meta.get("glare_params")
+        if isinstance(gparams, dict) and "center_uv" in gparams:
+            cx = float(gparams["center_uv"][0]) * float(w)
+            cy = float(gparams["center_uv"][1]) * float(h)
+            rad = max(1.0, float(gparams.get("radius_frac", 0.16)) * float(min(h, w)))
+            strength = float(gparams.get("strength", 70.0))
+        else:
+            ep_seed = int(dr_meta.get("episode_seed", dr_meta.get("dr_idx", 0)))
+            glare_rng = np.random.default_rng((ep_seed * 2654435761 + 1013904223) & 0xFFFFFFFF)
+            cx = float(glare_rng.uniform(0.18, 0.82)) * float(w)
+            cy = float(glare_rng.uniform(0.25, 0.75)) * float(h)
+            rad = max(1.0, float(glare_rng.uniform(0.10, 0.22)) * float(min(h, w)))
+            strength = float(glare_rng.uniform(45.0, 95.0))
         yy, xx = np.ogrid[:h, :w]
-        rad = float(rng.uniform(0.10, 0.22) * min(h, w))
         bloom = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * rad * rad)).astype(np.float32)
-        out = out + bloom[:, :, None] * float(rng.uniform(45.0, 95.0))
+        out = out + bloom[:, :, None] * np.float32(strength)
     noise_std = float(dr_meta.get("sensor_noise_std", 0.0))
     if noise_std > 0.05:
         out = out + rng.normal(0.0, noise_std, size=out.shape).astype(np.float32)
     img_u8 = np.clip(out, 0.0, 255.0).astype(np.uint8)
     if dr_meta.get("motion_blur", False):
-        import cv2
+        try:
+            import cv2
 
-        img_u8 = cv2.GaussianBlur(img_u8, (3, 3), 0.7)
+            img_u8 = cv2.GaussianBlur(img_u8, (3, 3), 0.7)
+        except ImportError:
+            from PIL import Image, ImageFilter
+
+            img_u8 = np.asarray(
+                Image.fromarray(img_u8, mode="RGB").filter(ImageFilter.GaussianBlur(radius=0.7)),
+                dtype=np.uint8,
+            )
     jpeg_q = int(dr_meta.get("jpeg_quality", 100))
     if jpeg_q < 98:
-        import cv2
+        try:
+            import cv2
 
-        ok, enc = cv2.imencode(".jpg", cv2.cvtColor(img_u8, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q])
-        if ok:
-            dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
-            if dec is not None:
-                img_u8 = cv2.cvtColor(dec, cv2.COLOR_BGR2RGB)
+            ok, enc = cv2.imencode(
+                ".jpg",
+                cv2.cvtColor(img_u8, cv2.COLOR_RGB2BGR),
+                [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q],
+            )
+            if ok:
+                dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+                if dec is not None:
+                    img_u8 = cv2.cvtColor(dec, cv2.COLOR_BGR2RGB)
+        except ImportError:
+            from PIL import Image
+
+            buf = io.BytesIO()
+            Image.fromarray(img_u8, mode="RGB").save(buf, format="JPEG", quality=jpeg_q)
+            buf.seek(0)
+            img_u8 = np.asarray(Image.open(buf).convert("RGB"), dtype=np.uint8)
     return img_u8
 
 
@@ -662,11 +890,7 @@ def export_pass1_tape_to_vla_contract_h5(
             "parent_seed": int(tape.meta.seed),
             "versions": tape.meta.metrics["versions"],
             "replay_passed": True,
-            "task_prompt": {
-                "align_south_fixed": "Align the tank at the south station for peeling.",
-                "peel_long_fixed": "Stabilize the tank, peel the long flash and retain it.",
-                "peel_short_fixed": "Stabilize the tank, peel the short flash and retain it.",
-            }.get(tape.meta.skill, "Clamp and peel the exposed flash on the tank."),
+            "task_prompt": resolve_canonical_task_prompt(tape.meta.skill),
             "controller_mode": tape.meta.metrics.get("controller_mode", "xml_default"),
             "category": "recovery" if tape.meta.perturbed_recovery else "demo",
             "dr_index": int(dr_index),
@@ -699,7 +923,9 @@ def run_smoke_test() -> None:
             rgb_by_cam = {}
             n_steps = 10
             for cam in spec.cameras:
-                img = render_calibrated_camera(task, cam, out_size=spec.image_size, backend="classic", calib=calib)
+                img = render_calibrated_camera(
+                    task, cam, out_size=spec.image_size, backend="filament", calib=calib
+                )
                 assert img.shape == (224, 224, 3) and img.dtype == np.uint8, f"Bad shape {img.shape}"
                 rgb_by_cam[cam] = np.repeat(img[None, ...], n_steps, axis=0)
         finally:
@@ -731,7 +957,10 @@ def run_smoke_test() -> None:
                 assert h5f["action/mit_cmd"].shape == (n_steps, 16)
                 for cam in spec.cameras:
                     assert h5f[f"obs/images/{cam}"].shape == (n_steps, 224, 224, 3)
-            print("[1C] Bridge smoke test PASSED:", json.dumps({"dr_sample": dr, "meta": meta}, ensure_ascii=False))
+            _LOGGER.info(
+                "[1C] Bridge smoke test PASSED: %s",
+                json.dumps({"dr_sample": dr, "meta": meta}, ensure_ascii=False),
+            )
 
 
 def main() -> None:

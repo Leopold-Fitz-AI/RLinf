@@ -422,6 +422,7 @@ class QualityGateSpec:
     max_single_arm_ext_force_n: float = 75.0
     max_brace_force_n: float = 52.0
     max_wrist_torque_nm: float = 20.5
+    max_wrist_ext_moment_nm: float = 25.0
     max_tank_tilt_deg: float = 3.0
     max_robot_table_contacts: int = 0
     max_robot_conveyor_contacts: int = 0
@@ -534,16 +535,37 @@ class BatchGenConfig:
     verify_replay_fraction: float = 0.25
 
 
-def load_calibration_bundle(calib_dir: Path | None = None) -> dict[str, Any]:
-    """Load Probe-1..4 calibration JSONs from a single canonical directory."""
+def load_calibration_bundle(
+    calib_dir: Path | None = None,
+    station: StationKind | str | None = None,
+) -> dict[str, Any]:
+    """Load station-isolated Probe-1..4 calibration JSONs from a canonical directory.
+
+    Isolates the ``0980_95cm_c2b`` pack (``StationKind.FRONT_95CM``: 0980 stereo
+    90.06 deg head FOV + C2b/D405 62.82 deg wrist FOV) from the ``6214_77cm`` pack
+    (``StationKind.FRONT_77CM`` / ``StationKind.LATEST_MOBILE``: 6214 stereo 80.08 deg
+    head FOV + D405 62.82 deg wrist FOV) so camera intrinsics never cross-contaminate.
+    """
     cdir = Path(calib_dir) if calib_dir is not None else DEFAULT_CALIB_DIR
-    bundle: dict[str, Any] = {"calib_dir": str(cdir)}
+    station_kind = (
+        StationKind(station)
+        if isinstance(station, str)
+        else (station if station is not None else StationKind.FRONT_95CM)
+    )
+    use_0980_pack = station_kind == StationKind.FRONT_95CM
+    stereo_fname = "stereo_params_0980.json" if use_0980_pack else "stereo_params.json"
+    calib_pack = "0980_95cm_c2b" if use_0980_pack else "6214_77cm"
+
+    bundle: dict[str, Any] = {
+        "calib_dir": str(cdir),
+        "station": station_kind.value,
+        "calib_pack": calib_pack,
+    }
     for key, fname in (
         ("real2sim", "real2sim_6214_calibrated.json"),
         ("ft_gravity", "ft_gravity_6214.json"),
         ("wrist_intrinsics", "wrist_intrinsics_6214.json"),
-        ("stereo_params", "stereo_params_0980.json"),
-        ("stereo_params_6214", "stereo_params.json"),
+        ("stereo_params", stereo_fname),
         ("factory_priors", "line2_factory_priors.json"),
     ):
         fpath = cdir / fname
@@ -552,13 +574,32 @@ def load_calibration_bundle(calib_dir: Path | None = None) -> dict[str, Any]:
                 bundle[key] = json.load(f)
         else:
             bundle[key] = {}
+
+    # Keep real2sim.head_cam_opt synchronized with the selected station pack so no
+    # downstream consumer reads 0980 (90.06 deg / 1920x1536) on a 6214 station or vice versa.
+    r2s = bundle.get("real2sim")
+    if isinstance(r2s, dict) and r2s:
+        hopt = dict(r2s.get("head_cam_opt") or {})
+        if use_0980_pack:
+            hopt["stereo_calib_source"] = "stereo_params_0980.json + stereo_transform_0980.yaml"
+            hopt["native_wh"] = [1920, 1536]
+            hopt["fovy"] = 90.06
+        else:
+            hopt["stereo_calib_source"] = "stereo_params.json"
+            hopt["native_wh"] = [1280, 720]
+            hopt["fovy"] = 80.08
+        r2s["head_cam_opt"] = hopt
+
     return bundle
 
 
-def load_vla_contract_config(calib_dir: Path | None = None) -> VlaContractConfig:
+def load_vla_contract_config(
+    calib_dir: Path | None = None,
+    station: StationKind | str | None = None,
+) -> VlaContractConfig:
     """Build ``VlaContractConfig`` synchronized with ``real2sim_6214_calibrated.json``."""
     base = VlaContractConfig()
-    bundle = load_calibration_bundle(calib_dir)
+    bundle = load_calibration_bundle(calib_dir, station=station)
     vla = (bundle.get("real2sim") or {}).get("vla_contract") or {}
     if not vla:
         return base

@@ -159,6 +159,9 @@ class TaskConfig:
     ear_fast_neck_mult: float = 3.00  # rate-hardening factor at fast continuous peel
     # Hot blow-molded HDPE flash adhesion modeling ("off" | "nominal" | "heavy")
     adhesion_level: str = "nominal"
+    # None resolves to True on 95cm/77cm front stations (and all non-legacy scenes) for smooth 500 Hz
+    # momentum-conserving tack + reaction torque, and False on legacy lpg300_latest unless opted in.
+    adhesion_momentum_conserving: bool | None = None
     seam_sticky_count_neg_y: int = 2
     seam_sticky_count_pos_y: int = 1
     seam_sticky_force_mult_warm: float = 1.55  # local incomplete pinch-off weld spot (warm)
@@ -270,6 +273,8 @@ class TaskConfig:
                 )
             if self.table_friction_range == (0.22, 0.42):
                 self.table_friction_range = (0.11, 0.18)
+        if self.adhesion_momentum_conserving is None:
+            self.adhesion_momentum_conserving = self.gripper_mode != "lpg300_latest"
         elif self.gripper_mode == "lpg300_77cm_front":
             if self.scene_xml == default_xml:
                 self.scene_xml = (
@@ -281,6 +286,8 @@ class TaskConfig:
                 )
             if self.table_friction_range == (0.22, 0.42):
                 self.table_friction_range = (0.11, 0.18)
+        if self.adhesion_momentum_conserving is None:
+            self.adhesion_momentum_conserving = self.gripper_mode != "lpg300_latest"
 
 
 @dataclass
@@ -449,7 +456,7 @@ class _FilamentBackend:
             mujoco.mjtCatBit.mjCAT_ALL,
             self._scn,
         )
-        glcam = self._scn.camera[0]
+        glcam = mujoco.mjv_averageCamera(self._scn.camera[0], self._scn.camera[1])
         self.renderer.render(
             [
                 self._fl_renderer.View(
@@ -672,6 +679,28 @@ class TankDeflashTask:
             self.ft_torque_adr[side] = (
                 int(self.model.sensor_adr[tsid]) if tsid >= 0 else -1
             )
+
+        self._ft_subtree_geoms: dict[str, set[int]] = {}
+        for side in ("L", "R"):
+            sid = self.ft_site[side]
+            if sid >= 0:
+                root_b = int(self.model.site_bodyid[sid])
+                sub_bodies: set[int] = set()
+                for b in range(self.model.nbody):
+                    cur = b
+                    while cur > 0:
+                        if cur == root_b:
+                            sub_bodies.add(b)
+                            break
+                        cur = int(self.model.body_parentid[cur])
+                self._ft_subtree_geoms[side] = {
+                    gi
+                    for gi in range(self.model.ngeom)
+                    if int(self.model.geom_bodyid[gi]) in sub_bodies
+                }
+            else:
+                self._ft_subtree_geoms[side] = set()
+        self._ft_cforce_buf = np.zeros(6, dtype=np.float64)
 
         self._arm_kp: dict[str, np.ndarray] = {}
         self._arm_kd: dict[str, np.ndarray] = {}
@@ -1710,7 +1739,7 @@ class TankDeflashTask:
 
     def _clear_adhesion_xfrc(self) -> None:
         if self._adhesion_xfrc_bodies:
-            self.data.xfrc_applied[self._adhesion_xfrc_bodies, :3] = 0.0
+            self.data.xfrc_applied[self._adhesion_xfrc_bodies, :] = 0.0
             self._adhesion_xfrc_bodies.clear()
 
     def _apply_flash_adhesion_forces(
@@ -1725,23 +1754,37 @@ class TankDeflashTask:
         dt = float(self.model.opt.timestep)
         lvl_mult = 1.35 if adh_lvl == "heavy" else 1.0
         is_cooled = self.episode_thermal_state == "cooled"
+        conserve_momentum = bool(self.cfg.adhesion_momentum_conserving)
         touched: set[int] = set()
         self._adhesion_substep += 1
 
-        # 1) Hot flash-to-tank surface tack (outer skirt rows >= 2, hysteretic attach/break)
-        if self._tank_surface_tree is not None and (self._adhesion_substep % 2 == 0):
+        # 1) Hot flash-to-tank surface tack (outer skirt rows >= 3).
+        # Momentum-conserving mode runs smoothly every 500 Hz substep at 0.5x amplitude (matching
+        # time-averaged calibrated adhesion without 250 Hz square-wave hammering) and applies exact
+        # equal-and-opposite reaction torque to tank_body. Legacy lpg300_latest compat mode preserves
+        # even-substep cadence and zero reaction torque for frozen scripted regression baselines.
+        run_tank_tack = self._tank_surface_tree is not None and (
+            conserve_momentum or (self._adhesion_substep % 2 == 0)
+        )
+        if run_tank_tack:
             R_tank = self.data.xmat[self.tank_body].reshape(3, 3)
             p_tank = self.data.xpos[self.tank_body]
+            p_tank_com = self.data.xipos[self.tank_body]
             v_tank = self.data.qvel[self.tank_dofadr : self.tank_dofadr + 3]
+            duty_scale = 0.5 if conserve_momentum else 1.0
             f_vert_cap = (
-                float(self.cfg.tank_tack_force_per_vert_cooled_n)
-                if is_cooled
-                else float(self.cfg.tank_tack_force_per_vert_warm_n)
-            ) * lvl_mult
+                duty_scale
+                * (
+                    float(self.cfg.tank_tack_force_per_vert_cooled_n)
+                    if is_cooled
+                    else float(self.cfg.tank_tack_force_per_vert_warm_n)
+                )
+                * lvl_mult
+            )
             d_att = float(self.cfg.tank_tack_dist_attach_m)
             d_brk = float(self.cfg.tank_tack_dist_break_m)
-            k_tack = 120.0 * lvl_mult
-            c_tack = 1.8
+            k_tack = (60.0 if conserve_momentum else 120.0) * lvl_mult
+            c_tack = 0.9 if conserve_momentum else 1.8
 
             for side_name, fmeta in self.flex_sides.items():
                 if self._detach_time[side_name] is not None and (
@@ -1806,6 +1849,12 @@ class TankDeflashTask:
                     self.data.xfrc_applied[act_bids, :3] += f_vecs
                     side_force_sum = f_vecs.sum(axis=0)
                     self.data.xfrc_applied[self.tank_body, :3] -= side_force_sum
+                    if conserve_momentum:
+                        p_verts_com = self.data.xipos[act_bids]
+                        side_torque_react = np.cross(
+                            p_verts_com - p_tank_com[None, :], -f_vecs
+                        ).sum(axis=0)
+                        self.data.xfrc_applied[self.tank_body, 3:6] += side_torque_react
                     touched.update(act_bids.tolist())
                     touched.add(self.tank_body)
                     f_tot_side = math.sqrt(
@@ -1899,10 +1948,16 @@ class TankDeflashTask:
                             # If gripper lifts >= 10 cm before breaking pad tack, audit as unclean drag release
                             if float(p_tcp[2]) - float(st["release_open_z"]) >= 0.10:
                                 self._pad_release_clean[side_name] = False
+                            p_tcp_com = self.data.xipos[b_tcp]
                             for b_v, fv in f_list:
                                 f_app = fv * scale
+                                f_react = -f_app
                                 self.data.xfrc_applied[b_v, :3] += f_app
-                                self.data.xfrc_applied[b_tcp, :3] -= f_app
+                                self.data.xfrc_applied[b_tcp, :3] += f_react
+                                if conserve_momentum:
+                                    self.data.xfrc_applied[b_tcp, 3:6] += np.cross(
+                                        self.data.xipos[b_v] - p_tcp_com, f_react
+                                    )
                                 touched.add(b_v)
                                 touched.add(b_tcp)
                     elif not is_open and not cl:
@@ -2733,6 +2788,50 @@ class TankDeflashTask:
             self.substep_observer(self)
         mujoco.mj_step(self.model, self.data)
 
+    def _flex_contact_wrench_in_ft_site(
+        self, side: str
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Sum deformable ``<flexcomp>`` contact wrench (``F_env_on_tool``) in ``ft_site`` frame.
+
+        MuJoCo ``cfrc_int`` force/torque sensors include rigid contacts and ``xfrc_applied``
+        but exclude ``<flexcomp>`` contacts; only contacts with a flex side are summed here.
+        """
+        f_site = np.zeros(3, dtype=np.float64)
+        t_site = np.zeros(3, dtype=np.float64)
+        sid = self.ft_site[side]
+        sub_geoms = self._ft_subtree_geoms.get(side)
+        m, d = self.model, self.data
+        if sid < 0 or not sub_geoms or int(d.ncon) == 0:
+            return f_site, t_site
+
+        p_ft = d.site_xpos[sid]
+        rotation = d.site_xmat[sid].reshape(3, 3)
+        f_w = np.zeros(3, dtype=np.float64)
+        t_w = np.zeros(3, dtype=np.float64)
+        cf = self._ft_cforce_buf
+        for ci in range(int(d.ncon)):
+            con = d.contact[ci]
+            if con.flex[0] < 0 and con.flex[1] < 0:
+                continue
+            g1, g2 = int(con.geom1), int(con.geom2)
+            in1 = g1 in sub_geoms
+            in2 = g2 in sub_geoms
+            if in1 == in2:
+                continue
+            mujoco.mj_contactForce(m, d, ci, cf)
+            frame = con.frame.reshape(3, 3)
+            f_1on2_w = frame.T @ cf[:3]
+            t_1on2_w = frame.T @ cf[3:6]
+            if in2:
+                f_on_tool = f_1on2_w
+                t_on_tool = t_1on2_w
+            else:
+                f_on_tool = -f_1on2_w
+                t_on_tool = -t_1on2_w
+            f_w += f_on_tool
+            t_w += t_on_tool + np.cross(con.pos - p_ft, f_on_tool)
+        return rotation.T @ f_w, rotation.T @ t_w
+
     def wrist_sensors(self) -> np.ndarray:
         """Return load on each wrist in its mounted sensor frame, gravity removed."""
         m, d = self.model, self.data
@@ -2743,8 +2842,11 @@ class TankDeflashTask:
                 if self.mit:
                     raise ValueError(f"Missing wrist force/torque sensors for {side}")
                 continue
-            out[i, :3] = d.sensordata[fa : fa + 3]
-            out[i, 3:] = d.sensordata[ta : ta + 3]
+            f_flex_site, t_flex_site = self._flex_contact_wrench_in_ft_site(side)
+            # MuJoCo sensordata reports parent-on-tool reaction (= support - F_env_on_tool_rigid).
+            # Subtracting F_env_on_tool_flex restores the complete reaction wrench before mapping.
+            out[i, :3] = d.sensordata[fa : fa + 3] - f_flex_site
+            out[i, 3:] = d.sensordata[ta : ta + 3] - t_flex_site
             if self.mit:
                 sid = self.ft_site[side]
                 body = m.site_bodyid[sid]

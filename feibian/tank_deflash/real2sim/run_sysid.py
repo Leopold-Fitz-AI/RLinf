@@ -6,13 +6,10 @@ from __future__ import annotations
 
 import json
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw
@@ -28,8 +25,6 @@ from feibian.tank_deflash.real2sim.mcap_loader import (
     load_real_episode,
 )
 from feibian.tank_deflash.real2sim.mit_controller import (
-    DEFAULT_ROBOT_XML,
-    DEFAULT_SCENE_XML,
     PHASE4_ARM_KD,
     PHASE4_ARM_KP,
     PHASE4_ARM_TORQUE_LIMIT,
@@ -45,6 +40,114 @@ from feibian.tank_deflash.real2sim.replay_align import (
     DEFAULT_OUT_DIR,
     replay_episode_open_loop,
 )
+
+FLEXCOMP_TOTAL_MASS_KG = 2.900
+SYSID_ARMATURE_BOUNDS: tuple[tuple[float, float], ...] = (
+    (0.005, 2.0),  # shoulder group
+    (0.005, 1.5),  # elbow group
+    (0.002, 0.5),  # wrist group
+)
+SYSID_ARMATURE_PRIOR: tuple[float, float, float] = (0.12, 0.08, 0.03)
+SYSID_ARMATURE_PRIOR_SCALE: tuple[float, float, float] = (0.25, 0.18, 0.08)
+SYSID_ARMATURE_REG_WEIGHT: float = 0.005
+
+
+def build_mass_compensated_rigid_tank_xml(
+    src_xml: Path,
+    dst_xml: Path,
+    *,
+    flex_mass_kg: float | None = None,
+) -> Path:
+    """Create a fast rigid-tank SysID scene XML preserving gross 9.100 kg tank + flexcomp mass."""
+    tree = ET.parse(src_xml)
+    root = tree.getroot()
+    src_dir = src_xml.parent.resolve()
+    for inc in root.findall(".//include"):
+        f = inc.attrib.get("file", "")
+        if f and not Path(f).is_absolute():
+            inc.attrib["file"] = str((src_dir / f).resolve())
+    for comp in root.findall(".//compiler"):
+        for attr in ("meshdir", "texturedir"):
+            if attr in comp.attrib and not Path(comp.attrib[attr]).is_absolute():
+                comp.attrib[attr] = str((src_dir / comp.attrib[attr]).resolve())
+    for mesh in root.findall(".//asset/mesh"):
+        f = mesh.attrib.get("file", "")
+        if f and not Path(f).is_absolute():
+            mesh.attrib["file"] = str((src_dir / f).resolve())
+    for tex in root.findall(".//asset/texture"):
+        f = tex.attrib.get("file", "")
+        if f and not Path(f).is_absolute():
+            tex.attrib["file"] = str((src_dir / f).resolve())
+
+    wb = root.find("worldbody")
+    removed_flex_mass = 0.0
+    if wb is not None:
+        for fc in list(wb.findall("flexcomp")):
+            if "mass" in fc.attrib:
+                removed_flex_mass += float(fc.attrib["mass"])
+            wb.remove(fc)
+        added_mass = (
+            float(flex_mass_kg)
+            if flex_mass_kg is not None
+            else (removed_flex_mass if removed_flex_mass > 0.0 else FLEXCOMP_TOTAL_MASS_KG)
+        )
+        if added_mass > 0.0:
+            for b in wb.findall("body"):
+                if b.attrib.get("name") == "tank":
+                    inert = b.find("inertial")
+                    if inert is not None and "mass" in inert.attrib:
+                        old_m = float(inert.attrib["mass"])
+                        new_m = old_m + added_mass
+                        scale = new_m / max(old_m, 1e-6)
+                        inert.attrib["mass"] = f"{new_m:.6f}"
+                        for attr in ("diaginertia", "fullinertia"):
+                            if attr in inert.attrib:
+                                vals = [float(v) * scale for v in inert.attrib[attr].split()]
+                                inert.attrib[attr] = " ".join(f"{v:.6f}" for v in vals)
+                    break
+
+    for eq in list(root.findall("equality")):
+        root.remove(eq)
+    dst_xml.parent.mkdir(parents=True, exist_ok=True)
+    tree.write(dst_xml, encoding="utf-8")
+    return dst_xml
+
+
+def unpack_sysid_vector(
+    x: np.ndarray,
+    arm_mass_scale: float,
+    tau_bias_14: np.ndarray,
+) -> tuple[SysIdParams, np.ndarray]:
+    """Map 11-D SysID vector ``(fl3, dp3, ar3, vel_ff_scale, tau_bias_scale)`` into SysIdParams."""
+    fl_sh, fl_el, fl_wr = np.clip(x[0:3], 0.0, 8.0)
+    dp_sh, dp_el, dp_wr = np.clip(x[3:6], 0.1, 12.0)
+    ar_sh = float(np.clip(x[6], *SYSID_ARMATURE_BOUNDS[0]))
+    ar_el = float(np.clip(x[7], *SYSID_ARMATURE_BOUNDS[1]))
+    ar_wr = float(np.clip(x[8], *SYSID_ARMATURE_BOUNDS[2]))
+    vel_ff_scale = float(np.clip(x[9], 0.0, 1.5))
+    tb_sc = float(np.clip(x[10], 0.0, 1.5))
+    p = SysIdParams(
+        controller_mode="mit_phase4",
+        armature_7=(ar_sh, ar_sh, ar_sh * 0.7, ar_el, ar_el * 0.5, ar_wr, ar_wr * 0.7),
+        damping_7=(dp_sh, dp_sh, dp_sh * 0.8, dp_el, dp_el * 0.6, dp_wr, dp_wr * 0.7),
+        frictionloss_7=(fl_sh, fl_sh * 0.8, fl_sh * 0.6, fl_el, fl_el * 0.5, fl_wr, fl_wr * 0.6),
+        arm_mass_scale=arm_mass_scale,
+        vel_ff_scale=vel_ff_scale,
+        use_mcap_tau_ff=True,
+        robot_only=True,
+    )
+    return p, tb_sc * tau_bias_14
+
+
+def armature_regularization_penalty(x: np.ndarray) -> float:
+    """Quadratic L2 prior penalty keeping reflected rotor inertia in a physical regime."""
+    penalty = 0.0
+    for idx, (lo, hi), ref, scale in zip(
+        (6, 7, 8), SYSID_ARMATURE_BOUNDS, SYSID_ARMATURE_PRIOR, SYSID_ARMATURE_PRIOR_SCALE
+    ):
+        val = float(np.clip(x[idx], lo, hi))
+        penalty += ((val - ref) / scale) ** 2
+    return SYSID_ARMATURE_REG_WEIGHT * penalty
 
 
 def replay_mit_with_bias(
@@ -113,6 +216,14 @@ def replay_mit_with_bias(
 
     cmd_idx = 0
     n_cmd = len(ep.cmd_t)
+    st_idx = 0
+    n_st = len(ep.state_t)
+    gc_idx = {"L": 0, "R": 0}
+    grip_target = {
+        s: float(ep.grip_state_pos[s][0]) if len(ep.grip_state_pos[s]) else 0.05
+        for s in ("L", "R")
+    }
+    non_arm_items = list(b.non_arm_act_id.items())
     t_sim = float(eval_t[0])
     arm_qadr = b.arm_qadr
     arm_vadr = b.arm_vadr
@@ -123,6 +234,32 @@ def replay_mit_with_bias(
         while t_sim + 0.5 * dt < target_t:
             while cmd_idx + 1 < n_cmd and ep.cmd_t[cmd_idx + 1] <= t_sim:
                 cmd_idx += 1
+            # Replay non-arm joints (lifter, waist, head) smoothly instead of freezing at t=0
+            if non_arm_items and n_st > 0:
+                while st_idx + 1 < n_st and ep.state_t[st_idx + 1] <= t_sim:
+                    st_idx += 1
+                if st_idx + 1 < n_st and ep.state_t[st_idx + 1] > ep.state_t[st_idx]:
+                    alpha = float(
+                        np.clip(
+                            (t_sim - ep.state_t[st_idx]) / (ep.state_t[st_idx + 1] - ep.state_t[st_idx]),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                    q_st_now = (1.0 - alpha) * ep.state_q[st_idx] + alpha * ep.state_q[st_idx + 1]
+                else:
+                    q_st_now = ep.state_q[st_idx]
+                for jid, aid in non_arm_items:
+                    data.ctrl[aid] = float(q_st_now[jid])
+            # Replay gripper commands instead of freezing fingers at t=0
+            for side in ("L", "R"):
+                gct = ep.grip_cmd_t[side]
+                while gc_idx[side] < len(gct) and gct[gc_idx[side]] <= t_sim:
+                    grip_target[side] = float(ep.grip_cmd_pos[side][gc_idx[side]])
+                    gc_idx[side] += 1
+                qf = map_real_grip_to_finger_q(grip_target[side], b.finger_open, b.finger_closed)
+                data.ctrl[b.finger_act[side][0]] = qf
+                data.ctrl[b.finger_act[side][1]] = qf
             mujoco.mj_step1(model, data)
             q = data.qpos[arm_qadr]
             dq = data.qvel[arm_vadr]
@@ -247,41 +384,23 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     tau_bias_14 = np.clip(tau_bias_14, -6.0, 6.0)
     print("[SysID] Fitted per-joint residual static torque bias (Nm):", np.round(tau_bias_14, 2).tolist())
 
-    # Step 2: Optimize (frictionloss_7, damping_7, armature_7, vel_ff_scale) on cal_eps (stride=2 for speed -> ~0.3s/eval)
-    # Parameterize 7 joints into 3 physical groups (shoulder 0-2, elbow 3-4, wrist 5-6) -> 9 params + 1 vel_ff_scale = 10 params!
-    # Low-dimensional physical parameterization prevents overfitting on 6 episodes!
+    # Step 2: Optimize (frictionloss_7, damping_7, armature_7, vel_ff_scale, tau_bias_scale) on cal_eps.
+    # Low-dimensional physical parameterization + L2 armature prior prevents boundary saturation.
     def unpack_x(x: np.ndarray) -> tuple[SysIdParams, np.ndarray]:
-        fl_sh, fl_el, fl_wr = np.clip(x[0:3], 0.0, 8.0)
-        dp_sh, dp_el, dp_wr = np.clip(x[3:6], 0.1, 12.0)
-        ar_sh, ar_el, ar_wr = np.clip(x[6:9], 0.01, 0.8)
-        m_sc = float(np.clip(x[9], 0.95, 1.45))
-        tb_sc = float(np.clip(x[10], 0.0, 1.5))
-        p = SysIdParams(
-            controller_mode="mit_phase4",
-            armature_7=(ar_sh, ar_sh, ar_sh * 0.7, ar_el, ar_el * 0.5, ar_wr, ar_wr * 0.7),
-            damping_7=(dp_sh, dp_sh, dp_sh * 0.8, dp_el, dp_el * 0.6, dp_wr, dp_wr * 0.7),
-            frictionloss_7=(fl_sh, fl_sh * 0.8, fl_sh * 0.6, fl_el, fl_el * 0.5, fl_wr, fl_wr * 0.6),
-            arm_mass_scale=arm_mass_scale,
-            gravity_ff_scale_7=(m_sc,) * 7,
-            use_mcap_tau_ff=True,
-            robot_only=True,
-        )
-        return p, tb_sc * tau_bias_14
+        return unpack_sysid_vector(x, arm_mass_scale, tau_bias_14)
 
     # Use 3 representative cal episodes (003, 005, 007) during optimization, then validate on ALL 6 cal + 2 blind!
     opt_eps = [cal_eps[0], cal_eps[2], cal_eps[4]]
 
     def obj(x: np.ndarray) -> float:
         p, tb = unpack_x(x)
-        # Apply mass_scale correction via extra gravity torque delta = (m_sc - 1.0) * qfrc_bias
-        # Actually easier: let tau_bias absorb residual and optimize dynamics directly on b_s2
         losses = []
         for ep in opt_eps:
             r = replay_mit_with_bias(ep, b_s2, p, tb, stride=3)
             losses.append(r["q_err_free_p95_rad"] + 0.5 * r["q_err_free_p50_rad"] + 0.002 * r["tau_err_free_p50_nm"])
-        return float(np.mean(losses))
+        return float(np.mean(losses)) + armature_regularization_penalty(x)
 
-    x0 = np.array([2.5, 2.5, 1.2, 1.5, 1.2, 0.8, 0.10, 0.08, 0.03, 1.0, 1.0], dtype=np.float64)
+    x0 = np.array([2.5, 2.5, 1.2, 1.5, 1.2, 0.8, 0.12, 0.08, 0.03, 1.0, 1.0], dtype=np.float64)
     print("[SysID] Running Powell optimization on 3 cal episodes (11 physical params)...")
     res_opt = minimize(obj, x0, method="Powell", options={"maxiter": 4, "maxfev": 65, "xtol": 0.05, "ftol": 0.001})
     p_s3, tb_s3 = unpack_x(res_opt.x)
@@ -289,6 +408,7 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     print(f"  frictionloss_7 = {[round(v, 2) for v in p_s3.frictionloss_7]}")
     print(f"  damping_7      = {[round(v, 2) for v in p_s3.damping_7]}")
     print(f"  armature_7     = {[round(v, 3) for v in p_s3.armature_7]}")
+    print(f"  vel_ff_scale   = {p_s3.vel_ff_scale:.3f}")
 
     # Evaluate S0, S1, S2, S3 across ALL 6 cal + 2 blind episodes at full stride=1
     p_s0 = SysIdParams(controller_mode="xml_default", robot_only=True)
@@ -401,6 +521,8 @@ def calibrate_cameras_and_render(
     out_dir: Path,
 ) -> dict[str, Any]:
     """Calibrate head_cam & L/R_wrist_cam extrinsics/FOV + robot base_x against real frames, verify blind on ep001."""
+    import cv2
+
     # Estimate base_x from contact cloud: in XML, tank front-center working seam is near x=0.72..0.85,
     # while real contact_mean_x is contact_stats["contact_mean_xyz_m"][0].
     # Let's optimize (head_pitch_deg, head_yaw_deg, head_roll_deg, base_x, base_y) on cal_ep (ep007),

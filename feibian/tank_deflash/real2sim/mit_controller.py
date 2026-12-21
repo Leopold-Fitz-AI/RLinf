@@ -114,6 +114,7 @@ class SysIdParams:
     # tau_ff_applied = gravity_ff_blend * qfrc_bias_arm + (1 - gravity_ff_blend) * cmd_tau_real
     # Plus residual gravity mismatch scale: real arm mass vs MJCF arm mass
     arm_mass_scale: float = 1.0
+    scale_distal_gripper_mass: bool = False  # opt-in for unbaked XMLs; baked 77cm/95cm XMLs already include distal scaling
     extra_gripper_mass_kg: float = 0.0  # signed delta added to L/R_pgc_base_link mass
     arm_transport_delay_s: float = 0.006  # measured 500 Hz cmd->state lag: 6.0 ms
     gripper_dynamics: GripperDynamicsSpec = field(default_factory=GripperDynamicsSpec)
@@ -141,6 +142,8 @@ class SysIdParams:
     # Whether to disable tank collision / use robot-only XML (100x faster for free-space actuator SysID)
     disable_tank_collision: bool = False
     robot_only: bool = False
+    # Source station tag for calibration overrides (e.g. "6214") so 6214 Probe 4 never overwrites 95cm/0980 scenes.
+    calib_station: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +152,7 @@ class SysIdParams:
             "damping_7": list(self.damping_7),
             "frictionloss_7": list(self.frictionloss_7),
             "arm_mass_scale": self.arm_mass_scale,
+            "scale_distal_gripper_mass": self.scale_distal_gripper_mass,
             "extra_gripper_mass_kg": self.extra_gripper_mass_kg,
             "arm_transport_delay_s": self.arm_transport_delay_s,
             "gripper_dynamics": self.gripper_dynamics.to_dict(),
@@ -167,6 +171,7 @@ class SysIdParams:
             "head_cam_rpy_delta_deg": list(self.head_cam_rpy_delta_deg),
             "wrist_cam_fovy": self.wrist_cam_fovy,
             "disable_tank_collision": self.disable_tank_collision,
+            "calib_station": self.calib_station,
         }
 
 
@@ -192,6 +197,10 @@ class SimBindings:
     ft_torque_adr: dict[str, int]  # "L"/"R" -> sensordata start index (3 floats)
     ft_site_id: dict[str, int]
     tcp_site_id: dict[str, int]
+    baked_arm_mass_scale: float = 1.0
+    applied_arm_mass_scale: float = 1.0
+    arm_mass_scaled: bool = False
+    ft_subtree_geoms: dict[str, set[int]] = field(default_factory=dict)
 
 
 def xyaxes_to_quat(xyaxes: list[float] | np.ndarray) -> np.ndarray:
@@ -212,19 +221,57 @@ DEFAULT_CALIBRATION = Path(__file__).parent / "calib" / "real2sim_6214_calibrate
 FT_CALIBRATION = DEFAULT_CALIBRATION.with_name("ft_gravity_6214.json")
 
 
+def _is_non_6214_station(
+    scene_xml: Path | str | None = None,
+    station_kind: str | None = None,
+) -> bool:
+    """Return True for 95 cm / 0980 scenes that must not be overwritten by 6214 Probe 4 calib."""
+    tokens = ("95cm", "0980")
+    if station_kind and any(tok in str(station_kind).lower() for tok in tokens):
+        return True
+    if scene_xml is not None and any(tok in str(scene_xml).lower() for tok in tokens):
+        return True
+    return False
+
+
+def _detect_baked_arm_mass_scale(xml_path: Path) -> float:
+    """Read already-baked ``arm_mass_scale`` from sibling ``scene_layout*.json`` if present."""
+    for layout_path in sorted(xml_path.parent.glob("scene_layout*.json")):
+        try:
+            layout = json.loads(layout_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        r2s = layout.get("real2sim_physics")
+        if isinstance(r2s, dict) and r2s.get("arm_mass_scale") is not None:
+            return float(r2s["arm_mass_scale"])
+    return 1.0
+
+
 def load_calibrated_sysid_params(
     calib_path: Path | None = None,
     *,
     robot_only: bool = False,
     controller_mode: str = "mit_phase4",
+    scene_xml: Path | str | None = None,
+    station_kind: str | None = None,
 ) -> SysIdParams:
-    """Build SysIdParams populated with all 5 6214 field calibration probes + Phase-4 MIT SysID."""
+    """Build SysIdParams populated with 6214 field probes + Phase-4 MIT SysID.
+
+    When ``scene_xml`` or ``station_kind`` targets a 95 cm / 0980 scene, 6214 Probe 4
+    camera extrinsics and 77 cm table height overrides are skipped to preserve the
+    station's own geometry and camera calibration.
+    """
     cpath = calib_path or DEFAULT_CALIBRATION
     calib = json.loads(Path(cpath).read_text(encoding="utf-8"))
     s3 = calib.get("s3_params", {})
     fp = calib.get("field_probes_6214", {})
+    skip_6214_station_overrides = _is_non_6214_station(scene_xml, station_kind)
 
-    table_z = fp.get("probe4_handeye_and_table", {}).get("table_z_base_link_m")
+    table_z = (
+        None
+        if skip_6214_station_overrides
+        else fp.get("probe4_handeye_and_table", {}).get("table_z_base_link_m")
+    )
     p2 = fp.get("probe2_table_friction", {})
     table_fric = (float(p2["mu_kinetic"]), 0.008, 0.001) if "mu_kinetic" in p2 else None
     p3 = fp.get("probe3_silicone_pad", {})
@@ -236,22 +283,23 @@ def load_calibrated_sysid_params(
     pad_fric = (float(p3["mu_pad_tank"]), 0.015, 0.002) if "mu_pad_tank" in p3 else None
 
     cam_ext: dict[str, dict[str, Any]] = {}
-    p4h = fp.get("probe4_head_stereo", {}).get("head_left", {})
-    if "pos_m" in p4h and "mj_xyaxes" in p4h:
-        cam_ext["head_cam"] = {
-            "pos": list(p4h["pos_m"]),
-            "xyaxes": list(p4h["mj_xyaxes"]),
-            "fovy": 80.08,  # exact isotropic camL full 1280x720 fovy (fy=428.45, 0% black border)
-        }
-    w_cams = fp.get("probe4_handeye_and_table", {}).get("wrist_cameras", {})
-    for wname in ("L_wrist_cam", "R_wrist_cam"):
-        wc = w_cams.get(wname, {})
-        if "pos_in_pgc_base_m" in wc and "mj_xyaxes" in wc:
-            cam_ext[wname] = {
-                "pos": list(wc["pos_in_pgc_base_m"]),
-                "xyaxes": list(wc["mj_xyaxes"]),
-                "fovy": 62.82,  # exact D405 live CameraInfo fy=392.95 at 640x480
+    if not skip_6214_station_overrides:
+        p4h = fp.get("probe4_head_stereo", {}).get("head_left", {})
+        if "pos_m" in p4h and "mj_xyaxes" in p4h:
+            cam_ext["head_cam"] = {
+                "pos": list(p4h["pos_m"]),
+                "xyaxes": list(p4h["mj_xyaxes"]),
+                "fovy": 80.08,  # exact isotropic camL full 1280x720 fovy (fy=428.45, 0% black border)
             }
+        w_cams = fp.get("probe4_handeye_and_table", {}).get("wrist_cameras", {})
+        for wname in ("L_wrist_cam", "R_wrist_cam"):
+            wc = w_cams.get(wname, {})
+            if "pos_in_pgc_base_m" in wc and "mj_xyaxes" in wc:
+                cam_ext[wname] = {
+                    "pos": list(wc["pos_in_pgc_base_m"]),
+                    "xyaxes": list(wc["mj_xyaxes"]),
+                    "fovy": 62.82,  # exact D405 live CameraInfo fy=392.95 at 640x480
+                }
 
     grip = calib.get("gripper_dynamics", {}).get("nominal_line1_6214", {})
     return SysIdParams(
@@ -272,6 +320,7 @@ def load_calibrated_sysid_params(
         pad_friction=pad_fric,
         camera_extrinsics=cam_ext or None,
         robot_only=robot_only,
+        calib_station=None if skip_6214_station_overrides else "6214",
     )
 
 
@@ -293,12 +342,22 @@ def _euler_xyz_to_quat(rx: float, ry: float, rz: float) -> np.ndarray:
 def build_real2sim_model(
     params: SysIdParams,
     scene_xml: Path | None = None,
+    *,
+    station_kind: str | None = None,
 ) -> SimBindings:
     """Compile MuJoCo scene with optional MIT torque actuators, SysID dynamics, and camera overrides."""
-    xml_path = scene_xml if scene_xml is not None else (DEFAULT_ROBOT_XML if params.robot_only else DEFAULT_SCENE_XML)
+    xml_path = Path(
+        scene_xml if scene_xml is not None else (DEFAULT_ROBOT_XML if params.robot_only else DEFAULT_SCENE_XML)
+    )
     spec = mujoco.MjSpec.from_file(str(xml_path))
     arm_names = {REAL_JOINT_NAMES[i] for i in ARM_IDS}
     arm_name_to_idx7 = {REAL_JOINT_NAMES[i]: (i - 4) % 7 for i in ARM_IDS}
+    baked_mass_scale = _detect_baked_arm_mass_scale(xml_path)
+    applied_mass_scale = baked_mass_scale
+    arm_mass_scaled = abs(baked_mass_scale - 1.0) > 1e-6
+    skip_6214_overrides = (
+        params.calib_station == "6214" and _is_non_6214_station(xml_path, station_kind)
+    )
 
     # 1. Convert the 14 arm <position> actuators into direct torque <motor> actuators when in MIT mode
     is_mit = params.controller_mode in ("mit_phase4", "mit_from_mcap")
@@ -318,12 +377,24 @@ def build_real2sim_model(
                 a.ctrlrange = [-lim, lim]
                 a.forcerange = [-lim, lim]
 
-        # Optional uniform arm link mass scaling (to match real heavier arm+harness+gripper)
-        if abs(params.arm_mass_scale - 1.0) > 1e-6:
+        # Idempotent arm link (and optional distal gripper) mass scaling relative to XML baked scale.
+        rel_mass_scale = float(params.arm_mass_scale) / max(baked_mass_scale, 1e-6)
+        if abs(rel_mass_scale - 1.0) > 1e-6:
             for b in spec.bodies:
-                if b.name.startswith(("L_", "R_")) and b.mass > 0:
-                    b.mass *= float(params.arm_mass_scale)
-                    b.inertia = [float(x * params.arm_mass_scale) for x in b.inertia]
+                if not b.name.startswith(("L_", "R_")):
+                    continue
+                if b.mass > 0:
+                    b.mass *= rel_mass_scale
+                    b.inertia = [float(x * rel_mass_scale) for x in b.inertia]
+                elif params.scale_distal_gripper_mass:
+                    # Distal gripper bodies derive mass/inertia from collision geoms.
+                    for g in b.geoms:
+                        if np.isfinite(g.mass) and g.mass > 0:
+                            g.mass = float(g.mass) * rel_mass_scale
+                        elif np.isnan(g.mass) and np.isfinite(g.density) and g.density > 0:
+                            g.density = float(g.density) * rel_mass_scale
+            applied_mass_scale = float(params.arm_mass_scale)
+            arm_mass_scaled = True
 
         # Optional signed gripper housing mass delta (e.g. Line-2 without silicone pad vs 6214)
         if abs(params.extra_gripper_mass_kg) > 1e-6:
@@ -350,7 +421,7 @@ def build_real2sim_model(
         for g in spec.geoms:
             if g.name == "table_top":
                 g.friction = [float(v) for v in params.table_friction]
-    if params.table_z_m is not None and not params.robot_only:
+    if params.table_z_m is not None and not params.robot_only and not skip_6214_overrides:
         dz_tbl = float(params.table_z_m) - 0.817
         if abs(dz_tbl) > 1e-6:
             table_shift_geoms = (
@@ -392,7 +463,7 @@ def build_real2sim_model(
 
     # 4. Camera FOV / extrinsics overrides (absolute calibrated extrinsics take precedence)
     for c in spec.cameras:
-        if params.camera_extrinsics and c.name in params.camera_extrinsics:
+        if not skip_6214_overrides and params.camera_extrinsics and c.name in params.camera_extrinsics:
             ce = params.camera_extrinsics[c.name]
             if "pos" in ce:
                 c.pos = [float(v) for v in ce["pos"]]
@@ -490,6 +561,25 @@ def build_real2sim_model(
         for s in ("L", "R")
     }
 
+    ft_subtree_geoms: dict[str, set[int]] = {}
+    for side in ("L", "R"):
+        sid = ft_site_id[side]
+        if sid >= 0:
+            root_b = int(model.site_bodyid[sid])
+            sub_bodies: set[int] = set()
+            for bid in range(model.nbody):
+                cur = bid
+                while cur > 0:
+                    if cur == root_b:
+                        sub_bodies.add(bid)
+                        break
+                    cur = int(model.body_parentid[cur])
+            ft_subtree_geoms[side] = {
+                gi for gi in range(model.ngeom) if int(model.geom_bodyid[gi]) in sub_bodies
+            }
+        else:
+            ft_subtree_geoms[side] = set()
+
     bindings = SimBindings(
         model=model,
         data=data,
@@ -509,10 +599,81 @@ def build_real2sim_model(
         ft_torque_adr=ft_torque_adr,
         ft_site_id=ft_site_id,
         tcp_site_id=tcp_site_id,
+        baked_arm_mass_scale=baked_mass_scale,
+        applied_arm_mass_scale=applied_mass_scale,
+        arm_mass_scaled=arm_mass_scaled,
+        ft_subtree_geoms=ft_subtree_geoms,
     )
     if is_mit:
         apply_dynamics_in_place(bindings, params)
     return bindings
+
+
+def apply_arm_mass_scale_in_place(b: SimBindings, target_scale: float) -> float:
+    """Idempotently scale all ``L_*`` / ``R_*`` arm and gripper body masses to ``target_scale``."""
+    target = float(target_scale)
+    rel = target / max(b.applied_arm_mass_scale, 1e-6)
+    if abs(rel - 1.0) <= 1e-6:
+        return b.applied_arm_mass_scale
+    for bid in range(b.model.nbody):
+        bname = mujoco.mj_id2name(b.model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+        if bname.startswith(("L_", "R_")) and b.model.body_mass[bid] > 0.0:
+            b.model.body_mass[bid] *= rel
+            b.model.body_inertia[bid] *= rel
+    mujoco.mj_setConst(b.model, b.data)
+    b.applied_arm_mass_scale = target
+    b.arm_mass_scaled = abs(target - 1.0) > 1e-6
+    return b.applied_arm_mass_scale
+
+
+def read_sim_ft_wrench_gravity_free(
+    b: SimBindings,
+    side: str,
+    *,
+    sensor_rotation: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return dynamic gravity-removed 6-axis external wrench (``F_env_on_tool``) including ``<flexcomp>`` contacts."""
+    m, d = b.model, b.data
+    sid = b.ft_site_id[side]
+    body = int(m.site_bodyid[sid])
+    rotation = d.site_xmat[sid].reshape(3, 3)
+    p_ft = d.site_xpos[sid]
+
+    f_raw = d.sensordata[b.ft_force_adr[side] : b.ft_force_adr[side] + 3]
+    t_raw = d.sensordata[b.ft_torque_adr[side] : b.ft_torque_adr[side] + 3]
+    support = -m.body_subtreemass[body] * m.opt.gravity
+    moment = np.cross(d.subtree_com[body] - p_ft, support)
+
+    f_flex_w = np.zeros(3, dtype=np.float64)
+    t_flex_w = np.zeros(3, dtype=np.float64)
+    sub_geoms = b.ft_subtree_geoms.get(side)
+    if sub_geoms and int(d.ncon) > 0:
+        cf = np.zeros(6, dtype=np.float64)
+        for ci in range(int(d.ncon)):
+            con = d.contact[ci]
+            if con.flex[0] < 0 and con.flex[1] < 0:
+                continue
+            g1, g2 = int(con.geom1), int(con.geom2)
+            in1 = g1 in sub_geoms
+            in2 = g2 in sub_geoms
+            if in1 == in2:
+                continue
+            mujoco.mj_contactForce(m, d, ci, cf)
+            frame = con.frame.reshape(3, 3)
+            f_1on2_w = frame.T @ cf[:3]
+            t_1on2_w = frame.T @ cf[3:6]
+            f_on_tool = f_1on2_w if in2 else -f_1on2_w
+            t_on_tool = t_1on2_w if in2 else -t_1on2_w
+            f_flex_w += f_on_tool
+            t_flex_w += t_on_tool + np.cross(con.pos - p_ft, f_on_tool)
+
+    f_ext_site = rotation.T @ (support + f_flex_w) - f_raw
+    t_ext_site = rotation.T @ (moment + t_flex_w) - t_raw
+    if sensor_rotation is not None:
+        mount = np.asarray(sensor_rotation, dtype=np.float64).reshape(3, 3)
+        f_ext_site = mount @ f_ext_site
+        t_ext_site = mount @ t_ext_site
+    return np.concatenate([f_ext_site, t_ext_site])
 
 
 def apply_dynamics_in_place(b: SimBindings, params: SysIdParams) -> None:
@@ -560,7 +721,13 @@ def compute_mit_torque(
 class StationMIT:
     """Run the 250 Hz command latch and transport delay on the 500 Hz physics clock."""
 
-    def __init__(self, scene: Path, calibration: Path | None = None) -> None:
+    def __init__(
+        self,
+        scene: Path,
+        calibration: Path | None = None,
+        *,
+        station_kind: str | None = None,
+    ) -> None:
         self.path = Path(calibration or DEFAULT_CALIBRATION)
         ft = json.loads(FT_CALIBRATION.read_text())
         self.sensor_rotation = np.array(
@@ -574,12 +741,16 @@ class StationMIT:
                 raise ValueError(f"Expected 14 positive finite MIT gains, got {gains}")
         # The station XML owns table height and the spawn sampler owns the tank pose.
         self.params = replace(
-            load_calibrated_sysid_params(self.path),
+            load_calibrated_sysid_params(
+                self.path, scene_xml=scene, station_kind=station_kind
+            ),
             table_z_m=None,
             tank_xy_yaw=None,
             use_mcap_tau_ff=True,
         )
-        self.b = build_real2sim_model(self.params, scene)
+        self.b = build_real2sim_model(
+            self.params, scene, station_kind=station_kind
+        )
         self.dt = self.b.model.opt.timestep
         if not np.isclose(self.dt, 0.002):
             raise ValueError(f"Expected 500 Hz physics, got dt={self.dt}")

@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import json
 import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
-import xml.etree.ElementTree as ET
 
-import cv2
 import h5py
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mujoco
@@ -24,11 +24,11 @@ from feibian.tank_deflash.real2sim.mcap_loader import (
     DEFAULT_STEREO_CALIB_PATH,
     RealEpisode,
     StereoLeftUndistorter,
-    decode_h264_rgb,
     load_real_episode,
 )
 from feibian.tank_deflash.real2sim.mit_controller import (
     DEFAULT_SCENE_XML,
+    FT_CALIBRATION,
     PHASE4_ARM_KD,
     PHASE4_ARM_KP,
     PHASE4_ARM_TORQUE_LIMIT,
@@ -37,16 +37,20 @@ from feibian.tank_deflash.real2sim.mit_controller import (
     apply_dynamics_in_place,
     build_real2sim_model,
     map_real_grip_to_finger_q,
+    read_sim_ft_wrench_gravity_free,
 )
 from feibian.tank_deflash.real2sim.replay_align import (
     ARTIFACT_DIR,
     DEFAULT_MCAP_DIR,
     DEFAULT_OUT_DIR,
 )
-from feibian.tank_deflash.real2sim.run_contact_and_visual_check import build_rigid_tank_scene_xml
+from feibian.tank_deflash.real2sim.run_sysid import (
+    build_mass_compensated_rigid_tank_xml,
+)
 from feibian.tank_deflash.real2sim.vla_contract import (
     CameraDelayBuffer,
     VlaContractSpec,
+    compensate_real_ft_gravity,
     export_real_mcap_to_vla_h5,
     sanitize_and_clip_action,
 )
@@ -63,8 +67,8 @@ def lowpass_1pole(x: np.ndarray, dt: float, cutoff_hz: float = 12.0) -> np.ndarr
 
 
 def set_tank_pose_in_xml(src_xml: Path, dst_xml: Path, tank_x: float, tank_y: float = 0.0, tank_z: float = 0.817) -> Path:
-    """Build rigid-tank XML with tank shifted to real (tank_x, tank_y, tank_z) while robot stays at base_x=0."""
-    build_rigid_tank_scene_xml(src_xml, dst_xml)
+    """Build rigid-tank XML (with 2.9 kg flexcomp mass compensated -> 9.1 kg gross) shifted to real tank pose."""
+    build_mass_compensated_rigid_tank_xml(src_xml, dst_xml)
     tree = ET.parse(dst_xml)
     root = tree.getroot()
     dx = tank_x - 0.94
@@ -84,6 +88,32 @@ def set_tank_pose_in_xml(src_xml: Path, dst_xml: Path, tank_x: float, tank_y: fl
                     b.remove(fj)
     tree.write(dst_xml, encoding="utf-8")
     return dst_xml
+
+
+def _load_ft_sensor_rotations(
+    ft_gravity_calib_path: Path | None = FT_CALIBRATION,
+) -> tuple[dict[str, Any] | None, dict[str, np.ndarray]]:
+    """Load Probe-1 F/T calibration dict and per-side ``R_sensor_from_mjsite`` matrices if present."""
+    if ft_gravity_calib_path is None or not Path(ft_gravity_calib_path).is_file():
+        return None, {}
+    ft_calib = json.loads(Path(ft_gravity_calib_path).read_text(encoding="utf-8"))
+    rots = {
+        s: np.asarray(ft_calib[s]["R_sensor_from_mjsite"], dtype=np.float64)
+        for s in ("L", "R")
+        if s in ft_calib and "R_sensor_from_mjsite" in ft_calib[s]
+    }
+    return ft_calib, rots
+
+
+def sample_sim_ft_dynamic(
+    b: SimBindings,
+    sensor_rotations: dict[str, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read dynamically gravity-compensated 6-axis sim F/T wrenches for L and R (``F_env_on_tool``)."""
+    rots = sensor_rotations or {}
+    ft_l = read_sim_ft_wrench_gravity_free(b, "L", sensor_rotation=rots.get("L"))
+    ft_r = read_sim_ft_wrench_gravity_free(b, "R", sensor_rotation=rots.get("R"))
+    return ft_l, ft_r
 
 
 def replay_contact_clean(
@@ -165,23 +195,24 @@ def replay_contact_clean(
 
         sim_q[i_ev] = data.qpos[arm_qadr]
         sim_tau[i_ev] = data.ctrl[arm_act]
-        sim_ft_l[i_ev] = data.sensordata[b.ft_force_adr["L"] : b.ft_force_adr["L"] + 3]
-        sim_ft_r[i_ev] = data.sensordata[b.ft_force_adr["R"] : b.ft_force_adr["R"] + 3]
+        sim_ft_l[i_ev] = read_sim_ft_wrench_gravity_free(b, "L")[:3]
+        sim_ft_r[i_ev] = read_sim_ft_wrench_gravity_free(b, "R")[:3]
 
     # Causal 10 Hz F/T bandwidth filter (eliminates single-step rigid impulse spikes)
     dt_ev = float(np.median(np.diff(eval_t))) if n_eval > 1 else 0.02
     sim_ft_l_f = lowpass_1pole(sim_ft_l, dt_ev, cutoff_hz=10.0)
     sim_ft_r_f = lowpass_1pole(sim_ft_r, dt_ev, cutoff_hz=10.0)
 
+    ft_calib, _ = _load_ft_sensor_rotations()
     real_ft_net, sim_ft_net = {}, {}
     for side, sft in (("L", sim_ft_l_f), ("R", sim_ft_r_f)):
-        rt, rw = ep.ft_t[side], ep.ft_wrench[side][:, :3]
-        rwi = np.column_stack([np.interp(eval_t, rt, rw[:, k]) for k in range(3)])
-        tm = (eval_t - eval_t[0]) <= 0.5
-        if np.sum(tm) < 5:
-            tm[: min(10, n_eval)] = True
-        real_ft_net[side] = np.linalg.norm(rwi - np.mean(rwi[tm], axis=0), axis=1)
-        sim_ft_net[side] = np.linalg.norm(sft - np.mean(sft[tm], axis=0), axis=1)
+        rt, rw = ep.ft_t[side], ep.ft_wrench[side]
+        rwi6 = np.column_stack([np.interp(eval_t, rt, rw[:, k]) for k in range(6)])
+        r_net6, _ = compensate_real_ft_gravity(
+            eval_t, ep.state_q, rwi6, side, ft_calib, tare_window_s=0.5, apply_residual_tare=True
+        )
+        real_ft_net[side] = np.linalg.norm(r_net6[:, :3], axis=1)
+        sim_ft_net[side] = np.linalg.norm(sft, axis=1)
 
     q_err = np.abs(sim_q - eval_q_real)
     # Free-space frames: real F/T < 6 N on both hands AND sim F/T < 6 N
@@ -280,11 +311,8 @@ def verify_stage2_sim_vs_real_parity(
     kd_14 = np.asarray(spec.mit_kd_14, dtype=np.float64)
     prev_q_cmd = q0[list(ARM_IDS)].copy()
 
-    # Collect initial F/T tare from t=0
-    ft_tare = {
-        s: b.data.sensordata[b.ft_force_adr[s] : b.ft_force_adr[s] + 6].copy()
-        for s in ("L", "R")
-    }
+    # Dynamic pose-dependent gravity compensation (plus R_sensor_from_mjsite when calibrated)
+    _, sensor_rotations = _load_ft_sensor_rotations()
     try:
         for k_step in range(n_sim_steps):
             t_now = k_step * dt_pol
@@ -300,14 +328,7 @@ def verify_stage2_sim_vs_real_parity(
             tau_arm = b.data.ctrl[b.arm_act_id]
             gl_norm = (b.data.qpos[b.finger_qadr["L"][0]] - b.finger_closed) / (b.finger_open - b.finger_closed)
             gr_norm = (b.data.qpos[b.finger_qadr["R"][0]] - b.finger_closed) / (b.finger_open - b.finger_closed)
-            ft_l = np.concatenate([
-                b.data.sensordata[b.ft_force_adr["L"] : b.ft_force_adr["L"] + 3],
-                b.data.sensordata[b.ft_torque_adr["L"] : b.ft_torque_adr["L"] + 3],
-            ]) - ft_tare["L"]
-            ft_r = np.concatenate([
-                b.data.sensordata[b.ft_force_adr["R"] : b.ft_force_adr["R"] + 3],
-                b.data.sensordata[b.ft_torque_adr["R"] : b.ft_torque_adr["R"] + 3],
-            ]) - ft_tare["R"]
+            ft_l, ft_r = sample_sim_ft_dynamic(b, sensor_rotations)
             sim_states[k_step] = np.concatenate([q_arm, dq_arm, tau_arm, [gl_norm, gr_norm], ft_l, ft_r]).astype(np.float32)
 
             # Sample real command as policy stand-in, run through identical SafetyEnvelope
@@ -426,7 +447,7 @@ def main() -> None:
     best_tx = best_row["tank_x"]
     print(f"\nSelected best tank_x = {best_tx:.2f} m (vs XML default 0.94 m); evaluating BLIND on ep001 & ep002...")
 
-    best_xml = set_tank_pose_in_xml(DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / f"rigid_tank_best.xml", tank_x=best_tx)
+    best_xml = set_tank_pose_in_xml(DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / "rigid_tank_best.xml", tank_x=best_tx)
     p_best = SysIdParams(
         controller_mode="mit_phase4",
         armature_7=tuple(s3["armature_7"]),

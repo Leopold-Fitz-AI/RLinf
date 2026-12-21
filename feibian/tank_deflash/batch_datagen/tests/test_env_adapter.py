@@ -167,10 +167,13 @@ def test_public_contract_and_post_reset_dr_idempotency(
     serr_gid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, "L_jaw1_serrated_pad_col")
     assert env.model.geom_friction[serr_gid, 0] >= 1.5
 
-    # Verify calibrated camera FOVs (0980 head stereo 90.06 deg, D405 wrist 62.82 deg)
+    # Verify station-isolated calibrated camera FOVs (0980 90.06 deg on 95cm, 6214 80.08 deg on 77cm)
     head_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
     lw_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "L_wrist_cam")
-    assert 88.0 <= float(env.model.cam_fovy[head_cid]) <= 92.0
+    if env.station_spec.kind == StationKind.FRONT_95CM:
+        assert 89.5 <= float(env.model.cam_fovy[head_cid]) <= 90.6
+    else:
+        assert 79.5 <= float(env.model.cam_fovy[head_cid]) <= 80.6
     assert 60.0 <= float(env.model.cam_fovy[lw_cid]) <= 65.0
 
     # Verify arm_mass_scale idempotency across repeated reset_episode() calls
@@ -186,14 +189,14 @@ def test_public_contract_and_post_reset_dr_idempotency(
         table_friction=0.1393,
         pad_friction=0.4706,
         pad_solref_time=0.018,
-        sticky_force_scale=1.0,
+        sticky_force_scale=0.90,
     )
     env.reset_episode(spec2)
     assert np.allclose(env.model.body_mass, masses_1, rtol=0.0, atol=1e-12)
     assert np.allclose(env.model.body_inertia, inertias_1, rtol=0.0, atol=1e-12)
     assert env.model.geom_friction[table_gid, 0] == pytest.approx(0.1393, abs=1e-6)
-    sticky_force_100 = env.task.eq_break_force[sticky_eqs[0]]
-    assert sticky_force_118 == pytest.approx(sticky_force_100 * 1.18, rel=1e-4)
+    sticky_force_090 = env.task.eq_break_force[sticky_eqs[0]]
+    assert (sticky_force_118 / 1.18) == pytest.approx(sticky_force_090 / 0.90, rel=1e-4)
 
 
 def test_zero_gravity_sag_torques_gripper_delay_and_telemetry(
@@ -225,6 +228,8 @@ def test_zero_gravity_sag_torques_gripper_delay_and_telemetry(
         "grip_cmd_2",
         "ft_ext_L_6",
         "ft_ext_R_6",
+        "ft_sensor_L_6",
+        "ft_sensor_R_6",
         "eq_active",
         "phase_id",
     }
@@ -245,6 +250,8 @@ def test_zero_gravity_sag_torques_gripper_delay_and_telemetry(
     assert step_out["grip_cmd_2"].shape == (2,)
     assert step_out["ft_ext_L_6"].shape == (6,)
     assert step_out["ft_ext_R_6"].shape == (6,)
+    assert step_out["ft_sensor_L_6"].shape == (6,)
+    assert step_out["ft_sensor_R_6"].shape == (6,)
     assert np.all(np.isfinite(step_out["tau_arm_14"]))
 
     # Zero gravity sag (< 2 mm)
@@ -764,20 +771,23 @@ def test_upright_ergo_seed_clearance_branch_and_untuck() -> None:
 
 
 def test_mirror_symmetric_human_forehand_outward_c2b_orientation() -> None:
-    """Verify C2b ``+X_pgc`` points outward-forward into open air on BOTH L and R arms in MuJoCo."""
+    """Verify C2b ``+X_pgc`` points outward-forward into open air on BOTH L and R arms on FRONT_95CM."""
     env = CalibratedDeflashEnv(
-        station=StationKind.LATEST_MOBILE,
+        station=StationKind.FRONT_95CM,
         control_mode=ControlMode.MIT_PHASE4,
     )
     try:
         spec = _make_spec(
-            StationKind.LATEST_MOBILE,
+            StationKind.FRONT_95CM,
             ControlMode.MIT_PHASE4,
             tank_x=0.90,
-            tank_y=-0.44,
+            tank_y=-0.24,
             tank_yaw_rad=0.0,
         )
         env.reset_episode(spec)
+        # Verify FRONT_95CM actually contains the C2b wrist camera bracket collision geoms
+        for cname in ("L_base_cam_bracket_col", "R_base_cam_bracket_col"):
+            assert mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_GEOM, cname) >= 0
         ik = GuardedDiffIK(env)
         base_pos, u_fwd, u_left, u_up = env.get_base_frame()
         th = float(env.station_spec.table_height_m)
@@ -815,8 +825,8 @@ def test_mirror_symmetric_human_forehand_outward_c2b_orientation() -> None:
             assert float(np.dot(r_clamp_legacy[:, 1], u_up)) > 0.9
 
             # Verify actual MuJoCo L_pgc_base_link / R_pgc_base_link +X_pgc camera axis after IK
-            p_tgt = base_pos + 0.56 * u_fwd + (0.20 if arm == "L" else -0.20) * u_left
-            p_tgt[2] = th + 0.30
+            p_tgt = base_pos + 0.56 * u_fwd + (0.26 if arm == "L" else -0.26) * u_left
+            p_tgt[2] = th + 0.40
             res = ik.solve_arm_ik(
                 arm,
                 p_tgt,
@@ -976,3 +986,625 @@ def test_raycast_tank_collision_hull_and_two_stage_feasibility() -> None:
         assert ok_oob is False
     finally:
         env.close()
+
+
+def test_real_sensor_ft_sign_rotation_and_tape_recording() -> None:
+    """Verify ``read_real_sensor_ft_wrench`` applies ``-R_sensor_from_mjsite`` & matches real 6214 / wrist_sensors."""
+    from feibian.tank_deflash.batch_datagen.tape import build_tape_from_rollout
+
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM,
+        control_mode=ControlMode.POSITION_FF,
+    )
+    try:
+        spec = _make_spec(StationKind.FRONT_95CM, ControlMode.POSITION_FF)
+        env.reset_episode(spec)
+        q_l = env.get_arm_qpos("L")
+        q_r = env.get_arm_qpos("R")
+        env.command_arm("L", q_l)
+        env.command_arm("R", q_r)
+
+        f_up_world = np.array([0.0, 0.0, 10.0], dtype=np.float64)
+        for s in ("L", "R"):
+            ft_sid = env.ft_site_id[s]
+            ee_body = int(env.model.site_bodyid[ft_sid])
+            r_s_from_mj = env._ft_R_sensor_from_mjsite[s]
+            # Apply +10 N upward world force at gripper CoM (also generates non-zero torque about ft_site)
+            env.data.xfrc_applied[ee_body, :3] = f_up_world
+            env.data.xfrc_applied[ee_body, 3:6] = np.array([0.4, -0.3, 0.2], dtype=np.float64)
+            mujoco.mj_forward(env.model, env.data)
+
+            w_can = env.read_canonical_ft_wrench(s)
+            w_real = env.read_real_sensor_ft_wrench(s)
+            expected = np.concatenate([-(r_s_from_mj @ w_can[:3]), -(r_s_from_mj @ w_can[3:6])])
+            np.testing.assert_allclose(w_real, expected, atol=1e-10)
+
+            # Verify exact sign & frame parity with real 6214 / wrist_sensors(): +10 N along sensor up-axis
+            r_ft = env.data.site_xmat[ft_sid].reshape(3, 3)
+            u_up_sensor = r_s_from_mj @ (r_ft.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64))
+            assert float(np.dot(w_real[:3], u_up_sensor)) == pytest.approx(10.0, abs=1e-3)
+
+            # Cross-check against MuJoCo <force> sensor convention used by wrist_sensors() after static settle
+            for _ in range(45):
+                env.data.xfrc_applied[ee_body, :3] = f_up_world
+                env.data.xfrc_applied[ee_body, 3:6] = np.array([0.4, -0.3, 0.2], dtype=np.float64)
+                env.step_control(n_substeps=10, phase=SkillPhase.IDLE)
+            mujoco.mj_forward(env.model, env.data)
+            fa = env.task.ft_force_adr[s]
+            r_ft_now = env.data.site_xmat[ft_sid].reshape(3, 3)
+            support = -env.ee_mass[s] * env.model.opt.gravity
+            f_wrist_sensors_equiv = r_s_from_mj @ (
+                r_ft_now.T @ support - env.data.sensordata[fa : fa + 3]
+            )
+            w_real_after = env.read_real_sensor_ft_wrench(s)
+            np.testing.assert_allclose(w_real_after[:3], f_wrist_sensors_equiv, atol=0.25)
+
+            env.data.xfrc_applied[ee_body, :] = 0.0
+
+        # Verify step_control emits BOTH untouched ft_ext_* (canonical) and ft_sensor_* (real sensor),
+        # and build_tape_from_rollout records ft_sensor_* into tape.ft_ext_L / tape.ft_ext_R.
+        ee_l = int(env.model.site_bodyid[env.ft_site_id["L"]])
+        ee_r = int(env.model.site_bodyid[env.ft_site_id["R"]])
+        env.data.xfrc_applied[ee_l, :3] = f_up_world
+        env.data.xfrc_applied[ee_r, :3] = f_up_world
+        steps = [env.step_control(n_substeps=10, phase=SkillPhase.IDLE) for _ in range(3)]
+        env.data.xfrc_applied[ee_l, :] = 0.0
+        env.data.xfrc_applied[ee_r, :] = 0.0
+
+        for st in steps:
+            np.testing.assert_allclose(
+                st["ft_sensor_L_6"],
+                env.canonical_to_real_sensor_ft("L", st["ft_ext_L_6"]),
+                atol=1e-10,
+            )
+            np.testing.assert_allclose(
+                st["ft_sensor_R_6"],
+                env.canonical_to_real_sensor_ft("R", st["ft_ext_R_6"]),
+                atol=1e-10,
+            )
+        tape = build_tape_from_rollout({"spec": spec, "steps": steps}, env)
+        np.testing.assert_allclose(tape.ft_ext_L[0], steps[0]["ft_sensor_L_6"], atol=1e-5)
+        np.testing.assert_allclose(tape.ft_ext_R[0], steps[0]["ft_sensor_R_6"], atol=1e-5)
+        assert tape.metrics.get("ft_tape_frame") == "real_sensor_env_on_tool"
+    finally:
+        env.close()
+
+
+def test_station_isolated_calibration_packs_and_head_cam_fov() -> None:
+    """Verify FRONT_77CM/LATEST_MOBILE keep 6214 ~80.08 deg FOV while FRONT_95CM keeps 0980 ~90.06 deg."""
+    from feibian.tank_deflash.batch_datagen.config import load_calibration_bundle
+
+    b_77 = load_calibration_bundle(station=StationKind.FRONT_77CM)
+    b_95 = load_calibration_bundle(station=StationKind.FRONT_95CM)
+    assert b_77["calib_pack"] == "6214_77cm"
+    assert b_95["calib_pack"] == "0980_95cm_c2b"
+    assert "stereo_params_6214" not in b_77
+    assert "stereo_params_6214" not in b_95
+    assert b_77["real2sim"]["head_cam_opt"]["fovy"] == pytest.approx(80.08, abs=0.05)
+    assert b_95["real2sim"]["head_cam_opt"]["fovy"] == pytest.approx(90.06, abs=0.05)
+
+    for station, expected_head_fovy in (
+        (StationKind.FRONT_77CM, 80.08),
+        (StationKind.LATEST_MOBILE, 80.08),
+        (StationKind.FRONT_95CM, 90.06),
+    ):
+        env = CalibratedDeflashEnv(station=station, control_mode=ControlMode.MIT_PHASE4)
+        try:
+            head_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
+            lw_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "L_wrist_cam")
+            rw_cid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, "R_wrist_cam")
+            assert float(env.model.cam_fovy[head_cid]) == pytest.approx(expected_head_fovy, abs=0.2)
+            assert float(env.model.cam_fovy[lw_cid]) == pytest.approx(62.82, abs=0.2)
+            assert float(env.model.cam_fovy[rw_cid]) == pytest.approx(62.82, abs=0.2)
+        finally:
+            env.close()
+
+
+def test_reset_episode_station_mode_guard_sticky_seams_and_controller_sync() -> None:
+    """Verify station mismatch raises ValueError, mode updates cleanly, sticky seams seed by spec.seed."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        # Station mismatch must raise ValueError instead of silently ignoring
+        bad_spec = _make_spec(StationKind.FRONT_77CM, ControlMode.MIT_PHASE4)
+        with pytest.raises(ValueError, match="station"):
+            env.reset_episode(bad_spec)
+
+        # Control mode change inside reset_episode must update env.control_mode & reconfigure actuators
+        pos_spec = _make_spec(StationKind.FRONT_95CM, ControlMode.POSITION_FF, seed=101)
+        info_pos = env.reset_episode(pos_spec)
+        assert env.control_mode == ControlMode.POSITION_FF
+        assert info_pos["control_mode"] == ControlMode.POSITION_FF.value
+        assert env.model.actuator_gainprm[env.arm_act_idx["L"][0], 0] == pytest.approx(260.0)
+
+        mit_spec = _make_spec(StationKind.FRONT_95CM, ControlMode.MIT_PHASE4, seed=101)
+        info_mit = env.reset_episode(mit_spec)
+        assert env.control_mode == ControlMode.MIT_PHASE4
+        assert info_mit["control_mode"] == ControlMode.MIT_PHASE4.value
+        assert env.model.actuator_gainprm[env.arm_act_idx["L"][0], 0] == pytest.approx(1.0)
+
+        # Deterministic seeded sticky seams when DR active (sticky_force_scale != 1.0):
+        # same seed repeats identically, distinct seeds diversify; nominal scale == 1.0 stays nominal.
+        sticky_by_seed: dict[int, frozenset[int]] = {}
+        for sd in (101, 202, 303, 404):
+            env.reset_episode(
+                _make_spec(
+                    StationKind.FRONT_95CM,
+                    ControlMode.MIT_PHASE4,
+                    seed=sd,
+                    sticky_force_scale=1.08,
+                )
+            )
+            sticky_by_seed[sd] = frozenset(env.task._sticky_seam_eqs)
+            assert len(sticky_by_seed[sd]) >= 2
+        assert len(set(sticky_by_seed.values())) >= 2, (
+            f"Expected seeded sticky seams to vary across seeds, got {sticky_by_seed}"
+        )
+        env.reset_episode(
+            _make_spec(
+                StationKind.FRONT_95CM,
+                ControlMode.MIT_PHASE4,
+                seed=101,
+                sticky_force_scale=1.08,
+            )
+        )
+        assert frozenset(env.task._sticky_seam_eqs) == sticky_by_seed[101]
+
+        # Nominal sticky_force_scale == 1.0 preserves representative nominal sticky spots
+        env.reset_episode(
+            _make_spec(
+                StationKind.FRONT_95CM,
+                ControlMode.MIT_PHASE4,
+                seed=101,
+                sticky_force_scale=1.0,
+            )
+        )
+        nominal_101 = frozenset(env.task._sticky_seam_eqs)
+        env.reset_episode(
+            _make_spec(
+                StationKind.FRONT_95CM,
+                ControlMode.MIT_PHASE4,
+                seed=202,
+                sticky_force_scale=1.0,
+            )
+        )
+        assert frozenset(env.task._sticky_seam_eqs) == nominal_101
+
+        # sync_controllers_to_current_state resyncs queues, prev cmd, and gripper filters to live qpos
+        q_perturbed = env.get_arm_qpos("L") + np.array([0.08, -0.05, 0.0, 0.04, 0.0, 0.0, 0.0])
+        env.command_arm("L", q_perturbed)
+        env.command_gripper("L", 0.0)
+        env.step_control(n_substeps=10, phase=SkillPhase.APPROACH)
+        env.data.qpos[env.arm_qpos_idx["L"]] = env.home_q["L"]
+        env.data.qpos[env.task.finger_qadr["L"]] = env.task.finger_open
+        mujoco.mj_forward(env.model, env.data)
+        env.sync_controllers_to_current_state()
+        np.testing.assert_allclose(env._q_cmd["L"], env.home_q["L"], atol=1e-10)
+        np.testing.assert_allclose(env._q_cmd_prev_step["L"], env.home_q["L"], atol=1e-10)
+        assert env._mit_buf_ptr["L"] == 0
+        if env._mit_delay_steps > 0:
+            np.testing.assert_allclose(env._mit_q_buf["L"][0], env.home_q["L"], atol=1e-10)
+        assert env._grip_filters["L"]._pos_m == pytest.approx(
+            env.mit_params.gripper_stroke_m, abs=1e-4
+        )
+    finally:
+        env.close()
+
+
+def test_snapshot_restore_task_metrics_and_live_soft_top_front_edge() -> None:
+    """Verify snapshot/restore isolates ALL task.metrics fields and live front-edge/soft_top checks work."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM,
+        control_mode=ControlMode.POSITION_FF,
+    )
+    try:
+        spec = _make_spec(StationKind.FRONT_95CM, ControlMode.POSITION_FF)
+        env.reset_episode(spec)
+
+        # (1) Snapshot/restore must isolate ALL task.metrics fields
+        snap = env.snapshot_state()
+        assert env.task.metrics.safety_stop is False
+        assert env.task.metrics.soft_top_hits == 0
+        assert env.task.metrics.front_edge_pressed_neg_y is False
+
+        env.task.metrics.safety_stop = True
+        env.task.metrics.soft_top_hits = 11
+        env.task.metrics.front_edge_pressed_neg_y = True
+        env.task._front_edge_pressed["neg_y"] = True
+        env.task.metrics.first_failures_s["tilt"] = 1.23
+        env.task.metrics.camera_flash_peak_n["L_base_cam_bracket_col"] = 14.5
+
+        env.restore_state(snap)
+        assert env.task.metrics.safety_stop is False
+        assert env.task.metrics.soft_top_hits == 0
+        assert env.task.metrics.front_edge_pressed_neg_y is False
+        assert env.task._front_edge_pressed["neg_y"] is False
+        assert env.task.metrics.first_failures_s == {}
+        assert env.task.metrics.camera_flash_peak_n == {}
+
+        # (2) Live front-edge press check: legitimate press <= 50 N sets front_edge_pressed with 0 soft_top_hits;
+        #     excessive press > 50 N or unbraced top press fires soft_top_hits > 0.
+        ik = GuardedDiffIK(env)
+        frenet_l = env.get_crack_tip_frenet("neg_y", from_end="neg_x")
+        bt = env.get_brace_target("neg_y", frenet_l["pos_3"])
+        p_press = bt["pos_3"]
+        n_press = np.asarray(bt["normal_3"], dtype=np.float64)
+        _, u_fwd, _, _ = env.get_base_frame()
+        r_press = pad_brace_orientation(n_press, "L", robot_fwd=u_fwd)
+        dz = 0.025
+        q_press = ik.solve_arm_ik(
+            "L",
+            p_press + np.array([0.0, 0.0, dz]),
+            r_press,
+            site_kind="pad",
+            q_init=ik.ergo_seed["L"],
+            max_iters=60,
+            check_clearance=False,
+            allow_tank_contact=True,
+        ).q
+        env.data.qpos[env.arm_qpos_idx["L"]] = q_press
+        env.data.qvel[:] = 0.0
+        mujoco.mj_forward(env.model, env.data)
+        env.command_arm("L", q_press)
+        env.command_gripper("L", 0.0)
+        env.command_arm("R", env.get_arm_qpos("R"))
+        env._reset_peak_trackers()
+        env.set_active_front_press("L", "neg_y")
+        for _ in range(45):
+            fn = float(np.linalg.norm(env.read_canonical_ft_wrench("L")[:3]))
+            if fn < 30.0:
+                dz -= 0.0018
+            elif fn > 36.0:
+                dz += 0.0012
+            q_press = ik.solve_arm_ik(
+                "L",
+                p_press + np.array([0.0, 0.0, dz]),
+                r_press,
+                site_kind="pad",
+                q_init=q_press,
+                max_iters=20,
+                check_clearance=False,
+                allow_tank_contact=True,
+            ).q
+            env.command_arm("L", q_press)
+            env.step_control(n_substeps=10, phase=SkillPhase.BRACE_PRESS)
+
+        assert env.task.metrics.front_edge_pressed_neg_y is True
+        assert env.task.metrics.soft_top_hits == 0
+
+        # Push down excessively (> 50 N) while active_front_press is set -> soft_top_hits must fire!
+        for _ in range(25):
+            dz -= 0.0025
+            q_press = ik.solve_arm_ik(
+                "L",
+                p_press + np.array([0.0, 0.0, dz]),
+                r_press,
+                site_kind="pad",
+                q_init=q_press,
+                max_iters=20,
+                check_clearance=False,
+                allow_tank_contact=True,
+            ).q
+            env.command_arm("L", q_press)
+            env.step_control(n_substeps=10, phase=SkillPhase.BRACE_PRESS)
+        assert env.task.metrics.soft_top_hits > 0
+    finally:
+        env.close()
+
+
+def test_derive_policy_steps_causality_and_binary_gripper() -> None:
+    """Verify zero 20 ms backward causal leak and crisp binary gripper commands in derive_policy_steps."""
+    import json
+
+    from feibian.tank_deflash.batch_datagen.tape import (
+        CompactPhysicsTape,
+        derive_policy_steps,
+    )
+
+    spec = _make_spec(StationKind.FRONT_95CM, ControlMode.MIT_PHASE4)
+    n = 8
+    dt = 0.02
+    init_q = np.full(14, 0.10, dtype=np.float64)
+    init_qd = np.zeros(14, dtype=np.float64)
+    q_cmd = np.stack([np.full(14, 0.20 + 0.10 * i, dtype=np.float32) for i in range(n)], axis=0)
+    # Post-step state at step i reflects command q_cmd[i] having just executed (t_i -> t_{i+1})
+    q_arm = q_cmd.copy()
+    # Odd-tick binary gripper switch at i=3 (1.0 -> 0.0)
+    grip_cmd = np.array(
+        [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+        dtype=np.float32,
+    )
+    tape = CompactPhysicsTape(
+        sim_time=np.arange(1, n + 1, dtype=np.float64) * dt,
+        qpos=q_arm.copy(),
+        qvel=np.zeros((n, 14), dtype=np.float32),
+        q_arm=q_arm,
+        qd_arm=np.zeros((n, 14), dtype=np.float32),
+        tau_arm=np.ones((n, 14), dtype=np.float32) * 3.0,
+        q_cmd=q_cmd,
+        grip_state=grip_cmd.copy(),
+        grip_cmd=grip_cmd,
+        ft_ext_L=np.zeros((n, 6), dtype=np.float32),
+        ft_ext_R=np.zeros((n, 6), dtype=np.float32),
+        eq_active=np.ones((n, 4), dtype=np.uint8),
+        phase_id=np.full(n, int(SkillPhase.SEAM_PEEL), dtype=np.uint8),
+        init_qpos=init_q,
+        init_qvel=init_qd,
+        init_eq_active=np.ones(4, dtype=np.uint8),
+        spec_json=json.dumps(spec.to_dict()),
+        metrics_json=json.dumps({}),
+    )
+
+    derived = derive_policy_steps(tape, policy_hz=25.0)
+    assert derived["state_56"].shape == (4, 56)
+    assert derived["state_28"].shape == (4, 28)
+    assert derived["action_16"].shape == (4, 16)
+    np.testing.assert_allclose(derived["sim_time"], np.array([0.0, 0.04, 0.08, 0.12]), atol=1e-9)
+
+    # k=0 (t=0.00): pre-action state is init_q (0.10), causal action is q_cmd[1] (0.30)
+    np.testing.assert_allclose(derived["state_56"][0, 0:14], init_q.astype(np.float32), atol=1e-6)
+    np.testing.assert_allclose(derived["action_16"][0, 0:14], q_cmd[1], atol=1e-6)
+
+    # k=1 (i=2, t=0.04): pre-action state is tape[1] (0.30), causal action is q_cmd[3] (0.50)
+    np.testing.assert_allclose(derived["state_56"][1, 0:14], q_arm[1], atol=1e-6)
+    np.testing.assert_allclose(derived["action_16"][1, 0:14], q_cmd[3], atol=1e-6)
+    # Gripper flipped at i=3 (odd tick): action must be crisp 0.0, NEVER 0.5!
+    np.testing.assert_allclose(derived["action_16"][1, 14:16], np.array([0.0, 1.0], dtype=np.float32))
+    # k=2 (i=4, t=0.08): gripper R flipped at i=5 -> crisp [0.0, 0.0]
+    np.testing.assert_allclose(derived["action_16"][2, 14:16], np.array([0.0, 0.0], dtype=np.float32))
+    assert set(np.unique(derived["action_16"][:, 14:16]).tolist()).issubset({0.0, 1.0})
+
+
+def test_wrist_j4_j6_torque_gate_and_orchestrator_safety_envelope(tmp_path) -> None:
+    """Verify j4..j6 actuator torque is audited directly from tau_arm & orchestrator never masks unsafe tapes."""
+    import json
+
+    from feibian.tank_deflash.batch_datagen.config import QualityGateSpec
+    from feibian.tank_deflash.batch_datagen.orchestrator import _evaluate_and_save_tape
+    from feibian.tank_deflash.batch_datagen.tape import (
+        CompactPhysicsTape,
+        QualityGate,
+        evaluate_quality_gate,
+    )
+
+    spec = _make_spec(StationKind.FRONT_95CM, ControlMode.MIT_PHASE4)
+    n = 50
+
+    def _base_tape(tau_j4: float = 8.0, ft_moment: float = 5.0, metrics_override: dict | None = None) -> CompactPhysicsTape:
+        tau = np.linspace(1.0, 5.0, n, dtype=np.float32)[:, None] * np.ones((1, 14), dtype=np.float32)
+        tau[20, 4] = tau_j4  # L_j4 actuator torque
+        ft_l = np.zeros((n, 6), dtype=np.float32)
+        ft_l[20, 3] = ft_moment
+        metrics = {
+            "broken_neg_y": 33,
+            "total_neg_y": 33,
+            "broken_pos_y": 0,
+            "total_pos_y": 21,
+            "clamped_break_ratio": 0.95,
+            "peak_brace_force": 35.0,
+            "max_tank_tilt_deg": 0.5,
+            "robot_table_contacts": 0,
+            "robot_conveyor_contacts": 0,
+            "robot_plc_contacts": 0,
+            "robot_self_contacts": 0,
+            "metal_tank_contacts": 0,
+            "non_hand_tank_contacts": 0,
+            "safety_envelope_ok": True,
+        }
+        if metrics_override:
+            metrics.update(metrics_override)
+        return CompactPhysicsTape(
+            sim_time=np.arange(1, n + 1, dtype=np.float64) * 0.02,
+            qpos=np.zeros((n, 14), dtype=np.float32),
+            qvel=np.zeros((n, 14), dtype=np.float32),
+            q_arm=np.zeros((n, 14), dtype=np.float32),
+            qd_arm=np.zeros((n, 14), dtype=np.float32),
+            tau_arm=tau,
+            q_cmd=np.zeros((n, 14), dtype=np.float32),
+            grip_state=np.ones((n, 2), dtype=np.float32),
+            grip_cmd=np.ones((n, 2), dtype=np.float32),
+            ft_ext_L=ft_l,
+            ft_ext_R=np.zeros((n, 6), dtype=np.float32),
+            eq_active=np.zeros((n, 4), dtype=np.uint8),
+            phase_id=np.full(n, int(SkillPhase.SEAM_PEEL), dtype=np.uint8),
+            init_qpos=np.zeros(14, dtype=np.float64),
+            init_qvel=np.zeros(14, dtype=np.float64),
+            init_eq_active=np.ones(4, dtype=np.uint8),
+            spec_json=json.dumps(spec.to_dict()),
+            metrics_json=json.dumps(metrics),
+        )
+
+    gate_spec = QualityGateSpec()
+    ok_clean, reasons_clean = evaluate_quality_gate(_base_tape(tau_j4=15.0, ft_moment=12.0), gate_spec)
+    assert ok_clean is True and reasons_clean == []
+
+    # High j4 actuator torque (22.5 > 20.5 Nm) with 0 external F/T moment MUST be caught from tau_arm
+    ok_j4, reasons_j4 = evaluate_quality_gate(_base_tape(tau_j4=22.5, ft_moment=0.0), gate_spec)
+    assert ok_j4 is False
+    assert any(r.startswith("peak_wrist_torque_exceeded:") for r in reasons_j4)
+
+    # High external F/T moment (27.0 > 25.0 Nm) with low j4..j6 torque MUST trip separate ext moment gate
+    ok_mom, reasons_mom = evaluate_quality_gate(_base_tape(tau_j4=8.0, ft_moment=27.0), gate_spec)
+    assert ok_mom is False
+    assert any(r.startswith("peak_wrist_ext_moment_exceeded:") for r in reasons_mom)
+    assert not any(r.startswith("peak_wrist_torque_exceeded:") for r in reasons_mom)
+
+    # Orchestrator _evaluate_and_save_tape must NEVER overwrite safety_envelope_ok with accepted
+    def _rollout_dict(metrics_ov: dict) -> dict:
+        t = _base_tape(tau_j4=10.0, ft_moment=5.0, metrics_override=metrics_ov)
+        steps = [
+            {
+                "sim_time": float(t.sim_time[i]),
+                "qpos": t.qpos[i],
+                "qvel": t.qvel[i],
+                "q_arm_14": t.q_arm[i],
+                "qd_arm_14": t.qd_arm[i],
+                "tau_arm_14": t.tau_arm[i],
+                "q_cmd_14": t.q_cmd[i],
+                "grip_state_2": t.grip_state[i],
+                "grip_cmd_2": t.grip_cmd[i],
+                "ft_sensor_L_6": t.ft_ext_L[i],
+                "ft_sensor_R_6": t.ft_ext_R[i],
+                "eq_active": t.eq_active[i],
+                "phase_id": int(t.phase_id[i]),
+            }
+            for i in range(n)
+        ]
+        return {"spec": spec, "steps": steps, "metrics": t.metrics}
+
+    # Permissive gate allows self-contacts, but safety_envelope_ok stays False and blocks acceptance!
+    ctx_permissive = {
+        "env": None,
+        "gate": QualityGate(QualityGateSpec(max_robot_self_contacts=10)),
+        "tapes_dir": tmp_path,
+    }
+    out_unsafe = _evaluate_and_save_tape(
+        ctx_permissive,
+        _rollout_dict({"robot_self_contacts": 2, "safety_envelope_ok": False}),
+        spec,
+        wall_s=0.1,
+    )
+    assert out_unsafe["metrics"]["safety_envelope_ok"] is False
+    assert out_unsafe["accepted"] is False
+    assert out_unsafe["tape_path"] is None
+
+    # Safe rollout that only failed seam progress must keep safety_envelope_ok=True while accepted=False
+    ctx_strict = {"env": None, "gate": QualityGate(QualityGateSpec()), "tapes_dir": tmp_path}
+    out_incomplete = _evaluate_and_save_tape(
+        ctx_strict,
+        _rollout_dict({"broken_neg_y": 10, "safety_envelope_ok": True}),
+        spec,
+        wall_s=0.1,
+    )
+    assert out_incomplete["metrics"]["safety_envelope_ok"] is True
+    assert out_incomplete["accepted"] is False
+
+
+def test_autopsy_table_geom_detection_and_step_arm_targets_compat() -> None:
+    """Verify autopsy detects robot-table contacts via table_geom_ids & handles step_arm_targets kwargs."""
+    from dataclasses import asdict
+
+    from feibian.tank_deflash.batch_datagen import autopsy
+    from feibian.tank_deflash.batch_datagen.config import QualityGateSpec
+
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM,
+        control_mode=ControlMode.MIT_PHASE4,
+    )
+    try:
+        spec = _make_spec(StationKind.FRONT_95CM, ControlMode.MIT_PHASE4)
+        env.reset_episode(spec)
+
+        # Confirm real autopsy._run_one_autopsy monkeypatch handles step_arm_targets kwargs (no TypeError)
+        class _StepArmTargetsExecutor:
+            def run_episode(self, ep_spec: EpisodeSpec, capture_branch_snapshot: bool = False):
+                del capture_branch_snapshot
+                env.reset_episode(ep_spec)
+                q_l = env.get_arm_qpos("L")
+                q_r = env.get_arm_qpos("R")
+                steps = [
+                    env.step_arm_targets(
+                        q_L=q_l,
+                        q_R=q_r,
+                        use_vel_ff=True,
+                        hold_arms=("R",),
+                        phase=SkillPhase.APPROACH,
+                    )
+                    for _ in range(3)
+                ]
+                return type(
+                    "_Res",
+                    (),
+                    {
+                        "spec": ep_spec,
+                        "steps": steps,
+                        "metrics": env.get_safety_metrics(),
+                    },
+                )()
+
+        prev_env, prev_ex = autopsy._WORKER_ENV, autopsy._WORKER_EX
+        autopsy._WORKER_ENV = env
+        autopsy._WORKER_EX = _StepArmTargetsExecutor()  # type: ignore[assignment]
+        try:
+            rec = autopsy._run_one_autopsy(spec.to_dict(), asdict(QualityGateSpec()))
+            assert not any(str(r).startswith("exception:") for r in rec["reasons"]), (
+                f"autopsy._run_one_autopsy raised unexpected exception: {rec}"
+            )
+        finally:
+            autopsy._WORKER_ENV = prev_env
+            autopsy._WORKER_EX = prev_ex
+
+        # Drive L arm into table_top so a real MuJoCo robot-table contact exists and verify autopsy catches it
+        ik = GuardedDiffIK(env)
+        p_tbl = np.array([0.85, -0.60, env.station_spec.table_height_m - 0.03], dtype=np.float64)
+        res = ik.solve_arm_ik(
+            "L",
+            p_tbl,
+            None,
+            site_kind="tcp",
+            q_init=ik.ergo_seed["L"],
+            max_iters=60,
+            check_clearance=False,
+            allow_tank_contact=True,
+        )
+        env.data.qpos[env.arm_qpos_idx["L"]] = res.q
+        env.data.qvel[:] = 0.0
+        mujoco.mj_forward(env.model, env.data)
+        env.command_arm("L", res.q)
+        tel_hit = env.step_control(n_substeps=10, phase=SkillPhase.APPROACH)
+        viol = autopsy._find_first_violation(env, 1, SkillPhase.APPROACH, tel_hit)
+        assert viol is not None and viol["kind"] == "table", (
+            f"Expected live table violation via table_geom_ids, got {viol}"
+        )
+    finally:
+        env.close()
+
+
+def test_sampler_latest_mobile_bounds_and_non_starvation(tmp_path) -> None:
+    """Verify LATEST_MOBILE ALIGN_SOUTH_FIXED clip bounds, non-starvation on rejection, and branch specs."""
+    from feibian.tank_deflash.batch_datagen.config import BatchGenConfig
+    from feibian.tank_deflash.batch_datagen.sampler import (
+        FeasibleStratifiedSampler,
+        make_branch_specs,
+    )
+
+    # (1) LATEST_MOBILE ALIGN_SOUTH_FIXED must not collapse ty to -0.455 via a_min > a_max clip
+    cfg_mob = BatchGenConfig(
+        out_dir=tmp_path / "mob",
+        station=StationKind.LATEST_MOBILE,
+        skills=(SkillKind.ALIGN_SOUTH_FIXED,),
+        num_episodes=16,
+        base_seed=99,
+    )
+    sampler_mob = FeasibleStratifiedSampler(cfg_mob)
+    specs_mob = sampler_mob.sample_specs(16)
+    tys = [sp.tank_y for sp in specs_mob]
+    assert len({round(y, 4) for y in tys}) > 4, f"LATEST_MOBILE tank_y collapsed: {tys}"
+    assert min(tys) < -0.46 and max(tys) <= -0.455 + 1e-6
+
+    # (2) Infeasible skill A must NOT starve feasible skill B in multi-skill round-robin sampling
+    cfg_multi = BatchGenConfig(
+        out_dir=tmp_path / "multi",
+        station=StationKind.FRONT_95CM,
+        skills=(SkillKind.PEEL_LONG_FIXED, SkillKind.PEEL_SHORT_WEST),
+        num_episodes=6,
+        base_seed=77,
+    )
+
+    def _reject_long_only(_x: float, _y: float, _yaw: float, sk: SkillKind):
+        if sk == SkillKind.PEEL_LONG_FIXED:
+            return False, {"reason": "mock_long_unreachable"}
+        return True, {}
+
+    sampler_multi = FeasibleStratifiedSampler(cfg_multi, reachability_fn=_reject_long_only)
+    got = sampler_multi.sample_specs(6)
+    assert len(got) == 6
+    assert all(sp.skill == SkillKind.PEEL_SHORT_WEST for sp in got)
+
+    # (3) make_branch_specs produces distinct deterministic branches covering post-grasp recoveries
+    branches = make_branch_specs(got[0], 4)
+    assert len(branches) == 4
+    assert [b.branch_index for b in branches] == [0, 1, 2, 3]
+    assert len({b.peel_angle_deg for b in branches}) == 4

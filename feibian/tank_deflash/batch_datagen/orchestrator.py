@@ -233,6 +233,53 @@ def _merge_branch_rollout(
     }
 
 
+_WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
+
+
+def _compute_safety_envelope_ok(
+    tape: CompactPhysicsTape,
+    metrics: dict[str, Any],
+) -> bool:
+    """Evaluate the physical safety envelope across all 6 contact channels and load/tilt limits."""
+    if metrics.get("safety_envelope_ok") is False:
+        return False
+
+    peak_force = float(metrics.get("peak_ext_force_max", 0.0))
+    if (
+        len(tape.sim_time) > 0
+        and np.all(np.isfinite(tape.ft_ext_L))
+        and np.all(np.isfinite(tape.ft_ext_R))
+    ):
+        peak_force = max(
+            peak_force,
+            float(np.max(np.linalg.norm(tape.ft_ext_L[:, :3], axis=1))),
+            float(np.max(np.linalg.norm(tape.ft_ext_R[:, :3], axis=1))),
+        )
+    peak_brace = float(metrics.get("peak_brace_force", 0.0))
+    peak_wrist = max(
+        float(metrics.get("peak_wrist_j4_j6_torque_nm", 0.0)),
+        float(metrics.get("peak_wrist_torque_nm", 0.0)),
+    )
+    if len(tape.sim_time) > 0 and np.all(np.isfinite(tape.tau_arm)):
+        peak_wrist = max(
+            peak_wrist,
+            float(np.max(np.abs(tape.tau_arm[:, _WRIST_J4_J6_INDICES]))),
+        )
+    max_tilt = float(metrics.get("max_tank_tilt_deg", 0.0))
+    return bool(
+        peak_force <= 75.0
+        and peak_brace <= 52.0
+        and peak_wrist <= 20.5
+        and max_tilt <= 3.0
+        and int(metrics.get("robot_table_contacts", 0)) == 0
+        and int(metrics.get("robot_conveyor_contacts", 0)) == 0
+        and int(metrics.get("robot_plc_contacts", 0)) == 0
+        and int(metrics.get("robot_self_contacts", 0)) == 0
+        and int(metrics.get("metal_tank_contacts", 0)) == 0
+        and int(metrics.get("non_hand_tank_contacts", 0)) == 0
+    )
+
+
 def _evaluate_and_save_tape(
     ctx: dict[str, Any],
     result: Any,
@@ -244,11 +291,17 @@ def _evaluate_and_save_tape(
     tapes_dir: Path = ctx["tapes_dir"]
 
     tape: CompactPhysicsTape = build_tape_from_rollout(result, env)
-    accepted, reasons = gate.evaluate(tape)
+    gate_ok, reasons = gate.evaluate(tape)
 
     metrics = tape.metrics
-    metrics["safety_envelope_ok"] = bool(accepted)
-    metrics["reject_reasons"] = list(reasons)
+    safety_ok = _compute_safety_envelope_ok(tape, metrics)
+    metrics["safety_envelope_ok"] = bool(safety_ok)
+    all_reasons = list(reasons)
+    if not safety_ok and "safety_envelope_violated" not in all_reasons:
+        all_reasons.append("safety_envelope_violated")
+    accepted = bool(gate_ok and safety_ok)
+    metrics["gate_ok"] = bool(gate_ok)
+    metrics["reject_reasons"] = all_reasons
     tape.metrics_json = json.dumps(_json_safe(metrics), sort_keys=True)
 
     tape_path_str: str | None = None
@@ -267,7 +320,7 @@ def _evaluate_and_save_tape(
         "adhesion_level": spec.adhesion_level,
         "recovery_kind": spec.recovery_kind.value,
         "accepted": bool(accepted),
-        "reject_reasons": list(reasons),
+        "reject_reasons": all_reasons,
         "tape_path": tape_path_str,
         "num_steps_50hz": int(tape.num_steps),
         "duration_s": round(duration_s, 4),

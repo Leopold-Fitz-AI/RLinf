@@ -16,9 +16,14 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
+from pathlib import Path
+
 import numpy as np
 import pytest
 
+from feibian.tank_deflash.batch_datagen import long_flash_two_stage
 from feibian.tank_deflash.batch_datagen.config import (
     ControlMode,
     EpisodeSpec,
@@ -29,6 +34,9 @@ from feibian.tank_deflash.batch_datagen.config import (
 )
 from feibian.tank_deflash.batch_datagen.env_adapter import CalibratedDeflashEnv
 from feibian.tank_deflash.batch_datagen.ik_solver import GuardedDiffIK
+from feibian.tank_deflash.batch_datagen.long_flash_two_stage import (
+    TwoStageLongFlashPeeler,
+)
 from feibian.tank_deflash.batch_datagen.primitives import SkillExecutor
 from feibian.tank_deflash.batch_datagen.tape import (
     build_tape_from_rollout,
@@ -150,5 +158,95 @@ def test_long_flash_full_strip_detachment_and_replay(
             assert branch_res.metrics["ear_premature_break"] is False
             assert branch_res.metrics["use_vel_ff"] is True
             _assert_zero_contacts(branch_res.metrics, f"{tag}/branch")
+    finally:
+        env.close()
+
+
+def test_long_flash_has_no_hidden_label_branching() -> None:
+    """Assert long_flash_two_stage never reads hidden thermal/adhesion simulator labels."""
+    src_path = Path(inspect.getsourcefile(long_flash_two_stage) or "")
+    assert src_path.is_file(), f"Could not locate source file: {src_path}"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    forbidden = {
+        "thermal_state",
+        "adhesion_level",
+        "episode_thermal_state",
+        "is_cooled",
+        "is_heavy",
+        "is_hard",
+    }
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in forbidden:
+            found.append(f"L{node.lineno}:.{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in forbidden:
+            found.append(f"L{node.lineno}:{node.id}")
+    assert not found, (
+        f"Expected zero hidden-label references in {src_path.name}, found {found}"
+    )
+
+
+@pytest.mark.parametrize(
+    "control_mode",
+    [ControlMode.POSITION_FF, ControlMode.MIT_PHASE4],
+    ids=["position_ff", "mit_phase4"],
+)
+def test_quantize_commands_f32_preserves_vel_ff_and_qd(
+    control_mode: ControlMode,
+) -> None:
+    """Verify _quantize_commands_f32 quantizes to float32 without wiping vel-FF or qd."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM,
+        control_mode=control_mode,
+    )
+    try:
+        ik = GuardedDiffIK(env)
+        peeler = TwoStageLongFlashPeeler(env, ik)
+        q_l = env.get_arm_qpos("L") + np.array(
+            [0.0123456789, -0.0234567891, 0.0034567892, 0.0, 0.0, 0.0, 0.0],
+            dtype=np.float64,
+        )
+        q_r = env.get_arm_qpos("R") + np.array(
+            [-0.0111111111, 0.0222222222, -0.0033333333, 0.0, 0.0, 0.0, 0.0],
+            dtype=np.float64,
+        )
+        qd_l = np.array([0.1, -0.2, 0.05, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        grip_l = 0.333333333333
+        grip_r = 0.666666666666
+
+        env.command_arm("L", q_l, qd_des=qd_l, hold_contact=False)
+        env.command_arm("R", q_r, qd_des=None, hold_contact=True)
+        q_l_clipped = env._q_cmd["L"].copy()
+        q_r_clipped = env._q_cmd["R"].copy()
+        env.command_gripper("L", grip_l)
+        env.command_gripper("R", grip_r)
+
+        peeler._quantize_commands_f32()
+
+        np.testing.assert_array_equal(
+            env._q_cmd["L"],
+            np.asarray(q_l_clipped, dtype=np.float32).astype(np.float64),
+        )
+        np.testing.assert_array_equal(
+            env._q_cmd["R"],
+            np.asarray(q_r_clipped, dtype=np.float32).astype(np.float64),
+        )
+        assert "L" not in env._vel_ff_hold_arms, (
+            "Expected 'L' (explicit qd_des) to remain outside _vel_ff_hold_arms"
+        )
+        assert "R" in env._vel_ff_hold_arms, (
+            "Expected _vel_ff_hold_arms to preserve 'R' after f32 quantization"
+        )
+        assert env._qd_explicit["L"] is True
+        np.testing.assert_allclose(env._qd_cmd["L"], qd_l, atol=1e-12)
+        assert env._qd_explicit["R"] is False
+        assert env._grip_cmd_frac["L"] == float(np.float32(grip_l))
+        assert env._grip_cmd_frac["R"] == float(np.float32(grip_r))
+
+        calls: list[SkillPhase] = []
+        wrapped = peeler._wrap_f32_step_cb(calls.append)
+        assert peeler._wrap_f32_step_cb(wrapped) is wrapped
+        wrapped(SkillPhase.SEAM_PEEL)
+        assert calls == [SkillPhase.SEAM_PEEL]
     finally:
         env.close()

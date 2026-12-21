@@ -8,24 +8,39 @@ import argparse
 import io
 import json
 import logging
+import math
 import signal
 import threading
 import time
+import traceback
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import msgpack
 import numpy as np
-
-try:
-    import cv2 as _cv2
-except Exception:
-    _cv2 = None
-
 from PIL import Image as _PILImage
 
 logger = logging.getLogger("cruzr6214.station_deploy")
+
+_CV2_CACHE: tuple[bool, Any] = (False, None)
+_MUJOCO_GRAV_CACHE: dict[tuple[str, float], tuple[Any, Any, list[int], list[int], np.ndarray]] = {}
+
+
+def _get_cv2() -> Any:
+    """Lazily import optional OpenCV without failing module import when absent."""
+    global _CV2_CACHE
+    loaded, mod = _CV2_CACHE
+    if not loaded:
+        try:
+            import cv2 as _cv2_mod
+
+            mod = _cv2_mod
+        except Exception:
+            mod = None
+        _CV2_CACHE = (True, mod)
+    return mod
 
 # Frozen contract constants duplicated cleanly so this module has ZERO torch/mujoco imports.
 EXPECTED_CONTRACT_VERSION = "2.0-real2sim2real"
@@ -36,6 +51,12 @@ EXPECTED_IMAGE_SIZE = (224, 224)
 EXPECTED_CAMERAS = ("head_cam", "L_wrist_cam", "R_wrist_cam")
 PHASE4_ARM_KP_14 = (150.0, 150.0, 130.0, 150.0, 95.0, 130.0, 95.0) * 2
 PHASE4_ARM_KD_14 = (24.0, 24.0, 18.0, 22.0, 14.0, 18.0, 14.0) * 2
+PHASE4_ARM_TORQUE_LIMIT_14 = (50.0, 50.0, 45.0, 45.0, 20.0, 20.0, 20.0) * 2
+PHASE4_ARM_QD_LIMIT_14 = (2.5, 2.5, 2.5, 2.5, 3.5, 3.5, 3.5) * 2
+VEL_FF_CONTACT_FORCE_THRESHOLD_N = 4.0
+# Cruzr S2 per-arm URDF/MJCF joint limits [sh_pit, sh_rol, sh_yaw, elb_rol, elb_yaw, wr_pit, wr_rol]
+ARM_JOINT_LOWER_7 = (-2.8623, -1.8850, -2.9322, -2.6529, -2.9322, -1.6580, -2.0245)
+ARM_JOINT_UPPER_7 = (2.8623, 0.1222, 2.9322, 0.0349, 2.9322, 1.6580, 2.0245)
 DEFAULT_FT_GRAVITY_JSON = (
     Path(__file__).resolve().parent / "calib" / "ft_gravity_6214.json"
 )
@@ -151,12 +172,266 @@ def compute_ft_site_rotmat(side: str, q_full_20: np.ndarray) -> np.ndarray:
     return _quat_to_rotmat(q_acc)
 
 
+# Exact kinematic + inertial chain from cruzr_s2_latest_gripper.xml for pure-NumPy static gravity FF.
+# Each entry is (pos_xyz, quat_wxyz, joint_idx_in_20_or_None, mass_kg, ipos_xyz, is_arm_body).
+_GRAV_TORSO_CHAIN: tuple[
+    tuple[
+        tuple[float, float, float],
+        tuple[float, float, float, float],
+        int | None,
+        float,
+        tuple[float, float, float],
+        bool,
+    ],
+    ...,
+] = (
+    ((0.0, 0.0, 0.281), (0.70710528, 0.0, 0.0, 0.70710828), None, 1.33541, (-0.00947714, 0.0, -0.0407742), False),
+    ((0.0, 0.0, 0.0), (0.499998, 0.5, -0.500002, -0.5), 0, 14.51700, (0.0, 0.138, -0.0171664), False),
+    ((0.0, 0.276, 0.0), (1.0, 0.0, 0.0, 0.0), 1, 2.20592, (-3.61e-06, 0.126283, 0.0132127), False),
+    ((0.0, 0.255, 0.0), (1.0, 0.0, 0.0, 0.0), 2, 3.13684, (-2.099e-05, 0.0204149, -0.00839089), False),
+    ((0.0, 0.0855, 0.0), (0.70710528, 0.70710828, 0.0, 0.0), 3, 2.38676, (0.0001272, -0.0019225, -0.0513928), False),
+    ((0.0, -0.0046, -0.373136), (3e-08, 1.0, 0.0, 0.0), None, 10.06160, (-0.00157044, -0.000402, -0.0654658), False),
+)
+# Combined symmetric parallel-finger pair in pgc_base_link frame (invariant to symmetric slide opening).
+_PGC_FINGER_PAIR_MASS_KG = 0.4856
+_PGC_FINGER_PAIR_COM_IN_PGC = (-0.019313015, 0.0, 0.19250041)
+
+_GRAV_ARM_CHAINS: dict[
+    str,
+    tuple[
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            int | None,
+            float,
+            tuple[float, float, float],
+            bool,
+        ],
+        ...,
+    ],
+] = {
+    "L": (
+        ((0.0, 0.15387, 0.0), (0.45451831, 0.54167636, -0.54167436, 0.45452031), None, 0.00010, (0.0, 0.0, 0.0), True),
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), 4, 0.98147, (0.000221, -0.0050932, -0.05263), True),
+        ((0.0, 0.0, -0.06), (0.70710528, -0.70710828, 0.0, 0.0), 5, 0.53957, (-0.036346, 0.0019751, -0.0052697), True),
+        ((-0.083, 0.0, 0.0), (0.499998, -0.5, -0.500002, 0.5), 6, 1.99760, (-0.00899, 0.00278, 0.1286), True),
+        ((-0.019993, 0.0, 0.213), (0.70710528, -0.70710828, 0.0, 0.0), 7, 0.66750, (0.0085304, -0.05741, 0.00089275), True),
+        ((0.019993, -0.10368, 0.0), (0.70710528, 0.70710828, 0.0, 0.0), 8, 0.87457, (0.00097407, 0.00017933, 0.045777), True),
+        ((0.0, 0.0, 0.11832), (-2.6e-06, 0.70710528, -2.6e-06, -0.70710828), 9, 1.31450, (-0.038445, -0.0048559, -0.0047721), True),
+        ((-0.076, 0.0, 0.0), (0.5, -0.500002, 0.499998, 0.5), 10, 0.15210, (-4.59e-06, 0.017056, -0.0007487), True),
+        ((0.0, 0.07712, 0.0), (0.499998, -0.5, 0.5, 0.500002), None, 0.17000, (0.00018615, 2.11e-06, -0.011066), True),
+        ((0.0, 0.0, 0.0), (0.70710528, 0.0, 0.0, 0.70710828), None, 1.45240, (0.01921819, -0.0023225, 0.10834348), True),
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), None, _PGC_FINGER_PAIR_MASS_KG, _PGC_FINGER_PAIR_COM_IN_PGC, True),
+    ),
+    "R": (
+        ((0.0, -0.15387, 0.0), (-0.45452422, 0.54167126, 0.54167626, 0.45451822), None, 0.00010, (0.0, 0.0, 0.0), True),
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), 11, 0.98273, (-8.87e-05, 0.0050444, -0.052623), True),
+        ((0.0, 0.0, -0.06), (0.70710528, -0.70710828, 0.0, 0.0), 12, 0.54340, (-0.036091, 0.0019662, 0.0053449), True),
+        ((-0.083, 0.0, 0.0), (0.50497919, -0.49496919, -0.50498219, 0.49496919), 13, 1.99650, (-0.0090557, -0.0029797, 0.12863), True),
+        ((-0.019989, -0.00040028, 0.213), (0.70706984, -0.70707284, -0.00707909, 0.00707907), 14, 0.68337, (0.0083606, -0.0579, -0.00065816), True),
+        ((0.019993, -0.10368, 0.0), (0.70710528, 0.70710828, 0.0, 0.0), 15, 0.87457, (-0.00097407, -0.00017922, 0.045777), True),
+        ((0.0, 0.0, 0.11832), (-2.6e-06, 0.70710528, -2.6e-06, -0.70710828), 16, 1.31450, (-0.038445, 0.0048559, 0.0047721), True),
+        ((-0.076, 0.0, 0.0), (0.5, -0.500002, 0.499998, 0.5), 17, 0.15210, (4.63e-06, 0.017056, 0.0007487), True),
+        ((0.0, 0.07712, 0.0), (0.499998, -0.5, 0.5, 0.500002), None, 0.17000, (-0.00018615, -2.11e-06, -0.011066), True),
+        ((0.0, 0.0, 0.0), (0.70710528, 0.0, 0.0, 0.70710828), None, 1.45240, (0.01921819, 0.0023225, 0.10834348), True),
+        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), None, _PGC_FINGER_PAIR_MASS_KG, _PGC_FINGER_PAIR_COM_IN_PGC, True),
+    ),
+}
+
+
+def _resolve_scale_14(scale: float | Sequence[float]) -> np.ndarray:
+    if isinstance(scale, (int, float, np.floating, np.integer)):
+        return np.full(14, float(scale), dtype=np.float64)
+    arr = np.asarray(scale, dtype=np.float64).ravel()
+    if arr.size == 7:
+        return np.concatenate([arr, arr])
+    if arr.size == 14:
+        return arr
+    raise ValueError(f"Expected scalar, 7-vector, or 14-vector scale; got shape {arr.shape}")
+
+
+def _compute_arm_gravity_ff_mujoco(
+    q20: np.ndarray,
+    robot_xml: Path,
+    arm_mass_scale: float,
+) -> np.ndarray:
+    import mujoco
+
+    key = (str(robot_xml.resolve()), round(float(arm_mass_scale), 6))
+    ctx = _MUJOCO_GRAV_CACHE.get(key)
+    if ctx is None:
+        model = mujoco.MjModel.from_xml_path(str(robot_xml))
+        if abs(float(arm_mass_scale) - 1.0) > 1e-6:
+            for bid in range(model.nbody):
+                bn = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, bid) or ""
+                if bn.startswith(("L_", "R_")) and model.body_mass[bid] > 0.0:
+                    model.body_mass[bid] *= float(arm_mass_scale)
+                    model.body_inertia[bid] *= float(arm_mass_scale)
+        data = mujoco.MjData(model)
+        mujoco.mj_setConst(model, data)
+        qadr = [
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+            for jn in REAL_JOINT_NAMES_20
+        ]
+        arm_dofs = [
+            int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, REAL_JOINT_NAMES_20[i])])
+            for i in ARM_IDS_14
+        ]
+        tau_buf = np.zeros(model.nv, dtype=np.float64)
+        ctx = (model, data, qadr, arm_dofs, tau_buf)
+        _MUJOCO_GRAV_CACHE[key] = ctx
+
+    model, data, qadr, arm_dofs, tau_buf = ctx
+    data.qpos[:] = 0.0
+    data.qvel[:] = 0.0
+    for i, qa in enumerate(qadr):
+        data.qpos[qa] = float(q20[i])
+    mujoco.mj_kinematics(model, data)
+    mujoco.mj_comPos(model, data)
+    mujoco.mj_rne(model, data, 0, tau_buf)
+    return tau_buf[arm_dofs].copy()
+
+
+def _compute_arm_gravity_ff_analytical(
+    q20: np.ndarray,
+    arm_mass_scale: float,
+    g_z: float = -9.81,
+) -> np.ndarray:
+    """Compute exact Cruzr S2 static gravity holding torque (14,) in pure NumPy."""
+    p = np.zeros(3, dtype=np.float64)
+    r_mat = np.eye(3, dtype=np.float64)
+    for pos, quat, jidx, _, _, _ in _GRAV_TORSO_CHAIN:
+        p = p + r_mat @ np.asarray(pos, dtype=np.float64)
+        r_mat = r_mat @ _quat_to_rotmat(np.asarray(quat, dtype=np.float64))
+        if jidx is not None:
+            ang = float(q20[jidx])
+            c_a, s_a = math.cos(ang), math.sin(ang)
+            r_mat = r_mat @ np.array(
+                [[c_a, -s_a, 0.0], [s_a, c_a, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+            )
+    p_torso = p
+    r_torso = r_mat
+    g_world = np.array([0.0, 0.0, float(g_z)], dtype=np.float64)
+
+    tau_14 = np.zeros(14, dtype=np.float64)
+    for arm_offset, side in ((0, "L"), (7, "R")):
+        p_cur = p_torso.copy()
+        r_cur = r_torso.copy()
+        joint_origins: list[tuple[int, np.ndarray, np.ndarray]] = []
+        link_coms: list[tuple[int, float, np.ndarray]] = []
+        for idx, (pos, quat, jidx, mass_kg, ipos, is_arm) in enumerate(
+            _GRAV_ARM_CHAINS[side]
+        ):
+            p_cur = p_cur + r_cur @ np.asarray(pos, dtype=np.float64)
+            r_cur = r_cur @ _quat_to_rotmat(np.asarray(quat, dtype=np.float64))
+            if jidx is not None:
+                ang = float(q20[jidx])
+                c_a, s_a = math.cos(ang), math.sin(ang)
+                r_cur = r_cur @ np.array(
+                    [[c_a, -s_a, 0.0], [s_a, c_a, 0.0], [0.0, 0.0, 1.0]],
+                    dtype=np.float64,
+                )
+                joint_origins.append((idx, p_cur.copy(), r_cur[:, 2].copy()))
+            eff_mass = float(mass_kg) * (float(arm_mass_scale) if is_arm else 1.0)
+            p_com = p_cur + r_cur @ np.asarray(ipos, dtype=np.float64)
+            link_coms.append((idx, eff_mass, p_com))
+
+        for k, (j_chain_idx, p_j, u_j) in enumerate(joint_origins):
+            tau_k = 0.0
+            for b_chain_idx, m_b, p_com in link_coms:
+                if b_chain_idx >= j_chain_idx:
+                    # Holding torque counterbalancing gravity: -u_j . ((p_com - p_j) x (m_b * g))
+                    tau_k -= float(np.dot(u_j, np.cross(p_com - p_j, m_b * g_world)))
+            tau_14[arm_offset + k] = tau_k
+    return tau_14
+
+
+def compute_arm_gravity_ff(
+    q_arm_14: np.ndarray,
+    *,
+    q_torso_4: np.ndarray | None = None,
+    gravity_ff_scale: float | Sequence[float] = 1.0,
+    arm_mass_scale: float = 1.0,
+    torque_limit_14: Sequence[float] = PHASE4_ARM_TORQUE_LIMIT_14,
+    robot_xml: Path | str | None = None,
+    use_mujoco: bool = False,
+) -> np.ndarray:
+    """Compute clamped static gravity feedforward torque ``tau_ff`` (14,) for Cruzr S2 arms.
+
+    Defaults to the pure-NumPy analytical Cruzr S2 chain (zero MuJoCo dependency on the
+    station IPC) and optionally delegates to MuJoCo ``mj_rne`` when ``use_mujoco=True``
+    or a custom ``robot_xml`` is provided.
+    """
+    q_arm = np.asarray(q_arm_14, dtype=np.float64).reshape(14)
+    q20 = np.zeros(20, dtype=np.float64)
+    if q_torso_4 is not None:
+        q20[:4] = np.asarray(q_torso_4, dtype=np.float64).reshape(4)
+    q20[4:18] = q_arm
+
+    tau_raw: np.ndarray | None = None
+    if use_mujoco or robot_xml is not None:
+        xml_path = (
+            Path(robot_xml)
+            if robot_xml is not None
+            else (
+                Path(__file__).resolve().parents[1]
+                / "assets"
+                / "latest_gripper_scene"
+                / "cruzr_s2_latest_gripper.xml"
+            )
+        )
+        if xml_path.is_file():
+            try:
+                tau_raw = _compute_arm_gravity_ff_mujoco(q20, xml_path, arm_mass_scale)
+            except Exception as exc:
+                logger.warning(
+                    "MuJoCo gravity FF unavailable (%s); using analytical Cruzr S2 model.",
+                    exc,
+                )
+    if tau_raw is None:
+        tau_raw = _compute_arm_gravity_ff_analytical(q20, arm_mass_scale=arm_mass_scale)
+
+    scale_14 = _resolve_scale_14(gravity_ff_scale)
+    lim_14 = np.asarray(torque_limit_14, dtype=np.float64).reshape(14)
+    return np.clip(scale_14 * tau_raw, -lim_14, lim_14)
+
+
+def compute_smooth_clamped_dq(
+    q_cmd_14: np.ndarray,
+    q_prev_14: np.ndarray,
+    dt_s: float,
+    *,
+    ft_l_norm_n: float = 0.0,
+    ft_r_norm_n: float = 0.0,
+    contact_force_threshold_n: float = VEL_FF_CONTACT_FORCE_THRESHOLD_N,
+    qd_limit_14: Sequence[float] = PHASE4_ARM_QD_LIMIT_14,
+    max_step_rad: float = 0.35,
+) -> np.ndarray:
+    """Compute clamped finite-difference velocity FF ``dq``, zeroed per arm on >=4 N contact."""
+    q_cmd = np.asarray(q_cmd_14, dtype=np.float64).reshape(14)
+    q_prev = np.asarray(q_prev_14, dtype=np.float64).reshape(14)
+    qd_lim = np.asarray(qd_limit_14, dtype=np.float64).reshape(14)
+    dq_out = np.zeros(14, dtype=np.float64)
+    if float(dt_s) <= 1e-6:
+        return dq_out
+
+    for sl, f_ext in ((slice(0, 7), float(ft_l_norm_n)), (slice(7, 14), float(ft_r_norm_n))):
+        if f_ext >= float(contact_force_threshold_n):
+            continue
+        step = q_cmd[sl] - q_prev[sl]
+        if float(np.max(np.abs(step))) > float(max_step_rad):
+            continue
+        dq_out[sl] = np.clip(step / float(dt_s), -qd_lim[sl], qd_lim[sl])
+    return dq_out
+
+
 def _resize_rgb(rgb: np.ndarray, out_wh: tuple[int, int]) -> np.ndarray:
     out_w, out_h = int(out_wh[0]), int(out_wh[1])
     if rgb.shape[1] == out_w and rgb.shape[0] == out_h:
         return np.ascontiguousarray(rgb, dtype=np.uint8)
-    if _cv2 is not None:
-        return _cv2.resize(rgb, (out_w, out_h), interpolation=_cv2.INTER_AREA)
+    cv2 = _get_cv2()
+    if cv2 is not None:
+        return cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
     resample = getattr(_PILImage, "Resampling", _PILImage).BILINEAR
     return np.asarray(
         _PILImage.fromarray(rgb, mode="RGB").resize((out_w, out_h), resample=resample),
@@ -164,27 +439,164 @@ def _resize_rgb(rgb: np.ndarray, out_wh: tuple[int, int]) -> np.ndarray:
     )
 
 
+def unpack_ros_image_rgb(msg: Any) -> np.ndarray | None:
+    """Unpack ROS2 ``sensor_msgs/Image`` respecting ``msg.step`` row stride into contiguous RGB."""
+    h, w = int(msg.height), int(msg.width)
+    if h <= 0 or w <= 0:
+        return None
+    enc = str(msg.encoding).lower()
+    if enc in ("rgb8", "bgr8"):
+        channels = 3
+    elif enc in ("rgba8", "bgra8"):
+        channels = 4
+    else:
+        return None
+
+    row_bytes = w * channels
+    step = int(getattr(msg, "step", 0) or 0)
+    if step == 0:
+        step = row_bytes
+    if step < row_bytes:
+        return None
+
+    buf = np.frombuffer(msg.data, dtype=np.uint8)
+    min_required = (h - 1) * step + row_bytes
+    if len(buf) < min_required:
+        return None
+
+    if len(buf) >= h * step:
+        rows = buf[: h * step].reshape(h, step)[:, :row_bytes]
+    else:
+        rows = np.empty((h, row_bytes), dtype=np.uint8)
+        for r in range(h):
+            off = r * step
+            rows[r] = buf[off : off + row_bytes]
+    img = rows.reshape(h, w, channels)
+    if enc == "rgb8":
+        rgb = img
+    elif enc == "bgr8":
+        rgb = img[:, :, ::-1]
+    elif enc == "rgba8":
+        rgb = img[:, :, :3]
+    else:
+        rgb = img[:, :, 2::-1]
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+
+def _numpy_bilinear_remap_rgb(
+    rgb: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    x0 = np.floor(map_x).astype(np.int32)
+    y0 = np.floor(map_y).astype(np.int32)
+    wx = (map_x - x0).astype(np.float32)[..., None]
+    wy = (map_y - y0).astype(np.float32)[..., None]
+    x1 = x0 + 1
+    y1 = y0 + 1
+
+    valid = (x0 >= 0) & (x1 < w) & (y0 >= 0) & (y1 < h)
+    x0c = np.clip(x0, 0, w - 1)
+    x1c = np.clip(x1, 0, w - 1)
+    y0c = np.clip(y0, 0, h - 1)
+    y1c = np.clip(y1, 0, h - 1)
+
+    p00 = rgb[y0c, x0c].astype(np.float32)
+    p10 = rgb[y0c, x1c].astype(np.float32)
+    p01 = rgb[y1c, x0c].astype(np.float32)
+    p11 = rgb[y1c, x1c].astype(np.float32)
+
+    top = p00 * (1.0 - wx) + p10 * wx
+    bot = p01 * (1.0 - wx) + p11 * wx
+    out = np.where(valid[..., None], top * (1.0 - wy) + bot * wy, 0.0)
+    return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
+
+
 class StereoLeftStationUndistorter:
-    """Isotropic camL stereo_left undistortion and ROI crop matching Real2Sim training contract."""
+    """Station-aware stereo undistorter/cropper supporting 6214 ``camR`` and 0980 rectified streams."""
 
     def __init__(
         self,
         calib_json: Path = DEFAULT_STEREO_CALIB_JSON,
         top_crop_frac: float = 0.28,
         side_crop_frac: float = 0.298,
+        *,
+        cam_key: str | None = None,
+        input_is_rectified: bool | None = None,
+        use_publish_params_fov: bool = True,
     ) -> None:
         self.top_crop_frac = float(top_crop_frac)
         self.side_crop_frac = float(side_crop_frac)
         self._map1: np.ndarray | None = None
         self._map2: np.ndarray | None = None
-        self._np_ix: np.ndarray | None = None
-        self._np_iy: np.ndarray | None = None
+        self._np_map_x: np.ndarray | None = None
+        self._np_map_y: np.ndarray | None = None
         self._wh: tuple[int, int] | None = None
-        if calib_json.is_file():
-            raw = json.loads(calib_json.read_text(encoding="utf-8"))
-            cl = raw.get("camL", raw.get("left", {}))
-            w = int(cl.get("width", 1280))
-            h = int(cl.get("height", 720))
+        self.cam_key: str = cam_key or "camR"
+        self.input_is_rectified: bool = bool(input_is_rectified) if input_is_rectified is not None else False
+        self.k_raw: np.ndarray | None = None
+        self.dist: np.ndarray | None = None
+        self.k_new: np.ndarray | None = None
+
+        calib_path = Path(calib_json)
+        if calib_path.is_file():
+            raw = json.loads(calib_path.read_text(encoding="utf-8"))
+            pub = raw.get("publish_params") or {}
+            if cam_key is not None:
+                if cam_key not in raw:
+                    raise KeyError(
+                        f"Requested stereo cam_key={cam_key!r} missing from {calib_path} "
+                        f"(available: {sorted(raw.keys())})"
+                    )
+                resolved_key = cam_key
+            elif isinstance(raw.get("left_cam_intrinsics_key"), str) and raw["left_cam_intrinsics_key"] in raw:
+                resolved_key = str(raw["left_cam_intrinsics_key"])
+            elif bool(raw.get("publish_is_rectified", False)):
+                resolved_key = "camL" if "camL" in raw else "camR"
+            elif str(raw.get("version", "")) == "1.1.16" and "camR" in raw:
+                # 6214 Probe 4 BA proved factory camL/camR are swapped (stereo_left uses camR).
+                resolved_key = "camR"
+            else:
+                resolved_key = "camL" if "camL" in raw else ("left" if "left" in raw else "camR")
+
+            self.cam_key = resolved_key
+            cl = raw[resolved_key]
+
+            w, h = 0, 0
+            for src in (cl, raw, pub):
+                sw, sh = src.get("width"), src.get("height")
+                if sw is not None and sh is not None and int(sw) > 0 and int(sh) > 0:
+                    w, h = int(sw), int(sh)
+                    break
+            if w <= 0 or h <= 0:
+                cx_guess = float(cl.get("cx", pub.get("cx", 640.0)))
+                cy_guess = float(cl.get("cy", pub.get("cy", 360.0)))
+                w, h = (1920, 1536) if (cx_guess > 800.0 or cy_guess > 600.0) else (1280, 720)
+            self._wh = (w, h)
+
+            is_rectified = (
+                bool(raw.get("publish_is_rectified", pub.get("is_rectified", False)))
+                if input_is_rectified is None
+                else bool(input_is_rectified)
+            )
+            self.input_is_rectified = is_rectified
+
+            if is_rectified:
+                src = pub if (pub.get("fx") and pub.get("fy")) else cl
+                k_rect = np.array(
+                    [
+                        [float(src["fx"]), 0.0, float(src.get("cx", 0.5 * w))],
+                        [0.0, float(src["fy"]), float(src.get("cy", 0.5 * h))],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    dtype=np.float64,
+                )
+                self.k_raw = k_rect
+                self.k_new = k_rect.copy()
+                self.dist = np.zeros(8, dtype=np.float64)
+                return
+
             fx, fy, cx, cy = (
                 float(cl["fx"]),
                 float(cl["fy"]),
@@ -210,17 +622,25 @@ class StereoLeftStationUndistorter:
                     ],
                     dtype=np.float64,
                 )
-            f_iso = float(fy)
-            if _cv2 is not None:
-                k_l = np.array(
-                    [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64
-                )
-                k_new = np.array(
-                    [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
-                    dtype=np.float64,
-                )
-                self._map1, self._map2 = _cv2.initUndistortRectifyMap(
-                    k_l, dist, np.eye(3), k_new, (w, h), _cv2.CV_16SC2
+            if use_publish_params_fov and float(pub.get("fy", 0.0)) > 1.0:
+                f_iso = float(pub["fy"])
+            else:
+                f_iso = float(fy)
+            k_raw = np.array(
+                [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64
+            )
+            k_new = np.array(
+                [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            self.k_raw = k_raw
+            self.dist = dist
+            self.k_new = k_new
+
+            cv2 = _get_cv2()
+            if cv2 is not None:
+                self._map1, self._map2 = cv2.initUndistortRectifyMap(
+                    k_raw, dist, np.eye(3), k_new, (w, h), cv2.CV_16SC2
                 )
             else:
                 k1, k2, p1, p2, k3, k4, k5, k6 = dist
@@ -241,24 +661,34 @@ class StereoLeftStationUndistorter:
                 radial = num / np.where(np.abs(den) > 1e-12, den, 1.0)
                 xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
                 yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
-                self._np_ix = np.clip(np.rint(fx * xd + cx).astype(np.int32), 0, w - 1)
-                self._np_iy = np.clip(np.rint(fy * yd + cy).astype(np.int32), 0, h - 1)
-            self._wh = (w, h)
+                self._np_map_x = (fx * xd + cx).astype(np.float32)
+                self._np_map_y = (fy * yd + cy).astype(np.float32)
+
+    @property
+    def raw_size(self) -> tuple[int, int] | None:
+        return self._wh
+
+    @property
+    def full_fovy_deg(self) -> float:
+        if self._wh is None or self.k_new is None:
+            return 0.0
+        return math.degrees(2.0 * math.atan(0.5 * self._wh[1] / float(self.k_new[1, 1])))
 
     def process(self, rgb: np.ndarray) -> np.ndarray:
         out = rgb
-        if self._wh is not None and (out.shape[1], out.shape[0]) == self._wh:
-            if _cv2 is not None and self._map1 is not None and self._map2 is not None:
-                out = _cv2.remap(
-                    out, self._map1, self._map2, interpolation=_cv2.INTER_LINEAR
+        if not self.input_is_rectified and self._wh is not None and (out.shape[1], out.shape[0]) == self._wh:
+            cv2 = _get_cv2()
+            if cv2 is not None and self._map1 is not None and self._map2 is not None:
+                out = cv2.remap(
+                    out, self._map1, self._map2, interpolation=cv2.INTER_LINEAR
                 )
-            elif self._np_ix is not None and self._np_iy is not None:
-                return out[self._np_iy, self._np_ix]
+            elif self._np_map_x is not None and self._np_map_y is not None:
+                return _numpy_bilinear_remap_rgb(out, self._np_map_x, self._np_map_y)
         h, w = out.shape[:2]
         y0 = int(round(h * self.top_crop_frac))
         x0 = int(round(w * self.side_crop_frac))
         x1 = int(round(w * (1.0 - self.side_crop_frac)))
-        return out[y0:h, x0:x1]
+        return np.ascontiguousarray(out[y0:h, x0:x1])
 
 
 class HandshakeMismatchError(RuntimeError):
@@ -278,6 +708,39 @@ class StationSafetyConfig:
     lowpass_alpha: float = 0.65
     max_infer_rtt_ms: float = 120.0
     max_consecutive_timeouts: int = 3
+    sensor_staleness_timeout_s: float = 0.5
+    image_staleness_timeout_s: float = 1.0
+    estop_staleness_timeout_s: float = 0.5
+    require_estop_heartbeat: bool = True
+    arm_joint_lower_14: tuple[float, ...] = ARM_JOINT_LOWER_7 * 2
+    arm_joint_upper_14: tuple[float, ...] = ARM_JOINT_UPPER_7 * 2
+    joint_limit_margin_rad: float = 0.02
+    shoulder_roll_bounds_rad: tuple[float, float] = (-1.85, 0.10)
+    elbow_roll_bounds_rad: tuple[float, float] = (-2.35, 0.02)
+    wrist_pitch_bounds_rad: tuple[float, float] = (-1.62, 1.62)
+    wrist_roll_bounds_rad: tuple[float, float] = (-1.98, 1.98)
+
+
+def clamp_arm_joint_targets(
+    q_14: np.ndarray,
+    cfg: StationSafetyConfig = StationSafetyConfig(),
+) -> np.ndarray:
+    """Enforce per-joint URDF limits plus shoulder/elbow/wrist safety envelopes."""
+    q = np.asarray(q_14, dtype=np.float64).reshape(14).copy()
+    margin = max(0.0, float(cfg.joint_limit_margin_rad))
+    lo = np.asarray(cfg.arm_joint_lower_14, dtype=np.float64).reshape(14) + margin
+    hi = np.asarray(cfg.arm_joint_upper_14, dtype=np.float64).reshape(14) - margin
+    for arm_off in (0, 7):
+        lo[arm_off + 1] = max(lo[arm_off + 1], float(cfg.shoulder_roll_bounds_rad[0]))
+        hi[arm_off + 1] = min(hi[arm_off + 1], float(cfg.shoulder_roll_bounds_rad[1]))
+        lo[arm_off + 3] = max(lo[arm_off + 3], float(cfg.elbow_roll_bounds_rad[0]))
+        hi[arm_off + 3] = min(hi[arm_off + 3], float(cfg.elbow_roll_bounds_rad[1]))
+        lo[arm_off + 5] = max(lo[arm_off + 5], float(cfg.wrist_pitch_bounds_rad[0]))
+        hi[arm_off + 5] = min(hi[arm_off + 5], float(cfg.wrist_pitch_bounds_rad[1]))
+        lo[arm_off + 6] = max(lo[arm_off + 6], float(cfg.wrist_roll_bounds_rad[0]))
+        hi[arm_off + 6] = min(hi[arm_off + 6], float(cfg.wrist_roll_bounds_rad[1]))
+    hi = np.maximum(lo, hi)
+    return np.clip(q, lo, hi)
 
 
 @dataclass
@@ -352,12 +815,22 @@ class HardwareSafetyGuard:
         infer_rtt_ms: float = 0.0,
         timed_out: bool = False,
         physical_estop: bool = False,
+        spin_alive: bool = True,
+        spin_failed_reason: str | None = None,
+        sensor_watchdog_ok: bool = True,
+        sensor_watchdog_reason: str = "",
+        estop_heartbeat_ok: bool = True,
+        reused_action_chunk: bool = False,
     ) -> SafetyCheckResult:
-        """Validate sensor state and policy command; clamp or soft-stop to prev_cmd on any fault."""
+        """Validate sensor state, liveness, watchdog, and command; clamp or halt on any fault."""
         st = np.asarray(state_56, dtype=np.float64).reshape(EXPECTED_STATE_DIM)
         prev = np.asarray(prev_cmd_16, dtype=np.float64).reshape(EXPECTED_ACTION_DIM)
-        hold_cmd = prev.astype(np.float32)
+        hold_cmd = prev.copy()
+        hold_cmd[:14] = clamp_arm_joint_targets(hold_cmd[:14], self.cfg)
+        hold_cmd[14:16] = np.clip(hold_cmd[14:16], 0.0, 1.0)
+        hold_cmd = hold_cmd.astype(np.float32)
 
+        dt_eff = max(1e-3, float(dt_s))
         ft_l = float(np.linalg.norm(st[44:47]))
         ft_r = float(np.linalg.norm(st[50:53]))
         wrist_tau = float(np.max(np.abs(st[[32, 33, 34, 39, 40, 41]])))
@@ -365,10 +838,10 @@ class HardwareSafetyGuard:
         for side, fn in (("L", ft_l), ("R", ft_r)):
             excess = fn - self.cfg.stall_force_threshold_n
             if excess > 0.0:
-                self._stall_impulse[side] += excess * dt_s
+                self._stall_impulse[side] += excess * dt_eff
             else:
                 self._stall_impulse[side] = max(
-                    0.0, self._stall_impulse[side] - 20.0 * dt_s
+                    0.0, self._stall_impulse[side] - 20.0 * dt_eff
                 )
 
         def _trip(reason: str) -> SafetyCheckResult:
@@ -387,8 +860,16 @@ class HardwareSafetyGuard:
 
         if self._tripped:
             return _trip(self._trip_reason)
+        if spin_failed_reason:
+            return _trip(f"E_ROS_SPIN_DEAD({spin_failed_reason})")
+        if not spin_alive:
+            return _trip("E_ROS_SPIN_THREAD_DEAD")
         if physical_estop:
             return _trip("E_PHYSICAL_ESTOP")
+        if self.cfg.require_estop_heartbeat and not estop_heartbeat_ok:
+            return _trip("E_ESTOP_HEARTBEAT_STALE")
+        if not sensor_watchdog_ok:
+            return _trip(sensor_watchdog_reason or "E_SENSOR_WATCHDOG_STALE")
         if not np.all(np.isfinite(st)):
             return _trip("E_NON_FINITE_STATE")
         if ft_l > self.cfg.max_contact_force_n or ft_r > self.cfg.max_contact_force_n:
@@ -429,7 +910,11 @@ class HardwareSafetyGuard:
                 stall_impulse_r_ns=self._stall_impulse["R"],
             )
 
-        self._timeout_streak = 0
+        # Only reset timeout streak after a genuinely fresh successful inference;
+        # reusing/draining an older action chunk must NOT clear an active timeout streak.
+        if not reused_action_chunk:
+            self._timeout_streak = 0
+
         act = np.asarray(raw_action_16, dtype=np.float64).reshape(EXPECTED_ACTION_DIM)
         if not np.all(np.isfinite(act)):
             return _trip("E_NON_FINITE_ACTION")
@@ -443,7 +928,7 @@ class HardwareSafetyGuard:
         q_filt = prev[:14] + alpha * (act[:14] - prev[:14])
         dq = np.clip(q_filt - prev[:14], -max_step, max_step)
         cmd = np.empty(EXPECTED_ACTION_DIM, dtype=np.float32)
-        cmd[:14] = (prev[:14] + dq).astype(np.float32)
+        cmd[:14] = clamp_arm_joint_targets(prev[:14] + dq, self.cfg).astype(np.float32)
         cmd[14:16] = np.clip(act[14:16], 0.0, 1.0).astype(np.float32)
 
         return SafetyCheckResult(
@@ -465,7 +950,11 @@ def validate_server_handshake(
     expected_kp_14: tuple[float, ...] = PHASE4_ARM_KP_14,
     expected_kd_14: tuple[float, ...] = PHASE4_ARM_KD_14,
 ) -> None:
-    """Reject arming immediately if server contract, frequency, or MIT gains disagree with 6214."""
+    """Reject arming immediately if server contract, identity, frequency, or MIT gains disagree."""
+    if not isinstance(handshake, dict):
+        raise HandshakeMismatchError(
+            f"Expected handshake dict, got {type(handshake).__name__}"
+        )
     if not handshake.get("ok"):
         raise HandshakeMismatchError(f"Server handshake failed: {handshake}")
     if handshake.get("contract_version") != EXPECTED_CONTRACT_VERSION:
@@ -473,25 +962,40 @@ def validate_server_handshake(
             f"Contract version mismatch: server={handshake.get('contract_version')!r} "
             f"!= station={EXPECTED_CONTRACT_VERSION!r}"
         )
-    if int(handshake.get("control_hz", -1)) != int(expected_control_hz):
+    try:
+        srv_hz = int(handshake.get("control_hz", -1))
+    except (TypeError, ValueError) as exc:
         raise HandshakeMismatchError(
-            f"control_hz mismatch: server={handshake.get('control_hz')} != station={expected_control_hz}"
+            f"Invalid control_hz in handshake: {handshake.get('control_hz')!r}"
+        ) from exc
+    if srv_hz != int(expected_control_hz):
+        raise HandshakeMismatchError(
+            f"control_hz mismatch: server={srv_hz} != station={expected_control_hz}"
         )
-    if int(handshake.get("state_dim", -1)) != EXPECTED_STATE_DIM:
+    try:
+        srv_sdim = int(handshake.get("state_dim", -1))
+        srv_adim = int(handshake.get("action_dim", -1))
+    except (TypeError, ValueError) as exc:
         raise HandshakeMismatchError(
-            f"state_dim mismatch: server={handshake.get('state_dim')} != station={EXPECTED_STATE_DIM}"
+            f"Invalid state_dim/action_dim in handshake: {handshake}"
+        ) from exc
+    if srv_sdim != EXPECTED_STATE_DIM:
+        raise HandshakeMismatchError(
+            f"state_dim mismatch: server={srv_sdim} != station={EXPECTED_STATE_DIM}"
         )
-    if int(handshake.get("action_dim", -1)) != EXPECTED_ACTION_DIM:
+    if srv_adim != EXPECTED_ACTION_DIM:
         raise HandshakeMismatchError(
-            f"action_dim mismatch: server={handshake.get('action_dim')} != station={EXPECTED_ACTION_DIM}"
+            f"action_dim mismatch: server={srv_adim} != station={EXPECTED_ACTION_DIM}"
         )
-    if tuple(handshake.get("image_size", ())) != EXPECTED_IMAGE_SIZE:
+    raw_img_sz = handshake.get("image_size")
+    if not isinstance(raw_img_sz, (list, tuple)) or tuple(raw_img_sz) != EXPECTED_IMAGE_SIZE:
         raise HandshakeMismatchError(
-            f"image_size mismatch: server={handshake.get('image_size')} != station={list(EXPECTED_IMAGE_SIZE)}"
+            f"image_size mismatch: server={raw_img_sz!r} != station={list(EXPECTED_IMAGE_SIZE)}"
         )
-    if tuple(handshake.get("cameras", ())) != EXPECTED_CAMERAS:
+    raw_cams = handshake.get("cameras")
+    if not isinstance(raw_cams, (list, tuple)) or tuple(raw_cams) != EXPECTED_CAMERAS:
         raise HandshakeMismatchError(
-            f"cameras mismatch: server={handshake.get('cameras')} != station={list(EXPECTED_CAMERAS)}"
+            f"cameras mismatch: server={raw_cams!r} != station={list(EXPECTED_CAMERAS)}"
         )
     srv_kp = np.asarray(handshake.get("mit_kp_14", []), dtype=np.float64)
     srv_kd = np.asarray(handshake.get("mit_kd_14", []), dtype=np.float64)
@@ -499,8 +1003,21 @@ def validate_server_handshake(
         raise HandshakeMismatchError(f"MIT kp mismatch: server={srv_kp.tolist()}")
     if srv_kd.shape != (14,) or not np.allclose(srv_kd, expected_kd_14, atol=1e-3):
         raise HandshakeMismatchError(f"MIT kd mismatch: server={srv_kd.tolist()}")
-    if not handshake.get("weights_sha256"):
-        raise HandshakeMismatchError("Server did not return weights_sha256 fingerprint")
+    backend = handshake.get("backend")
+    if not isinstance(backend, str) or not backend.strip():
+        raise HandshakeMismatchError(
+            "Server handshake missing required non-empty 'backend' field"
+        )
+    weights_sha = handshake.get("weights_sha256")
+    if not isinstance(weights_sha, str) or not weights_sha.strip():
+        raise HandshakeMismatchError(
+            "Server handshake missing required non-empty 'weights_sha256' fingerprint"
+        )
+    inference_sha = handshake.get("inference_sha256")
+    if not isinstance(inference_sha, str) or not inference_sha.strip():
+        raise HandshakeMismatchError(
+            "Server handshake missing required non-empty 'inference_sha256' fingerprint"
+        )
 
 
 def encode_images_jpeg(
@@ -508,12 +1025,13 @@ def encode_images_jpeg(
 ) -> dict[str, bytes]:
     """JPEG-encode 224x224 RGB observations for low-latency LAN/WAN transport."""
     out: dict[str, bytes] = {}
+    cv2 = _get_cv2()
     for cam, rgb in images.items():
         arr = np.ascontiguousarray(rgb, dtype=np.uint8)
-        if _cv2 is not None:
-            bgr = _cv2.cvtColor(arr, _cv2.COLOR_RGB2BGR)
-            ok, buf = _cv2.imencode(
-                ".jpg", bgr, [int(_cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+        if cv2 is not None:
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            ok, buf = cv2.imencode(
+                ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
             )
             if not ok:
                 raise RuntimeError(f"JPEG encode failed for {cam}")
@@ -549,7 +1067,11 @@ class MsgPackPolicyClient:
         )
         resp = self._rpc({"type": "handshake"})
         if validate_6214:
-            validate_server_handshake(resp, expected_control_hz=expected_hz)
+            try:
+                validate_server_handshake(resp, expected_control_hz=expected_hz)
+            except Exception:
+                self.close()
+                raise
         self.handshake_info = resp
         return resp
 
@@ -619,10 +1141,31 @@ class MockStationIO:
         default_factory=lambda: np.array([0.8, 0.8], dtype=np.float32)
     )
     published_cmds: list[np.ndarray] = field(default_factory=list)
+    published_arm_packets: list[dict[str, np.ndarray]] = field(default_factory=list)
     estop_active: bool = False
+    spin_alive: bool = True
+    spin_failed_reason: str | None = None
+    sensor_watchdog_ok: bool = True
+    sensor_watchdog_reason: str = ""
+    estop_heartbeat_ok: bool = True
 
     def wait_ready(self, timeout_s: float = 5.0) -> dict[str, Any]:
         return {"mock": True, "topics": ["mock"]}
+
+    def is_estop_active(self, *, now: float | None = None) -> bool:
+        _ = now
+        return bool(self.estop_active)
+
+    def check_health(self, *, now: float | None = None) -> dict[str, Any]:
+        _ = now
+        return {
+            "spin_alive": bool(self.spin_alive),
+            "spin_failed_reason": self.spin_failed_reason,
+            "estop_active": bool(self.estop_active),
+            "estop_heartbeat_ok": bool(self.estop_heartbeat_ok),
+            "sensor_watchdog_ok": bool(self.sensor_watchdog_ok),
+            "sensor_watchdog_reason": str(self.sensor_watchdog_reason),
+        }
 
     def read_obs(self, step: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         state = np.zeros(EXPECTED_STATE_DIM, dtype=np.float32)
@@ -637,10 +1180,34 @@ class MockStationIO:
         }
         return state, imgs
 
-    def publish_cmd(self, cmd_16: np.ndarray) -> None:
-        self.published_cmds.append(cmd_16.copy())
-        self.q_current = cmd_16[:14].copy()
-        self.grip_current = cmd_16[14:16].copy()
+    def publish_cmd(
+        self,
+        cmd_16: np.ndarray,
+        *,
+        prev_cmd_14: np.ndarray | None = None,
+        dt_s: float = 1.0 / float(EXPECTED_CONTROL_HZ),
+        ft_l_norm_n: float = 0.0,
+        ft_r_norm_n: float = 0.0,
+    ) -> None:
+        q_clamped = clamp_arm_joint_targets(cmd_16[:14])
+        prev_q = self.q_current if prev_cmd_14 is None else prev_cmd_14
+        dq_ff = compute_smooth_clamped_dq(
+            q_clamped,
+            prev_q,
+            dt_s,
+            ft_l_norm_n=ft_l_norm_n,
+            ft_r_norm_n=ft_r_norm_n,
+        )
+        tau_ff = compute_arm_gravity_ff(q_clamped)
+        out_cmd = np.concatenate(
+            [q_clamped.astype(np.float32), np.clip(cmd_16[14:16], 0.0, 1.0).astype(np.float32)]
+        )
+        self.published_cmds.append(out_cmd.copy())
+        self.published_arm_packets.append(
+            {"q": q_clamped.copy(), "dq": dq_ff.copy(), "tau": tau_ff.copy()}
+        )
+        self.q_current = out_cmd[:14].copy()
+        self.grip_current = out_cmd[14:16].copy()
 
     def hold_current_pose(self) -> None:
         pass
@@ -659,6 +1226,13 @@ class Ros2StationIO6214:
         guard: HardwareSafetyGuard,
         stereo_calib_json: Path = DEFAULT_STEREO_CALIB_JSON,
         allow_missing_cameras: bool = False,
+        estop_qos_reliability: str = "best_effort",
+        primary_topic_hold_s: float = 1.0,
+        gravity_ff_scale: float | Sequence[float] = 1.0,
+        arm_mass_scale: float = 1.0,
+        robot_xml: Path | str | None = None,
+        stereo_cam_key: str | None = None,
+        stereo_input_is_rectified: bool | None = None,
     ) -> None:
         import rclpy
         from ecat_task_msgs.msg import GripCmd, GripStatus
@@ -673,11 +1247,25 @@ class Ros2StationIO6214:
             raise ValueError(
                 "--allow-missing-cameras is strictly forbidden outside --mode shadow"
             )
+        rel_norm = str(estop_qos_reliability).strip().lower()
+        if rel_norm not in ("best_effort", "reliable"):
+            raise ValueError(
+                f"Expected estop_qos_reliability in ('best_effort', 'reliable'), got {estop_qos_reliability!r}"
+            )
 
         self.mode = mode
         self.guard = guard
         self.allow_missing_cameras = bool(allow_missing_cameras)
-        self.undist = StereoLeftStationUndistorter(stereo_calib_json)
+        self.estop_qos_reliability = rel_norm
+        self._primary_topic_hold_s = max(0.0, float(primary_topic_hold_s))
+        self.gravity_ff_scale = gravity_ff_scale
+        self.arm_mass_scale = float(arm_mass_scale)
+        self.robot_xml = Path(robot_xml) if robot_xml is not None else None
+        self.undist = StereoLeftStationUndistorter(
+            stereo_calib_json,
+            cam_key=stereo_cam_key,
+            input_is_rectified=stereo_input_is_rectified,
+        )
         self._Joint = Joint
         self._JointsControl = JointsControl
         self._GripCmd = GripCmd
@@ -688,6 +1276,7 @@ class Ros2StationIO6214:
         self._node = Node(f"cruzr6214_station_deploy_{mode}")
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
+        self._spin_failed_reason: str | None = None
 
         self._q20 = np.zeros(20, dtype=np.float64)
         self._dq20 = np.zeros(20, dtype=np.float64)
@@ -704,8 +1293,12 @@ class Ros2StationIO6214:
         self._images: dict[str, np.ndarray] = {}
         self._rx_ts: dict[str, float] = {}
         self._rx_counts: dict[str, int] = {}
-        self.estop_active = False
+        self._primary_topic_seen: dict[str, float] = {}
+        # Fail-closed default: stay engaged until a fresh valid /emb/estop_key_state==0 arrives.
+        self.estop_active = True
         self.published_cmds: list[np.ndarray] = []
+        self._last_cmd_q14: np.ndarray | None = None
+        self.last_published_arm_packet: dict[str, np.ndarray] | None = None
 
         self._name_to_idx20 = {n: i for i, n in enumerate(REAL_JOINT_NAMES_20)}
 
@@ -719,8 +1312,10 @@ class Ros2StationIO6214:
             history=HistoryPolicy.KEEP_LAST,
             depth=5,
         )
+        qos_estop = qos_be if rel_norm == "best_effort" else qos_rel
+        self._estop_qos = qos_estop
 
-        # Joint states: primary RDAP JointsState + live /mc/whole_joint_states fallback
+        # Joint states: primary RDAP JointsState + legacy /mc/whole_joint_states fallback (arbitrated)
         self._node.create_subscription(
             JointsState,
             "/robot/topic/rdap/mc/whole_body/state",
@@ -731,29 +1326,29 @@ class Ros2StationIO6214:
             JointState, "/mc/whole_joint_states", self._on_mc_wjs, qos_be
         )
 
-        # F/T sensors: primary RDAP + live /mc/ft_states fallback
+        # F/T sensors: primary RDAP + legacy /mc/ft_states fallback (arbitrated)
         self._node.create_subscription(
             WrenchStamped,
             "/robot/topic/rdap/left_hand_ft",
-            lambda m: self._on_ft("L", m),
+            lambda m: self._on_ft("L", m, is_primary=True),
             qos_be,
         )
         self._node.create_subscription(
             WrenchStamped,
             "/robot/topic/rdap/right_hand_ft",
-            lambda m: self._on_ft("R", m),
+            lambda m: self._on_ft("R", m, is_primary=True),
             qos_be,
         )
         self._node.create_subscription(
             WrenchStamped,
             "/mc/ft_states/L_hand_ft",
-            lambda m: self._on_ft("L", m),
+            lambda m: self._on_ft("L", m, is_primary=False),
             qos_be,
         )
         self._node.create_subscription(
             WrenchStamped,
             "/mc/ft_states/R_hand_ft",
-            lambda m: self._on_ft("R", m),
+            lambda m: self._on_ft("R", m, is_primary=False),
             qos_be,
         )
 
@@ -768,9 +1363,9 @@ class Ros2StationIO6214:
             qos_be,
         )
 
-        # Physical E-stop
+        # Physical E-stop (BEST_EFFORT by default to match RDAP publisher QoS)
         self._node.create_subscription(
-            UInt8, "/emb/estop_key_state", self._on_estop, qos_rel
+            UInt8, "/emb/estop_key_state", self._on_estop, qos_estop
         )
 
         # Raw camera topics (zero H.264 decode latency)
@@ -812,14 +1407,34 @@ class Ros2StationIO6214:
         self._spin_thread.start()
 
     def _spin_loop(self) -> None:
-        while not self._stop_evt.is_set() and self._rclpy.ok():
-            try:
+        try:
+            while not self._stop_evt.is_set() and self._rclpy.ok():
                 self._rclpy.spin_once(self._node, timeout_sec=0.01)
-            except Exception as exc:
-                logger.warning("ROS2 spin_once error: %s", exc)
-                break
+        except Exception as exc:
+            tb = traceback.format_exc()
+            logger.error("ROS2 spin_once fatal error: %s\n%s", exc, tb)
+            with self._lock:
+                self._spin_failed_reason = f"{type(exc).__name__}: {exc}"
+        else:
+            if not self._stop_evt.is_set():
+                with self._lock:
+                    if self._spin_failed_reason is None:
+                        self._spin_failed_reason = "rclpy context exited unexpectedly"
+                        logger.error(
+                            "ROS2 spin loop exited unexpectedly: %s",
+                            self._spin_failed_reason,
+                        )
+
+    def _is_primary_active(self, key: str, now: float) -> bool:
+        ts = self._primary_topic_seen.get(key)
+        if ts is None:
+            return False
+        if self._primary_topic_hold_s <= 0.0:
+            return True
+        return (now - ts) <= self._primary_topic_hold_s
 
     def _on_wb_state(self, msg: Any) -> None:
+        now = time.monotonic()
         with self._lock:
             for js in msg.states:
                 idx = int(js.id)
@@ -827,11 +1442,18 @@ class Ros2StationIO6214:
                     self._q20[idx] = float(js.q)
                     self._dq20[idx] = float(js.dq)
                     self._tau20[idx] = float(js.tau)
-            self._rx_ts["joints"] = time.monotonic()
+            self._primary_topic_seen["joints"] = now
+            self._rx_ts["joints"] = now
             self._rx_counts["joints_rdap"] = self._rx_counts.get("joints_rdap", 0) + 1
 
     def _on_mc_wjs(self, msg: Any) -> None:
+        now = time.monotonic()
         with self._lock:
+            if self._is_primary_active("joints", now):
+                self._rx_counts["joints_mc_ignored"] = (
+                    self._rx_counts.get("joints_mc_ignored", 0) + 1
+                )
+                return
             for i, name in enumerate(msg.name):
                 idx = self._name_to_idx20.get(name)
                 if idx is not None:
@@ -841,19 +1463,30 @@ class Ros2StationIO6214:
                         self._dq20[idx] = float(msg.velocity[i])
                     if i < len(msg.effort):
                         self._tau20[idx] = float(msg.effort[i])
-            self._rx_ts["joints"] = time.monotonic()
+            self._rx_ts["joints"] = now
             self._rx_counts["joints_mc"] = self._rx_counts.get("joints_mc", 0) + 1
 
-    def _on_ft(self, side: str, msg: Any) -> None:
+    def _on_ft(self, side: str, msg: Any, *, is_primary: bool = True) -> None:
         w = msg.wrench
         arr = np.array(
             [w.force.x, w.force.y, w.force.z, w.torque.x, w.torque.y, w.torque.z],
             dtype=np.float64,
         )
+        now = time.monotonic()
+        key = f"ft_{side}"
         with self._lock:
+            if not is_primary and self._is_primary_active(key, now):
+                self._rx_counts[f"{key}_legacy_ignored"] = (
+                    self._rx_counts.get(f"{key}_legacy_ignored", 0) + 1
+                )
+                return
             self._ft_raw[side] = arr
-            self._rx_ts[f"ft_{side}"] = time.monotonic()
-            self._rx_counts[f"ft_{side}"] = self._rx_counts.get(f"ft_{side}", 0) + 1
+            if is_primary:
+                self._primary_topic_seen[key] = now
+            self._rx_ts[key] = now
+            count_key = f"{key}_rdap" if is_primary else f"{key}_legacy"
+            self._rx_counts[key] = self._rx_counts.get(key, 0) + 1
+            self._rx_counts[count_key] = self._rx_counts.get(count_key, 0) + 1
 
     def _on_grip(self, side: str, msg: Any) -> None:
         with self._lock:
@@ -862,20 +1495,15 @@ class Ros2StationIO6214:
             self._rx_counts[f"grip_{side}"] = self._rx_counts.get(f"grip_{side}", 0) + 1
 
     def _on_estop(self, msg: Any) -> None:
+        now = time.monotonic()
         with self._lock:
             self.estop_active = int(msg.data) != 0
+            self._rx_ts["estop"] = now
+            self._rx_counts["estop"] = self._rx_counts.get("estop", 0) + 1
 
     def _on_img(self, cam: str, msg: Any) -> None:
-        h, w = int(msg.height), int(msg.width)
-        enc = str(msg.encoding).lower()
-        buf = np.frombuffer(msg.data, dtype=np.uint8)
-        if enc in ("rgb8", "bgr8") and len(buf) >= h * w * 3:
-            img = buf[: h * w * 3].reshape(h, w, 3)
-            rgb = img if enc == "rgb8" else img[:, :, ::-1]
-        elif enc in ("rgba8", "bgra8") and len(buf) >= h * w * 4:
-            img = buf[: h * w * 4].reshape(h, w, 4)
-            rgb = img[:, :, :3] if enc == "rgba8" else img[:, :, 2::-1]
-        else:
+        rgb = unpack_ros_image_rgb(msg)
+        if rgb is None:
             return
         if cam == "head_cam":
             rgb = self.undist.process(rgb)
@@ -885,13 +1513,86 @@ class Ros2StationIO6214:
             self._rx_ts[cam] = time.monotonic()
             self._rx_counts[cam] = self._rx_counts.get(cam, 0) + 1
 
+    def is_estop_active(self, *, now: float | None = None) -> bool:
+        """Fail-closed E-stop query: True if engaged or heartbeat is missing/stale."""
+        t_now = time.monotonic() if now is None else float(now)
+        cfg = self.guard.cfg
+        with self._lock:
+            if self.estop_active:
+                return True
+            if not cfg.require_estop_heartbeat:
+                return False
+            ts = self._rx_ts.get("estop")
+            if ts is None:
+                return True
+            return (t_now - ts) > float(cfg.estop_staleness_timeout_s)
+
+    def check_health(self, *, now: float | None = None) -> dict[str, Any]:
+        """Inspect spin-thread liveness, E-stop heartbeat, and fail-closed sensor watchdog."""
+        t_now = time.monotonic() if now is None else float(now)
+        cfg = self.guard.cfg
+        spin_alive = bool(
+            self._spin_thread is not None and self._spin_thread.is_alive()
+        )
+        with self._lock:
+            spin_failed_reason = self._spin_failed_reason
+            estop_raw = bool(self.estop_active)
+            rx_ts = dict(self._rx_ts)
+
+        estop_ts = rx_ts.get("estop")
+        estop_hb_ok = (
+            True
+            if not cfg.require_estop_heartbeat
+            else (
+                estop_ts is not None
+                and (t_now - estop_ts) <= float(cfg.estop_staleness_timeout_s)
+            )
+        )
+
+        stale_reasons: list[str] = []
+        for key in ("joints", "ft_L", "ft_R", "grip_L", "grip_R"):
+            ts = rx_ts.get(key)
+            if ts is None:
+                stale_reasons.append(f"{key}=missing")
+            elif (t_now - ts) > float(cfg.sensor_staleness_timeout_s):
+                stale_reasons.append(f"{key}={t_now - ts:.2f}s")
+        if not self.allow_missing_cameras:
+            for cam in EXPECTED_CAMERAS:
+                ts = rx_ts.get(cam)
+                if ts is None:
+                    stale_reasons.append(f"{cam}=missing")
+                elif (t_now - ts) > float(cfg.image_staleness_timeout_s):
+                    stale_reasons.append(f"{cam}={t_now - ts:.2f}s")
+
+        sensor_ok = len(stale_reasons) == 0
+        sensor_reason = (
+            f"E_SENSOR_WATCHDOG_STALE({','.join(stale_reasons)})"
+            if stale_reasons
+            else ""
+        )
+        return {
+            "spin_alive": spin_alive,
+            "spin_failed_reason": spin_failed_reason,
+            "estop_active": estop_raw,
+            "estop_heartbeat_ok": estop_hb_ok,
+            "sensor_watchdog_ok": sensor_ok,
+            "sensor_watchdog_reason": sensor_reason,
+        }
+
     def wait_ready(self, timeout_s: float = 5.0) -> dict[str, Any]:
-        """Wait for mandatory live ROS2 streams and perform 0.5 s Probe-1 residual F/T tare."""
+        """Wait for mandatory fresh ROS2 streams (including E-stop) and perform 0.5 s residual tare."""
         required = ["joints", "ft_L", "ft_R", "grip_L", "grip_R"]
+        if self.guard.cfg.require_estop_heartbeat:
+            required.append("estop")
         if not self.allow_missing_cameras:
             required.extend(EXPECTED_CAMERAS)
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout_s:
+            health = self.check_health()
+            if health["spin_failed_reason"] or not health["spin_alive"]:
+                raise RuntimeError(
+                    f"ROS2 spin thread died during wait_ready: {health['spin_failed_reason'] or 'not_alive'}"
+                )
             with self._lock:
                 missing = [k for k in required if k not in self._rx_ts]
             if not missing:
@@ -972,13 +1673,76 @@ class Ros2StationIO6214:
         ).astype(np.float32)
         return state, imgs
 
-    def publish_cmd(self, cmd_16: np.ndarray) -> None:
+    def publish_cmd(
+        self,
+        cmd_16: np.ndarray,
+        *,
+        prev_cmd_14: np.ndarray | None = None,
+        dt_s: float = 1.0 / float(EXPECTED_CONTROL_HZ),
+        ft_l_norm_n: float | None = None,
+        ft_r_norm_n: float | None = None,
+    ) -> None:
         if (
             self._pub_arm is None
             or self._pub_grip_l is None
             or self._pub_grip_r is None
         ):
             return
+        q_clamped = clamp_arm_joint_targets(cmd_16[:14], self.guard.cfg)
+        with self._lock:
+            q20_now = self._q20.copy()
+            ft_l_cur = (
+                float(
+                    np.linalg.norm(
+                        (
+                            self.guard.strip_gravity_wrench(
+                                "L", self._ft_raw["L"], q20_now
+                            )
+                            - self._ft_tare["L"]
+                        )[:3]
+                    )
+                )
+                if ft_l_norm_n is None
+                else float(ft_l_norm_n)
+            )
+            ft_r_cur = (
+                float(
+                    np.linalg.norm(
+                        (
+                            self.guard.strip_gravity_wrench(
+                                "R", self._ft_raw["R"], q20_now
+                            )
+                            - self._ft_tare["R"]
+                        )[:3]
+                    )
+                )
+                if ft_r_norm_n is None
+                else float(ft_r_norm_n)
+            )
+        prev_q = (
+            np.asarray(prev_cmd_14, dtype=np.float64).reshape(14)
+            if prev_cmd_14 is not None
+            else (
+                self._last_cmd_q14
+                if self._last_cmd_q14 is not None
+                else q20_now[list(ARM_IDS_14)]
+            )
+        )
+        dq_ff = compute_smooth_clamped_dq(
+            q_clamped,
+            prev_q,
+            dt_s,
+            ft_l_norm_n=ft_l_cur,
+            ft_r_norm_n=ft_r_cur,
+        )
+        tau_ff = compute_arm_gravity_ff(
+            q_clamped,
+            q_torso_4=q20_now[:4],
+            gravity_ff_scale=self.gravity_ff_scale,
+            arm_mass_scale=self.arm_mass_scale,
+            robot_xml=self.robot_xml,
+        )
+
         now = self._node.get_clock().now().to_msg()
         msg = self._JointsControl()
         msg.header.stamp = now
@@ -986,18 +1750,19 @@ class Ros2StationIO6214:
         for k, jid in enumerate(ARM_IDS_14):
             j = self._Joint()
             j.id = int(jid)
-            j.q = float(cmd_16[k])
-            j.dq = 0.0
-            j.tau = 0.0
+            j.q = float(q_clamped[k])
+            j.dq = float(dq_ff[k])
+            j.tau = float(tau_ff[k])
             j.kp = float(PHASE4_ARM_KP_14[k])
             j.kd = float(PHASE4_ARM_KD_14[k])
             cmds.append(j)
         msg.cmds = cmds
         self._pub_arm.publish(msg)
 
+        g_clamped = np.clip(cmd_16[14:16], 0.0, 1.0)
         for pub, open_frac in (
-            (self._pub_grip_l, float(cmd_16[14])),
-            (self._pub_grip_r, float(cmd_16[15])),
+            (self._pub_grip_l, float(g_clamped[0])),
+            (self._pub_grip_r, float(g_clamped[1])),
         ):
             gmsg = self._GripCmd()
             gmsg.init = 0
@@ -1005,21 +1770,36 @@ class Ros2StationIO6214:
             gmsg.stop = 0
             gmsg.reset = 0
             gmsg.homing = 0
-            gmsg.pos = float(np.clip(open_frac, 0.0, 1.0) * 0.050)
+            gmsg.pos = float(open_frac * 0.050)
             gmsg.vel = 0.1
             gmsg.force = 90.0
             gmsg.cur = 0.0
             pub.publish(gmsg)
-        self.published_cmds.append(cmd_16.copy())
+        self._last_cmd_q14 = q_clamped.copy()
+        self.last_published_arm_packet = {
+            "q": q_clamped.copy(),
+            "dq": dq_ff.copy(),
+            "tau": tau_ff.copy(),
+        }
+        out_16 = np.concatenate(
+            [q_clamped.astype(np.float32), g_clamped.astype(np.float32)]
+        )
+        self.published_cmds.append(out_16)
 
     def hold_current_pose(self) -> None:
-        """Send bounded hold command at current actual joint angles before exiting (never drop torque)."""
+        """Send gravity-compensated zero-velocity hold at current pose before exiting."""
         if self._pub_arm is None:
             return
-        st, _ = self.read_obs(0)
-        hold_16 = np.concatenate([st[:14], st[42:44]]).astype(np.float32)
+        with self._lock:
+            q_arm = self._q20[list(ARM_IDS_14)].copy()
+            gl = float(np.clip(self._grip_pos["L"] / 0.050, 0.0, 1.0))
+            gr = float(np.clip(self._grip_pos["R"] / 0.050, 0.0, 1.0))
+        q_hold = clamp_arm_joint_targets(q_arm, self.guard.cfg)
+        hold_16 = np.concatenate(
+            [q_hold.astype(np.float32), np.array([gl, gr], dtype=np.float32)]
+        )
         for _ in range(5):
-            self.publish_cmd(hold_16)
+            self.publish_cmd(hold_16, prev_cmd_14=q_hold, dt_s=0.04)
             time.sleep(0.04)
 
     def close(self) -> None:
@@ -1044,11 +1824,14 @@ def run_station_episode(
     inject_step: int = -1,
     realtime: bool = False,
     task_prompt: str = DEFAULT_TASK_PROMPT,
+    safety_cfg: StationSafetyConfig | None = None,
 ) -> dict[str, Any]:
     """Run one guarded 25 Hz episode against the remote policy server and save structured logs."""
     client = MsgPackPolicyClient(server_url)
     hs = client.connect(validate_6214=True, expected_hz=EXPECTED_CONTROL_HZ)
-    guard = HardwareSafetyGuard(mode=mode)
+    # Explicit pre-motion handshake validation before opening robot I/O or issuing any motion.
+    validate_server_handshake(hs, expected_control_hz=EXPECTED_CONTROL_HZ)
+    guard = HardwareSafetyGuard(cfg=safety_cfg or StationSafetyConfig(), mode=mode)
     guard.reset()
 
     if mock_ros:
@@ -1088,51 +1871,104 @@ def run_station_episode(
         client.reset(episode_id, task_prompt)
         dt = 1.0 / float(EXPECTED_CONTROL_HZ)
         init_state, _ = io.read_obs(0)
-        prev_cmd = np.concatenate([init_state[:14], init_state[42:44]]).astype(
-            np.float32
-        )
+        prev_cmd = np.concatenate(
+            [
+                clamp_arm_joint_targets(init_state[:14], guard.cfg),
+                np.clip(init_state[42:44], 0.0, 1.0),
+            ]
+        ).astype(np.float32)
 
         chunk: np.ndarray | None = None
         chunk_cursor = 0
+        t_last_tick = time.monotonic()
 
         for step in range(int(max_steps)):
             if stop_requested.is_set():
                 break
             t_loop0 = time.perf_counter()
+
+            # Pre-infer spin & watchdog liveness check so dead ROS2 stops immediately.
+            pre_health = io.check_health() if hasattr(io, "check_health") else None
             state, imgs = io.read_obs(step)
             t_s = float(step * dt)
 
             rtt_ms = 0.0
             timed_out = False
-            if chunk is None or chunk_cursor >= min(replan_interval, len(chunk)):
-                try:
-                    chunk, rtt_ms, _ = client.infer(
-                        step=step,
-                        timestamp_s=t_s,
-                        state_56=state,
-                        images_rgb=imgs,
-                        task_prompt=task_prompt,
-                    )
-                    rtts_ms.append(rtt_ms)
-                    chunk_cursor = 0
-                except Exception as exc:
-                    logger.warning("Infer timeout/error at step %d: %s", step, exc)
-                    timed_out = True
-                    rtt_ms = guard.cfg.max_infer_rtt_ms + 1.0
+            did_fresh_infer = False
+            if (
+                pre_health is not None
+                and (
+                    pre_health.get("spin_failed_reason")
+                    or not pre_health.get("spin_alive", True)
+                    or pre_health.get("estop_active", False)
+                    or not pre_health.get("estop_heartbeat_ok", True)
+                    or not pre_health.get("sensor_watchdog_ok", True)
+                )
+            ):
+                raw_act = None
+            else:
+                if chunk is None or chunk_cursor >= min(replan_interval, len(chunk)):
+                    try:
+                        chunk, rtt_ms, _ = client.infer(
+                            step=step,
+                            timestamp_s=t_s,
+                            state_56=state,
+                            images_rgb=imgs,
+                            task_prompt=task_prompt,
+                        )
+                        rtts_ms.append(rtt_ms)
+                        chunk_cursor = 0
+                        did_fresh_infer = True
+                    except Exception as exc:
+                        logger.warning("Infer timeout/error at step %d: %s", step, exc)
+                        timed_out = True
+                        rtt_ms = guard.cfg.max_infer_rtt_ms + 1.0
 
-            raw_act = (
-                chunk[chunk_cursor] if (chunk is not None and not timed_out) else None
+                if chunk is not None and not timed_out and chunk_cursor < len(chunk):
+                    raw_act = chunk[chunk_cursor]
+                    chunk_cursor += 1
+                else:
+                    raw_act = None
+
+            # Re-check spin liveness, E-stop, and sensor watchdog AFTER potentially blocking RPC
+            # and integrate stall impulse over TRUE monotonic elapsed dt_s.
+            t_now = time.monotonic()
+            dt_elapsed_s = max(1e-3, t_now - t_last_tick)
+            t_last_tick = t_now
+            health = (
+                io.check_health(now=t_now)
+                if hasattr(io, "check_health")
+                else {
+                    "spin_alive": True,
+                    "spin_failed_reason": None,
+                    "estop_active": bool(io.estop_active),
+                    "estop_heartbeat_ok": True,
+                    "sensor_watchdog_ok": True,
+                    "sensor_watchdog_reason": "",
+                }
             )
-            chunk_cursor += 1
+            physical_estop = (
+                bool(io.is_estop_active(now=t_now))
+                if hasattr(io, "is_estop_active")
+                else bool(io.estop_active)
+            )
+            if health.get("estop_active"):
+                physical_estop = True
 
             res = guard.check_and_filter(
                 state_56=state,
                 raw_action_16=raw_act,
                 prev_cmd_16=prev_cmd,
-                dt_s=dt,
+                dt_s=dt_elapsed_s,
                 infer_rtt_ms=rtt_ms,
                 timed_out=timed_out,
-                physical_estop=bool(io.estop_active),
+                physical_estop=physical_estop,
+                spin_alive=bool(health.get("spin_alive", True)),
+                spin_failed_reason=health.get("spin_failed_reason"),
+                sensor_watchdog_ok=bool(health.get("sensor_watchdog_ok", True)),
+                sensor_watchdog_reason=str(health.get("sensor_watchdog_reason", "")),
+                estop_heartbeat_ok=bool(health.get("estop_heartbeat_ok", True)),
+                reused_action_chunk=not did_fresh_infer,
             )
 
             ts_log.append(t_s)
@@ -1149,18 +1985,28 @@ def run_station_episode(
                     {
                         "step": step,
                         "t_s": round(t_s, 3),
+                        "dt_elapsed_s": round(dt_elapsed_s, 4),
                         "reason": res.reason,
                         "ft_l_norm_n": round(res.ft_l_norm_n, 2),
                         "ft_r_norm_n": round(res.ft_r_norm_n, 2),
                         "wrist_tau_max_nm": round(res.wrist_tau_max_nm, 2),
+                        "stall_impulse_l_ns": round(res.stall_impulse_l_ns, 2),
+                        "stall_impulse_r_ns": round(res.stall_impulse_r_ns, 2),
                     }
                 )
                 io.hold_current_pose()
                 break
 
+            prev_cmd_before = prev_cmd
             prev_cmd = res.cmd_16
             if mode in ("hover", "live"):
-                io.publish_cmd(res.cmd_16)
+                io.publish_cmd(
+                    res.cmd_16,
+                    prev_cmd_14=prev_cmd_before[:14],
+                    dt_s=dt_elapsed_s,
+                    ft_l_norm_n=res.ft_l_norm_n,
+                    ft_r_norm_n=res.ft_r_norm_n,
+                )
 
             if realtime or not mock_ros:
                 sleep_s = dt - (time.perf_counter() - t_loop0)
@@ -1193,11 +2039,11 @@ def run_station_episode(
         "mode": mode,
         "mock_ros": bool(mock_ros),
         "server_url": server_url,
-        "contract_version": hs["contract_version"],
-        "control_hz": hs["control_hz"],
-        "backend": hs["backend"],
-        "weights_sha256": hs["weights_sha256"],
-        "inference_sha256": hs["inference_sha256"],
+        "contract_version": hs.get("contract_version", ""),
+        "control_hz": hs.get("control_hz", EXPECTED_CONTROL_HZ),
+        "backend": hs.get("backend", ""),
+        "weights_sha256": hs.get("weights_sha256", ""),
+        "inference_sha256": hs.get("inference_sha256", ""),
         "io_ready": io_ready_info,
         "steps_executed": len(ts_log),
         "motors_commanded": len(io.published_cmds),

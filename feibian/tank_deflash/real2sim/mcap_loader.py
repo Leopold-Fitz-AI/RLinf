@@ -48,6 +48,12 @@ CAM_TOPICS: dict[str, str] = {
 DEFAULT_STEREO_CALIB_PATH = (
     Path(__file__).resolve().parent / "calib" / "stereo_params.json"
 )
+DEFAULT_WRIST_INTRINSICS_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "batch_datagen"
+    / "calib"
+    / "wrist_intrinsics_6214.json"
+)
 
 
 def _align_cdr(p: int, a: int) -> int:
@@ -164,17 +170,136 @@ def decode_h264_rgb(vbytes: bytes) -> np.ndarray:
     return frames[0].to_ndarray(format="rgb24")
 
 
+def _try_import_cv2():
+    try:
+        import cv2
+
+        return cv2
+    except Exception:
+        return None
+
+
+def _pad_dist_coeffs_8(raw_dist: list[float] | tuple[float, ...] | np.ndarray) -> np.ndarray:
+    dist = np.zeros(8, dtype=np.float64)
+    arr = np.asarray(raw_dist, dtype=np.float64).ravel()
+    n = min(arr.size, 8)
+    if n > 0:
+        dist[:n] = arr[:n]
+    return dist
+
+
+def _build_numpy_undistort_maps(
+    k_raw: np.ndarray,
+    dist: np.ndarray,
+    k_new: np.ndarray,
+    size_wh: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact OpenCV 8-parameter rational-polynomial inverse remap grids in pure NumPy."""
+    w, h = int(size_wh[0]), int(size_wh[1])
+    u_grid, v_grid = np.meshgrid(
+        np.arange(w, dtype=np.float64),
+        np.arange(h, dtype=np.float64),
+    )
+    xn = (u_grid - float(k_new[0, 2])) / float(k_new[0, 0])
+    yn = (v_grid - float(k_new[1, 2])) / float(k_new[1, 1])
+    r2 = xn * xn + yn * yn
+    r4 = r2 * r2
+    r6 = r4 * r2
+    k1, k2, p1, p2, k3, k4, k5, k6 = (float(v) for v in _pad_dist_coeffs_8(dist))
+    num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+    radial = num / np.where(np.abs(den) > 1e-12, den, 1.0)
+    xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+    yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+    map_x = (float(k_raw[0, 0]) * xd + float(k_raw[0, 2])).astype(np.float32)
+    map_y = (float(k_raw[1, 1]) * yd + float(k_raw[1, 2])).astype(np.float32)
+    return map_x, map_y
+
+
+def _numpy_bilinear_remap(
+    rgb: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+) -> np.ndarray:
+    """Bilinear image remap with zero-border padding matching ``cv2.remap(..., INTER_LINEAR)``."""
+    h, w = rgb.shape[:2]
+    x0 = np.floor(map_x).astype(np.int32)
+    y0 = np.floor(map_y).astype(np.int32)
+    wx = (map_x - x0).astype(np.float32)[..., None]
+    wy = (map_y - y0).astype(np.float32)[..., None]
+    x1 = x0 + 1
+    y1 = y0 + 1
+
+    valid = (x0 >= 0) & (x1 < w) & (y0 >= 0) & (y1 < h)
+    x0c = np.clip(x0, 0, w - 1)
+    x1c = np.clip(x1, 0, w - 1)
+    y0c = np.clip(y0, 0, h - 1)
+    y1c = np.clip(y1, 0, h - 1)
+
+    p00 = rgb[y0c, x0c].astype(np.float32)
+    p10 = rgb[y0c, x1c].astype(np.float32)
+    p01 = rgb[y1c, x0c].astype(np.float32)
+    p11 = rgb[y1c, x1c].astype(np.float32)
+
+    top = p00 * (1.0 - wx) + p10 * wx
+    bot = p01 * (1.0 - wx) + p11 * wx
+    out = np.where(valid[..., None], top * (1.0 - wy) + bot * wy, 0.0)
+    return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
+
+
+def _resolve_stereo_size(
+    data: dict,
+    cam_dict: dict,
+    pub_dict: dict,
+) -> tuple[int, int]:
+    """Read stereo frame ``(width, height)`` from calibration metadata without hardcoding 1280x720."""
+    for src in (cam_dict, data, pub_dict):
+        w = src.get("width")
+        h = src.get("height")
+        if w is not None and h is not None and int(w) > 0 and int(h) > 0:
+            return int(w), int(h)
+    cx = float(cam_dict.get("cx", pub_dict.get("cx", 640.0)))
+    cy = float(cam_dict.get("cy", pub_dict.get("cy", 360.0)))
+    if cx > 800.0 or cy > 600.0:
+        return (1920, 1536)
+    return (1280, 720)
+
+
+def _resolve_stereo_cam_key(data: dict, cam_key: str | None) -> str:
+    """Select calibrated stereo intrinsics block (respecting explicit ``camR`` and 6214 Probe-4 swap)."""
+    if cam_key is not None:
+        if cam_key not in data:
+            raise KeyError(
+                f"Stereo camera key {cam_key!r} not found in calibration JSON "
+                f"(available: {sorted(data.keys())})"
+            )
+        return cam_key
+    explicit = data.get("left_cam_intrinsics_key")
+    if isinstance(explicit, str) and explicit in data:
+        return explicit
+    if bool(data.get("publish_is_rectified", False)):
+        return "camL" if "camL" in data else "camR"
+    # Station 6214 factory stereo_params.json (v1.1.16) has camL/camR swapped per Probe 4 BA proof.
+    if str(data.get("version", "")) == "1.1.16" and "camR" in data:
+        return "camR"
+    return "camL" if "camL" in data else "camR"
+
+
 @dataclass(frozen=True)
 class StereoLeftUndistorter:
-    """Undistorts raw 1280x720 stereo_left frames using real 6214 calibration + fixed ROI crop."""
+    """Undistorts raw stereo frames (6214 ``camR`` or 0980 ``camL``/``camR``) or crops rectified streams."""
 
     k_raw: np.ndarray
     dist: np.ndarray
     k_new: np.ndarray
-    map1: np.ndarray
-    map2: np.ndarray
-    roi_xyxy: tuple[int, int, int, int]  # (x0, y0, x1, y1) on undistorted 1280x720
+    map1: np.ndarray | None
+    map2: np.ndarray | None
+    roi_xyxy: tuple[int, int, int, int]  # (x0, y0, x1, y1) on undistorted/rectified frame
     raw_size: tuple[int, int] = (1280, 720)
+    cam_key: str = "camR"
+    input_is_rectified: bool = False
+    np_map_x: np.ndarray | None = None
+    np_map_y: np.ndarray | None = None
 
     @classmethod
     def from_json(
@@ -183,36 +308,88 @@ class StereoLeftUndistorter:
         top_crop_frac: float = 0.28,
         side_crop_frac: float = 0.298,
         alpha: float = 0.0,
-        cam_key: str = "camL",
+        cam_key: str | None = None,
         isotropic: bool = True,
+        input_is_rectified: bool | None = None,
+        use_publish_params_fov: bool = True,
     ) -> "StereoLeftUndistorter":
-        """Build undistorter for 6214 stereo_left_h264 from calibrated stereo_params.json."""
-        data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
-        c = data[cam_key]
-        k_raw = np.array(
-            [[c["fx"], 0.0, c["cx"]], [0.0, c["fy"], c["cy"]], [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
-        dist = np.array(c["distortion_coeffs"][:8], dtype=np.float64)
-        w, h = 1280, 720
-        import cv2
+        """Build undistorter/cropper from a station ``stereo_params*.json`` file.
 
-        if isotropic:
-            # Square-pixel centered pinhole (0.00% black border at fy=428.45) matching MuJoCo camera geometry
-            f_iso = float(c["fy"])
-            k_new = np.array(
-                [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
-                dtype=np.float64,
-            )
-        else:
-            k_new, _ = cv2.getOptimalNewCameraMatrix(k_raw, dist, (w, h), alpha, (w, h))
-        map1, map2 = cv2.initUndistortRectifyMap(
-            k_raw, dist, None, k_new, (w, h), cv2.CV_16SC2
+        Distinguishes raw sensor streams (undistorted with ``camR`` or ``camL`` parameters)
+        from already-rectified ``publish_params`` streams (such as 0980 where
+        ``publish_is_rectified=True``), preventing both double-undistortion and the
+        15.89 deg FOV mismatch between ``camL.fy`` (74.17 deg) and ``publish_params.fy`` (90.06 deg).
+        """
+        data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+        pub = data.get("publish_params") or {}
+        resolved_key = _resolve_stereo_cam_key(data, cam_key)
+        c = data[resolved_key]
+        w, h = _resolve_stereo_size(data, c, pub)
+
+        is_rectified = (
+            bool(data.get("publish_is_rectified", pub.get("is_rectified", False)))
+            if input_is_rectified is None
+            else bool(input_is_rectified)
         )
+
         x0 = int(round(w * side_crop_frac))
         x1 = int(round(w * (1.0 - side_crop_frac)))
         y0 = int(round(h * top_crop_frac))
         y1 = h
+
+        if is_rectified:
+            src = pub if (pub.get("fx") and pub.get("fy")) else c
+            fx = float(src["fx"])
+            fy = float(src["fy"])
+            cx = float(src.get("cx", 0.5 * w))
+            cy = float(src.get("cy", 0.5 * h))
+            k_rect = np.array(
+                [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64
+            )
+            return cls(
+                k_raw=k_rect,
+                dist=np.zeros(8, dtype=np.float64),
+                k_new=k_rect.copy(),
+                map1=None,
+                map2=None,
+                roi_xyxy=(x0, y0, x1, y1),
+                raw_size=(w, h),
+                cam_key=resolved_key,
+                input_is_rectified=True,
+                np_map_x=None,
+                np_map_y=None,
+            )
+
+        k_raw = np.array(
+            [[c["fx"], 0.0, c["cx"]], [0.0, c["fy"], c["cy"]], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        dist = _pad_dist_coeffs_8(c.get("distortion_coeffs", ()))
+        cv2 = _try_import_cv2()
+
+        if isotropic:
+            if use_publish_params_fov and float(pub.get("fy", 0.0)) > 1.0:
+                f_iso = float(pub["fy"])
+            else:
+                f_iso = float(c["fy"])
+            k_new = np.array(
+                [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+        elif cv2 is not None:
+            k_new, _ = cv2.getOptimalNewCameraMatrix(k_raw, dist, (w, h), alpha, (w, h))
+        else:
+            k_new = k_raw.copy()
+
+        if cv2 is not None:
+            map1, map2 = cv2.initUndistortRectifyMap(
+                k_raw, dist, None, k_new, (w, h), cv2.CV_16SC2
+            )
+            np_map_x, np_map_y = None, None
+        else:
+            map1, map2 = None, None
+            np_map_x, np_map_y = _build_numpy_undistort_maps(k_raw, dist, k_new, (w, h))
+
         return cls(
             k_raw=k_raw,
             dist=dist,
@@ -221,6 +398,10 @@ class StereoLeftUndistorter:
             map2=map2,
             roi_xyxy=(x0, y0, x1, y1),
             raw_size=(w, h),
+            cam_key=resolved_key,
+            input_is_rectified=False,
+            np_map_x=np_map_x,
+            np_map_y=np_map_y,
         )
 
     @property
@@ -230,7 +411,7 @@ class StereoLeftUndistorter:
 
     @property
     def cropped_fovy_deg(self) -> float:
-        """Exact vertical FOV (deg) of the cropped undistorted stereo_left pinhole camera."""
+        """Exact vertical FOV (deg) of the cropped undistorted stereo pinhole camera."""
         _, y0, _, y1 = self.roi_xyxy
         h_crop = float(y1 - y0)
         fy = float(self.k_new[1, 1])
@@ -242,12 +423,21 @@ class StereoLeftUndistorter:
         return math.degrees(2.0 * math.atan(0.5 * self.raw_size[1] / fy))
 
     def undistort(self, rgb: np.ndarray) -> np.ndarray:
-        import cv2
-
-        return cv2.remap(rgb, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
+        if self.input_is_rectified:
+            return np.ascontiguousarray(rgb)
+        if (rgb.shape[1], rgb.shape[0]) != self.raw_size:
+            raise ValueError(
+                f"Expected stereo image of size {self.raw_size} (W,H), got {(rgb.shape[1], rgb.shape[0])}"
+            )
+        cv2 = _try_import_cv2()
+        if cv2 is not None and self.map1 is not None and self.map2 is not None:
+            return cv2.remap(rgb, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
+        if self.np_map_x is not None and self.np_map_y is not None:
+            return _numpy_bilinear_remap(rgb, self.np_map_x, self.np_map_y)
+        return np.ascontiguousarray(rgb)
 
     def crop_rendered(self, full_rgb: np.ndarray) -> np.ndarray:
-        """Apply the exact same proportional ROI crop to a full-frame (16:9) rendered image."""
+        """Apply the exact same proportional ROI crop to a full-frame rendered image."""
         h, w = full_rgb.shape[:2]
         rw, rh = self.raw_size
         x0, y0, x1, y1 = self.roi_xyxy
@@ -261,6 +451,88 @@ class StereoLeftUndistorter:
         undist = self.undistort(rgb)
         x0, y0, x1, y1 = self.roi_xyxy
         return undist[y0:y1, x0:x1]
+
+
+@dataclass(frozen=True)
+class D405WristUndistorter:
+    """Optional RealSense D405 wrist camera undistorter backed by ``wrist_intrinsics_6214.json``."""
+
+    cam_name: str
+    k_raw: np.ndarray
+    dist: np.ndarray
+    k_new: np.ndarray
+    map1: np.ndarray | None
+    map2: np.ndarray | None
+    raw_size: tuple[int, int] = (640, 480)
+    np_map_x: np.ndarray | None = None
+    np_map_y: np.ndarray | None = None
+
+    @classmethod
+    def from_json(
+        cls,
+        calib_path: Path = DEFAULT_WRIST_INTRINSICS_PATH,
+        cam_name: str = "L_wrist_cam",
+        isotropic: bool = True,
+    ) -> "D405WristUndistorter":
+        """Load D405 ``K``/``D`` distortion parameters for ``L_wrist_cam`` or ``R_wrist_cam``."""
+        data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+        if cam_name not in data:
+            raise KeyError(
+                f"Wrist camera {cam_name!r} not found in {calib_path} (available: {sorted(data.keys())})"
+            )
+        entry = data[cam_name]
+        w = int(entry.get("width", 640))
+        h = int(entry.get("height", 480))
+        k_raw = np.asarray(entry["K"], dtype=np.float64).reshape(3, 3)
+        dist = _pad_dist_coeffs_8(entry.get("D", ()))
+
+        if isotropic:
+            f_iso = float(k_raw[1, 1])
+            k_new = np.array(
+                [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+        else:
+            k_new = k_raw.copy()
+
+        cv2 = _try_import_cv2()
+        if cv2 is not None:
+            map1, map2 = cv2.initUndistortRectifyMap(
+                k_raw, dist, None, k_new, (w, h), cv2.CV_16SC2
+            )
+            np_map_x, np_map_y = None, None
+        else:
+            map1, map2 = None, None
+            np_map_x, np_map_y = _build_numpy_undistort_maps(k_raw, dist, k_new, (w, h))
+
+        return cls(
+            cam_name=cam_name,
+            k_raw=k_raw,
+            dist=dist,
+            k_new=k_new,
+            map1=map1,
+            map2=map2,
+            raw_size=(w, h),
+            np_map_x=np_map_x,
+            np_map_y=np_map_y,
+        )
+
+    @property
+    def full_fovy_deg(self) -> float:
+        fy = float(self.k_new[1, 1])
+        return math.degrees(2.0 * math.atan(0.5 * self.raw_size[1] / fy))
+
+    def undistort(self, rgb: np.ndarray) -> np.ndarray:
+        if (rgb.shape[1], rgb.shape[0]) != self.raw_size:
+            raise ValueError(
+                f"Expected wrist image of size {self.raw_size} (W,H), got {(rgb.shape[1], rgb.shape[0])}"
+            )
+        cv2 = _try_import_cv2()
+        if cv2 is not None and self.map1 is not None and self.map2 is not None:
+            return cv2.remap(rgb, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
+        if self.np_map_x is not None and self.np_map_y is not None:
+            return _numpy_bilinear_remap(rgb, self.np_map_x, self.np_map_y)
+        return np.ascontiguousarray(rgb)
 
 
 @dataclass

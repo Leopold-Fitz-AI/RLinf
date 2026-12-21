@@ -34,6 +34,7 @@ Wraps ``TankDeflashTask`` with:
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from pathlib import Path
 from typing import Any
@@ -99,6 +100,19 @@ def _normalize(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
     return v / n
 
 
+def _copy_plain(val: Any) -> Any:
+    """Zero-pickle shallow/recursive copy for plain scalar/list/dict/ndarray metric fields."""
+    if isinstance(val, np.ndarray):
+        return val.copy()
+    if isinstance(val, dict):
+        return {k: _copy_plain(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_copy_plain(v) for v in val]
+    if isinstance(val, set):
+        return set(val)
+    return val
+
+
 def _collect_subtree_bodies(model: mujoco.MjModel, root_bid: int) -> list[int]:
     """Return sorted body IDs in the kinematic subtree rooted at ``root_bid``."""
     bodies = [int(root_bid)]
@@ -152,8 +166,18 @@ class CalibratedDeflashEnv:
         self.control_mode: ControlMode = (
             control_mode if isinstance(control_mode, ControlMode) else ControlMode(control_mode)
         )
-        self.calib: dict[str, Any] = load_calibration_bundle(calib_dir)
+        self.calib: dict[str, Any] = load_calibration_bundle(
+            calib_dir, station=self.station_spec.kind
+        )
         self.mit_params: MitPhase4Params = _resolve_mit_params(self.calib)
+        ft_grav = self.calib.get("ft_gravity") or {}
+        self._ft_R_sensor_from_mjsite: dict[str, np.ndarray] = {}
+        for s in _ARM_SIDES:
+            raw_r = (ft_grav.get(s) or {}).get("R_sensor_from_mjsite")
+            if raw_r is not None:
+                self._ft_R_sensor_from_mjsite[s] = np.asarray(raw_r, dtype=np.float64).reshape(3, 3)
+            else:
+                self._ft_R_sensor_from_mjsite[s] = np.eye(3, dtype=np.float64)
 
         task_cfg = TaskConfig(
             gripper_mode=self.station_spec.gripper_mode,
@@ -165,6 +189,9 @@ class CalibratedDeflashEnv:
             render_height=int(render_height),
         )
         self.task: TankDeflashTask = TankDeflashTask(task_cfg)
+        self._task_metrics_fields: tuple[str, ...] = tuple(
+            f.name for f in dataclasses.fields(self.task.metrics)
+        )
         self.task.torso_work_q = np.asarray(self.station_spec.torso_work_q, dtype=np.float64).copy()
         self.model: mujoco.MjModel = self.task.model
         self.data: mujoco.MjData = self.task.data
@@ -430,17 +457,17 @@ class CalibratedDeflashEnv:
             native_wh = hopt.get("native_wh")
             if native_wh and len(native_wh) >= 2 and float(native_wh[1]) > 1.0:
                 img_h = float(native_wh[1])
-            elif float(pub.get("cy", 0.0)) > 500.0:
-                img_h = 2.0 * float(pub["cy"])
+            elif self.station_spec.kind == StationKind.FRONT_95CM:
+                img_h = 2.0 * float(pub["cy"]) if float(pub.get("cy", 0.0)) > 500.0 else 1536.0
             else:
                 img_h = 720.0
             if fy > 1.0:
                 self.model.cam_fovy[head_cid] = float(
                     np.rad2deg(2.0 * math.atan(img_h / (2.0 * fy)))
                 )
+            elif hopt.get("fovy") is not None:
+                self.model.cam_fovy[head_cid] = float(hopt["fovy"])
             if not self._scene_has_baked_calib:
-                if hopt.get("fovy") is not None and fy <= 1.0:
-                    self.model.cam_fovy[head_cid] = float(hopt["fovy"])
                 rpy_deg = hopt.get("rpy_delta_deg")
                 if rpy_deg and any(abs(float(v)) > 1e-9 for v in rpy_deg):
                     dq = _euler_xyz_to_quat(*[math.radians(float(v)) for v in rpy_deg])
@@ -539,6 +566,32 @@ class CalibratedDeflashEnv:
             if new_mode == ControlMode.POSITION_FF:
                 self.command_arm(s, q_now)
 
+    def sync_controllers_to_current_state(self) -> None:
+        """Resynchronize arm targets, MIT lag buffers, and gripper filters to live ``data.qpos``."""
+        stroke = float(self.mit_params.gripper_stroke_m)
+        grip_frac = self.read_gripper_open_frac()
+        n_del = self._mit_delay_steps
+        for idx, s in enumerate(_ARM_SIDES):
+            q_now = self.get_arm_qpos(s)
+            self._q_cmd[s] = q_now.copy()
+            self._q_cmd_prev_step[s] = q_now.copy()
+            self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+            self._qd_explicit[s] = False
+            if n_del > 0:
+                self._mit_q_buf[s][:] = q_now[None, :]
+                self._mit_qd_buf[s][:] = 0.0
+                self._mit_buf_ptr[s] = 0
+            frac = float(grip_frac[idx])
+            self._grip_cmd_frac[s] = frac
+            if s in self._grip_filters:
+                self._grip_filters[s].reset(stroke * frac)
+        self._vel_ff_hold_arms.clear()
+        self._last_ft_ext["L"] = self.read_canonical_ft_wrench("L")
+        self._last_ft_ext["R"] = self.read_canonical_ft_wrench("R")
+        if self.control_mode == ControlMode.POSITION_FF:
+            for s in _ARM_SIDES:
+                self.command_arm(s, self._q_cmd[s])
+
     def _init_controllers(self, deadtime_s: float, speed_mps: float) -> None:
         """Initialize 500 Hz MIT transport-lag buffers and EtherCAT gripper delay filters."""
         dt = float(self.model.opt.timestep)
@@ -608,15 +661,113 @@ class CalibratedDeflashEnv:
         tm.peak_press_hold_force = 0.0
         tm.whole_body_peak_tank_force_n = 0.0
         tm.soft_top_hits = 0
+        tm.front_edge_pressed_neg_y = False
+        tm.front_edge_pressed_pos_y = False
         tm.safety_stop = False
+        if hasattr(self.task, "_front_edge_pressed"):
+            self.task._front_edge_pressed = {"neg_y": False, "pos_y": False}
+        if hasattr(self.task, "_last_press_top_fn"):
+            self.task._last_press_top_fn = 0.0
         if hasattr(tm, "camera_flash_peak_n"):
             tm.camera_flash_peak_n = {}
         if hasattr(tm, "first_failures_s"):
             tm.first_failures_s.clear()
 
+    def _apply_seeded_sticky_seams(self, spec: EpisodeSpec) -> None:
+        """Select sticky seam spots deterministically from ``spec.seed`` when DR scaling is active.
+
+        When ``spec.sticky_force_scale == 1.0``, keeps nominal representative sticky spots
+        for backward compatibility with nominal regression tests; whenever DR perturbs
+        ``sticky_force_scale != 1.0``, re-samples sticky spot locations deterministically
+        from ``spec.seed`` and scales their fracture force & impulse.
+        """
+        t = self.task
+        adh_lvl = str(spec.adhesion_level).lower()
+        sticky_scale = float(spec.sticky_force_scale)
+        if adh_lvl == "off" or abs(sticky_scale - 1.0) <= 1e-6:
+            return
+
+        is_cooled = str(spec.thermal_state).lower() == "cooled"
+        lvl_mult = 1.20 if adh_lvl == "heavy" else 1.0
+        f_sticky_mult = (
+            float(t.cfg.seam_sticky_force_mult_cooled)
+            if is_cooled
+            else float(t.cfg.seam_sticky_force_mult_warm)
+        ) * lvl_mult
+        imp_sticky_mult = float(t.cfg.seam_sticky_impulse_mult) * lvl_mult
+        str_sticky_mult = float(t.cfg.seam_sticky_stretch_mult)
+
+        # Undo fixed randomize=False sticky spots before sampling seed-deterministic spots
+        for eq in list(t._sticky_seam_eqs):
+            if abs(f_sticky_mult) > 1e-9:
+                t.eq_break_force[eq] /= f_sticky_mult
+            if abs(imp_sticky_mult) > 1e-9:
+                t.eq_fracture_impulse[eq] /= imp_sticky_mult
+            if abs(str_sticky_mult) > 1e-9:
+                t.eq_break_stretch[eq] /= str_sticky_mult
+        t._sticky_seam_eqs = set()
+
+        rng = np.random.default_rng(int(spec.seed) & 0xFFFFFFFF)
+        neg_eqs = t.seam_eqs.get("neg_y", [])
+        neg_cols = t.seam_col_indices.get("neg_y", list(range(len(neg_eqs))))
+        cand_neg = [
+            (idx, eq)
+            for idx, eq in enumerate(neg_eqs)
+            if eq not in t.clip_eq_meta and 3 <= neg_cols[idx] <= 21
+        ]
+        n_neg = min(int(t.cfg.seam_sticky_count_neg_y), len(cand_neg))
+        if n_neg > 0:
+            picks = rng.choice(len(cand_neg), size=n_neg, replace=False)
+            for idx_pick in picks:
+                eq = cand_neg[int(idx_pick)][1]
+                t.eq_break_force[eq] *= f_sticky_mult
+                t.eq_fracture_impulse[eq] *= imp_sticky_mult
+                t.eq_break_stretch[eq] *= str_sticky_mult
+                t._sticky_seam_eqs.add(eq)
+
+        pos_eqs = t.seam_eqs.get("pos_y", [])
+        pos_cols = t.seam_col_indices.get("pos_y", list(range(len(pos_eqs))))
+        cand_pos = [
+            (idx, eq)
+            for idx, eq in enumerate(pos_eqs)
+            if 4 <= pos_cols[idx] <= 16
+        ]
+        n_pos = min(int(t.cfg.seam_sticky_count_pos_y), len(cand_pos))
+        if n_pos > 0:
+            picks = rng.choice(len(cand_pos), size=n_pos, replace=False)
+            for idx_pick in picks:
+                eq = cand_pos[int(idx_pick)][1]
+                t.eq_break_force[eq] *= f_sticky_mult
+                t.eq_fracture_impulse[eq] *= imp_sticky_mult
+                t.eq_break_stretch[eq] *= str_sticky_mult
+                t._sticky_seam_eqs.add(eq)
+
+        sticky_scale = float(spec.sticky_force_scale)
+        if abs(sticky_scale - 1.0) > 1e-6 and t._sticky_seam_eqs:
+            for eq in t._sticky_seam_eqs:
+                t.eq_break_force[eq] *= sticky_scale
+                t.eq_fracture_impulse[eq] *= sticky_scale
+        t.metrics.sticky_seam_spots = len(t._sticky_seam_eqs)
+
     # ------------------------------------------------------------------ reset
     def reset_episode(self, spec: EpisodeSpec) -> dict[str, Any]:
         """Reset physics, re-apply calibrated DR after ``task.reset()``, and settle gently."""
+        spec_station = (
+            spec.station if isinstance(spec.station, StationKind) else StationKind(spec.station)
+        )
+        if spec_station != self.station_spec.kind:
+            raise ValueError(
+                f"EpisodeSpec station {spec_station.value!r} does not match "
+                f"environment station {self.station_spec.kind.value!r}"
+            )
+        spec_mode = (
+            spec.control_mode
+            if isinstance(spec.control_mode, ControlMode)
+            else ControlMode(spec.control_mode)
+        )
+        if spec_mode != self.control_mode:
+            self.control_mode = spec_mode
+
         self._current_spec = spec
 
         # Ensure baseline position actuators while task.reset() runs its internal drape settle
@@ -645,12 +796,8 @@ class CalibratedDeflashEnv:
         self._apply_arm_mass_scale_idempotent()
         self._apply_camera_calibration_idempotent()
 
-        # Scale sticky seam spots deterministically by spec.sticky_force_scale
-        sticky_scale = float(spec.sticky_force_scale)
-        if abs(sticky_scale - 1.0) > 1e-6 and self.task._sticky_seam_eqs:
-            for eq in self.task._sticky_seam_eqs:
-                self.task.eq_break_force[eq] *= sticky_scale
-                self.task.eq_fracture_impulse[eq] *= sticky_scale
+        # Deterministically seed sticky seam locations from spec.seed & scale by sticky_force_scale
+        self._apply_seeded_sticky_seams(spec)
 
         # Place robot base (explicit spec.base_se2 or corridor default for spec.skill),
         # torso, waist, home arms, open grippers
@@ -774,6 +921,8 @@ class CalibratedDeflashEnv:
             "grip_state_2": self.read_gripper_open_frac(),
             "ft_ext_L_6": self._last_ft_ext["L"].copy(),
             "ft_ext_R_6": self._last_ft_ext["R"].copy(),
+            "ft_sensor_L_6": self.canonical_to_real_sensor_ft("L", self._last_ft_ext["L"]),
+            "ft_sensor_R_6": self.canonical_to_real_sensor_ft("R", self._last_ft_ext["R"]),
             "eq_active": self.data.eq_active.astype(np.uint8).copy(),
             "ee_mass": dict(self.ee_mass),
         }
@@ -959,7 +1108,12 @@ class CalibratedDeflashEnv:
                 plc_fn += abs(float(cf[0]))
         return plc_fn, self_fn
 
-    def _step_single_substep(self, *, run_fracture: bool = True) -> tuple[Any, ...]:
+    def _step_single_substep(
+        self,
+        *,
+        run_fracture: bool = True,
+        update_front_edge_metrics: bool = True,
+    ) -> tuple[Any, ...]:
         mujoco.mj_step1(self.model, self.data)
         self._update_torso_gravity_ff_substep()
         self._step_gripper_filters_substep()
@@ -970,6 +1124,23 @@ class CalibratedDeflashEnv:
         mujoco.mj_step2(self.model, self.data)
         scan = self.task._scan_substep_contacts()
         self._last_substep_plc_fn, self._last_substep_self_fn = self._scan_extra_substep_contacts()
+        if update_front_edge_metrics and run_fracture:
+            press_top_fn = float(scan[3])
+            sub_soft_top = bool(scan[8])
+            if self.task._active_front_press is not None:
+                press_side_active = self.task._active_front_press[1]
+                if press_top_fn > float(self.task.cfg.max_press_force_limit_n):
+                    sub_soft_top = True
+                elif press_top_fn >= 12.0:
+                    self.task._front_edge_pressed[press_side_active] = True
+            if sub_soft_top:
+                self.task.metrics.soft_top_hits += 1
+            self.task.metrics.front_edge_pressed_neg_y = bool(
+                self.task._front_edge_pressed["neg_y"]
+            )
+            self.task.metrics.front_edge_pressed_pos_y = bool(
+                self.task._front_edge_pressed["pos_y"]
+            )
         clamp_map = scan[10]
         self.task._last_clamp_map = clamp_map
         if run_fracture:
@@ -1077,7 +1248,7 @@ class CalibratedDeflashEnv:
                 top_hit,
                 tilt_deg,
                 _clamp_map,
-            ) = self._step_single_substep(run_fracture=True)
+            ) = self._step_single_substep(run_fracture=True, update_front_edge_metrics=False)
 
             acc_ft_L += self.read_canonical_ft_wrench("L")
             acc_ft_R += self.read_canonical_ft_wrench("R")
@@ -1126,8 +1297,19 @@ class CalibratedDeflashEnv:
         ft_ext_R = acc_ft_R * inv_n
         self._last_ft_ext["L"] = ft_ext_L
         self._last_ft_ext["R"] = ft_ext_R
+        ft_sensor_L = self.canonical_to_real_sensor_ft("L", ft_ext_L)
+        ft_sensor_R = self.canonical_to_real_sensor_ft("R", ft_ext_R)
         tfn_L_avg = tfn_L * inv_n
         tfn_R_avg = tfn_R * inv_n
+
+        # Match TankDeflashTask.step() 50 Hz front-edge overpressure & engagement check
+        wb_press_top_avg = wb_press_top_sum * inv_n
+        if self.task._active_front_press is not None:
+            press_side_active = self.task._active_front_press[1]
+            if wb_press_top_avg > float(self.task.cfg.max_press_force_limit_n):
+                wb_soft_top = True
+            elif wb_press_top_avg >= 12.0:
+                self.task._front_edge_pressed[press_side_active] = True
 
         # Keep task's filtered wrench gravity-free (rotated into TCP frame) so task audits stay accurate
         for s, ft_ext in (("L", ft_ext_L), ("R", ft_ext_R)):
@@ -1195,6 +1377,8 @@ class CalibratedDeflashEnv:
             ),
             "ft_ext_L_6": ft_ext_L.copy(),
             "ft_ext_R_6": ft_ext_R.copy(),
+            "ft_sensor_L_6": ft_sensor_L,
+            "ft_sensor_R_6": ft_sensor_R,
             "eq_active": self.data.eq_active.astype(np.uint8).copy(),
             "phase_id": int(phase),
         }
@@ -1262,6 +1446,23 @@ class CalibratedDeflashEnv:
                 t_w += t_hand_on_env
 
         return np.concatenate([R_ft.T @ f_w, R_ft.T @ t_w])
+
+    def canonical_to_real_sensor_ft(self, side: str, wrench_canonical: np.ndarray) -> np.ndarray:
+        """Convert MuJoCo ``ft_site`` ``F_tool_on_env`` to real sensor ``F_env_on_tool``.
+
+        Applies ``-R_sensor_from_mjsite[side]`` to both force ``[:3]`` and torque ``[3:6]``
+        so sign and coordinate frame match real robot 6214, ``export_lerobot_v21.py``,
+        ``station_deploy_6214.py``, and ``TankDeflashTask.wrist_sensors()``.
+        """
+        if side not in _ARM_SIDES:
+            raise ValueError(f"Expected side in {_ARM_SIDES}, got {side!r}")
+        w = np.asarray(wrench_canonical, dtype=np.float64).reshape(6)
+        r_mat = self._ft_R_sensor_from_mjsite[side]
+        return np.concatenate([-(r_mat @ w[:3]), -(r_mat @ w[3:6])])
+
+    def read_real_sensor_ft_wrench(self, side: str) -> np.ndarray:
+        """Gravity-free 6-axis external wrench ``F_env_on_tool`` in calibrated real sensor frame."""
+        return self.canonical_to_real_sensor_ft(side, self.read_canonical_ft_wrench(side))
 
     def read_sensor_ft_gravity_compensated(self, side: str) -> np.ndarray:
         """MuJoCo wrist ``<force>/<torque>`` sensor minus analytical subtree gravity + flex contacts.
@@ -1752,6 +1953,7 @@ class CalibratedDeflashEnv:
             peak_max <= 75.0
             and self._peak_brace_force <= 52.0
             and self._peak_wrist_torque_nm <= 20.5
+            and self._peak_wrist_j4_j6_torque_nm <= 20.5
             and self._max_tank_tilt_deg <= 3.0
             and self._robot_table_contacts == 0
             and self._robot_conveyor_contacts == 0
@@ -1893,6 +2095,14 @@ class CalibratedDeflashEnv:
             "qd_explicit": dict(self._qd_explicit),
             "vel_ff_hold_arms": sorted(self._vel_ff_hold_arms),
             "active_front_press": getattr(t, "_active_front_press", None),
+            "front_edge_pressed": dict(getattr(t, "_front_edge_pressed", {"neg_y": False, "pos_y": False})),
+            "last_press_top_fn": float(getattr(t, "_last_press_top_fn", 0.0)),
+            "carry_clamped_release": dict(getattr(t, "_carry_clamped_release", {"neg_y": False, "pos_y": False})),
+            "negx_slit_peak_force_n": float(getattr(t, "_negx_slit_peak_force_n", 0.0)),
+            "task_metrics": {
+                fname: _copy_plain(getattr(t.metrics, fname))
+                for fname in self._task_metrics_fields
+            },
             "camera_flash_peak_n": dict(getattr(t.metrics, "camera_flash_peak_n", {})),
             "grip_cmd_frac": dict(self._grip_cmd_frac),
             "mit_q_buf": {s: self._mit_q_buf[s].copy() for s in _ARM_SIDES},
@@ -2034,7 +2244,19 @@ class CalibratedDeflashEnv:
         self._vel_ff_hold_arms = set(snap.get("vel_ff_hold_arms", ()))
         if hasattr(t, "_active_front_press"):
             t._active_front_press = snap.get("active_front_press")
-        if hasattr(t.metrics, "camera_flash_peak_n"):
+        if hasattr(t, "_front_edge_pressed") and "front_edge_pressed" in snap:
+            t._front_edge_pressed = dict(snap["front_edge_pressed"])
+        if hasattr(t, "_last_press_top_fn") and "last_press_top_fn" in snap:
+            t._last_press_top_fn = float(snap["last_press_top_fn"])
+        if hasattr(t, "_carry_clamped_release") and "carry_clamped_release" in snap:
+            t._carry_clamped_release = dict(snap["carry_clamped_release"])
+        if hasattr(t, "_negx_slit_peak_force_n") and "negx_slit_peak_force_n" in snap:
+            t._negx_slit_peak_force_n = float(snap["negx_slit_peak_force_n"])
+        if "task_metrics" in snap:
+            for fname, fval in snap["task_metrics"].items():
+                if hasattr(t.metrics, fname):
+                    setattr(t.metrics, fname, _copy_plain(fval))
+        elif hasattr(t.metrics, "camera_flash_peak_n"):
             t.metrics.camera_flash_peak_n = dict(snap.get("camera_flash_peak_n", {}))
 
         self._peak_ext_force_L = float(snap["peak_ext_force_L"])

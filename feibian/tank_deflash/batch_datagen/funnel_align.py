@@ -285,7 +285,7 @@ def _untuck_arms_equivariant(
 
     qs = {s: q_cmd[s].copy() for s in ("L", "R")}
     max_dq_w = max(float(np.max(np.abs(q_w[s] - qs[s]))) for s in ("L", "R"))
-    n_steps = max(24, int(math.ceil(max_dq_w / 0.065)))
+    n_steps = max(24, int(math.ceil(1.875 * max_dq_w / 0.055)))
     for k in range(1, n_steps + 1):
         a = _q5(k / float(n_steps))
         for s in ("L", "R"):
@@ -293,11 +293,15 @@ def _untuck_arms_equivariant(
             env.command_arm(s, qk)
             env.command_gripper(s, open_frac)
         step_cb(SkillPhase.APPROACH)
-    for _ in range(4):
+    for k_set in range(14):
         for s in ("L", "R"):
             env.command_arm(s, q_w[s])
             env.command_gripper(s, open_frac)
         step_cb(SkillPhase.APPROACH)
+        if k_set >= 4 and max(
+            float(np.max(np.abs(env.get_arm_qpos(s) - q_w[s]))) for s in ("L", "R")
+        ) < 0.018:
+            break
     return q_w
 
 
@@ -326,12 +330,18 @@ def _move_cartesian_equivariant(
     min_tclr_m: float = 0.012,
     flash_verts: np.ndarray | None = None,
     min_flash_m: float = 0.065,
+    q_init: np.ndarray | None = None,
 ) -> np.ndarray:
     """Zero-lag ``q_cmd``-referenced clearance-guarded Cartesian servo."""
     site_id = env.tcp_site_id[arm] if site_kind == "tcp" else env.pad_site_id[arm]
     other = "R" if arm == "L" else "L"
     tgt_p = np.asarray(target_pos, dtype=np.float64)
-    q_cmd = env.get_arm_qpos(arm).copy()
+    if q_init is not None:
+        q_cmd = np.asarray(q_init, dtype=np.float64).copy()
+    elif hasattr(env, "_q_cmd") and arm in env._q_cmd:
+        q_cmd = np.asarray(env._q_cmd[arm], dtype=np.float64).copy()
+    else:
+        q_cmd = env.get_arm_qpos(arm).copy()
     d_sc = ik._scratch
     qadr = ik.arm_qpos_idx[arm]
     err_int = np.zeros(3, dtype=np.float64)
@@ -384,6 +394,11 @@ def _move_cartesian_equivariant(
                 if vn_esc < 0.04:
                     v_cmd = v_cmd + (0.04 - vn_esc) * tc_esc
                 v_cmd = v_cmd + 0.04 * tc_esc
+            _, det_tbl_c, *_ = ik.clearance_breakdown(
+                env.data, arm, allow_tank_contact=True
+            )
+            if float(det_tbl_c.get("d_table", 1.0)) < 0.026 and float(v_cmd[2]) < 0.0:
+                v_cmd[2] = 0.06
 
         if flash_verts is not None and len(flash_verts) > 0 and phase == SkillPhase.RETREAT:
             p_t_now, _ = env.get_site_pose(tcp_sid)
@@ -459,7 +474,11 @@ def _safe_move_joint_equivariant(
 ) -> tuple[bool, np.ndarray]:
     """Base-frame-equivariant scratch-verified joint transit (generalized ``_safe_move_joint_guarded``)."""
     other = "R" if arm == "L" else "L"
-    qh = env.get_arm_qpos(arm).copy()
+    qh = (
+        np.asarray(env._q_cmd[arm], dtype=np.float64).copy()
+        if (hasattr(env, "_q_cmd") and arm in env._q_cmd)
+        else env.get_arm_qpos(arm).copy()
+    )
     q_tgt = np.asarray(q_target, dtype=np.float64).copy()
     d = ik._scratch
     th = float(env.station_spec.table_height_m)
@@ -649,12 +668,30 @@ def _safe_move_joint_equivariant(
 
     q_prev = qh.copy()
     step_scale = 0.55 if best_c < 0.032 else 0.82
+    vel_ff_on = bool(getattr(env, "use_vel_ff", False))
+    d.qpos[:] = env.data.qpos
+    d.qpos[ik.arm_qpos_idx[arm]] = q_tgt
+    mujoco.mj_kinematics(env.model, d)
+    _, det_tgt, *_ = ik.clearance_breakdown(d, arm, allow_tank_contact=True)
+    low_table_tgt = float(det_tgt.get("d_table", 1.0)) < 0.085
+    peak_factor = 1.875 if vel_ff_on else 1.0
+    if vel_ff_on:
+        step_cap = 0.021 if low_table_tgt else 0.052
+        eff_step = min(max_step_rad * step_scale, step_cap)
+    else:
+        eff_step = max_step_rad * step_scale
     for wp in best_wps:
         qs = q_prev.copy()
         delta = wp - qs
         n_steps = max(
             12,
-            int(math.ceil(float(np.max(np.abs(delta))) / max(max_step_rad * step_scale, 1e-3))),
+            int(
+                math.ceil(
+                    peak_factor
+                    * float(np.max(np.abs(delta)))
+                    / max(eff_step, 1e-3)
+                )
+            ),
         )
         for k in range(1, n_steps + 1):
             qk = qs + delta * _q5(k / float(n_steps))
@@ -666,13 +703,24 @@ def _safe_move_joint_equivariant(
             step_cb(phase)
             q_prev = qk
 
-    for _ in range(5):
+    max_settle = (16 if low_table_tgt else 9) if vel_ff_on else 5
+    dof_idx = env.arm_dof_idx[arm] if hasattr(env, "arm_dof_idx") else None
+    for k_set in range(max_settle):
         env.command_arm(arm, q_tgt)
         env.command_gripper(arm, open_frac)
         if hold_other_arm_q is not None:
             env.command_arm(other, hold_other_arm_q)
             env.command_gripper(other, 0.0)
         step_cb(phase)
+        if k_set >= 4:
+            q_err = float(np.max(np.abs(env.get_arm_qpos(arm) - q_tgt)))
+            qd_err = (
+                float(np.max(np.abs(env.data.qvel[dof_idx])))
+                if dof_idx is not None
+                else 0.0
+            )
+            if q_err < 0.018 and qd_err < 0.25:
+                break
     return True, q_tgt
 
 
@@ -1460,8 +1508,9 @@ class PlanarSE2Funnel:
             if float(np.linalg.norm(p_hov - p_now_h)) > 0.16:
                 return False, q_cmd
 
-        # Step 3: Fast same-branch joint descent followed by closed-loop Cartesian trim
-        # (eliminates MIT_PHASE4 PD gravity sag while keeping exact clearance & orientation!).
+        # Step 3: Controlled same-branch joint descent followed by closed-loop Cartesian trim
+        # (bounds downward momentum under use_vel_ff=True so low-flank descents keep >35 mm
+        # live table clearance while eliminating MIT_PHASE4 PD gravity sag!).
         ok_desc, q_cmd = _safe_move_joint_equivariant(
             self.env,
             self.ik,
@@ -1470,7 +1519,7 @@ class PlanarSE2Funnel:
             0.0,
             SkillPhase.APPROACH,
             step_cb,
-            max_step_rad=0.062,
+            max_step_rad=0.042 if bool(getattr(self.env, "use_vel_ff", False)) else 0.062,
             allow_tank_contact=False,
             hold_other_arm_q=q_hold_other,
             extra_clr_fn=_extra_clr_fn,
@@ -1497,6 +1546,7 @@ class PlanarSE2Funnel:
             hold_other_arm_q=q_hold_other,
             tclr_fn=_tclr_fn,
             min_tclr_m=0.014,
+            q_init=q_cmd,
         )
         p_now_pre, _ = self.env.get_site_pose(self.env.pad_site_id[arm])
         if float(np.linalg.norm(p_pre_adj - p_now_pre)) > 0.095:
@@ -1779,7 +1829,7 @@ class PlanarSE2Funnel:
                 rot_weight=0.28,
                 safe_margin=0.014,
             )
-            self.env.command_arm(push_arm, q_push)
+            self.env.command_arm(push_arm, q_push, hold_contact=(k_ret == 0))
             self.env.command_arm(idle_arm, q_idle)
             self.env.command_gripper(push_arm, 0.0)
             self.env.command_gripper(idle_arm, 0.0)
@@ -2177,8 +2227,8 @@ class PlanarSE2Funnel:
                     q_l = q_s
                 else:
                     q_r = q_s
-            self.env.command_arm("L", q_l)
-            self.env.command_arm("R", q_r)
+            self.env.command_arm("L", q_l, hold_contact=(k_ret == 0))
+            self.env.command_arm("R", q_r, hold_contact=(k_ret == 0))
             self.env.command_gripper("L", 0.0)
             self.env.command_gripper("R", 0.0)
             step_cb(SkillPhase.RETREAT)
@@ -2366,69 +2416,77 @@ class PlanarSE2Funnel:
     ) -> RolloutResult:
         """Reset environment to ``spec``, run ``PlanarSE2Funnel``, and return a ``RolloutResult``."""
         del capture_branch_snapshot
-        self.env.reset_episode(spec)
-        init_qpos = self.env.data.qpos.copy()
-        init_qvel = self.env.data.qvel.copy()
-        init_eq_active = self.env.data.eq_active.astype(np.uint8).copy()
-        steps: list[dict[str, Any]] = []
+        prev_vel_ff = bool(getattr(self.env, "use_vel_ff", False))
+        if hasattr(self.env, "set_use_vel_ff"):
+            self.env.set_use_vel_ff(True)
+        try:
+            self.env.reset_episode(spec)
+            init_qpos = self.env.data.qpos.copy()
+            init_qvel = self.env.data.qvel.copy()
+            init_eq_active = self.env.data.eq_active.astype(np.uint8).copy()
+            steps: list[dict[str, Any]] = []
 
-        def _step_cb(phase: SkillPhase) -> None:
-            steps.append(self.env.step_control(n_substeps=10, phase=phase))
+            def _step_cb(phase: SkillPhase) -> None:
+                steps.append(self.env.step_control(n_substeps=10, phase=phase))
 
-        _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
+            _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
 
-        basin = self.env.station_spec.get_basin(spec.skill)
-        info = self.align_to_basin(basin, _step_cb, max_cycles=4)
+            basin = self.env.station_spec.get_basin(spec.skill)
+            info = self.align_to_basin(basin, _step_cb, max_cycles=4)
 
-        metrics = dict(self.env.get_safety_metrics())
-        metrics["regrasps"] = 0
-        metrics["funnel_in_basin"] = bool(info["in_basin"])
-        metrics["align_improvement_m"] = float(info["improvement_m"])
-        metrics["err_xy_init_m"] = float(info["err_xy_init_m"])
-        metrics["err_xy_final_m"] = float(info["err_xy_final_m"])
-        metrics["err_yaw_init_deg"] = float(info["err_yaw_init_deg"])
-        metrics["err_yaw_final_deg"] = float(info["err_yaw_final_deg"])
-        metrics["strokes_used"] = int(info["strokes_used"])
-        metrics["episode_steps_50hz"] = len(steps)
+            metrics = dict(self.env.get_safety_metrics())
+            metrics["regrasps"] = 0
+            metrics["funnel_in_basin"] = bool(info["in_basin"])
+            metrics["align_improvement_m"] = float(info["improvement_m"])
+            metrics["err_xy_init_m"] = float(info["err_xy_init_m"])
+            metrics["err_xy_final_m"] = float(info["err_xy_final_m"])
+            metrics["err_yaw_init_deg"] = float(info["err_yaw_init_deg"])
+            metrics["err_yaw_final_deg"] = float(info["err_yaw_final_deg"])
+            metrics["strokes_used"] = int(info["strokes_used"])
+            metrics["episode_steps_50hz"] = len(steps)
+            metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", True))
 
-        no_broken = (
-            int(metrics.get("broken_neg_y", 0)) == 0
-            and int(metrics.get("broken_pos_y", 0)) == 0
-        )
-        safety_ok = bool(metrics.get("safety_envelope_ok", True))
-        ok = bool(info["in_basin"] and no_broken and safety_ok)
-
-        failure_reason = ""
-        if not info["in_basin"]:
-            failure_reason = (
-                f"funnel_out_of_basin(xy={info['err_xy_final_m']*1000:.1f}mm,"
-                f"yaw={info['err_yaw_final_deg']:.1f}deg)"
+            no_broken = (
+                int(metrics.get("broken_neg_y", 0)) == 0
+                and int(metrics.get("broken_pos_y", 0)) == 0
             )
-        elif not no_broken:
-            failure_reason = (
-                f"flash_broken_during_funnel(neg={metrics.get('broken_neg_y', 0)},"
-                f"pos={metrics.get('broken_pos_y', 0)})"
-            )
-        elif not safety_ok:
-            failure_reason = (
-                f"safety_envelope_violated(F={metrics.get('peak_ext_force_max')},"
-                f"br={metrics.get('peak_brace_force')},"
-                f"tilt={metrics.get('max_tank_tilt_deg')},"
-                f"tbl={metrics.get('robot_table_contacts')},"
-                f"met={metrics.get('metal_tank_contacts')},"
-                f"nh={metrics.get('non_hand_tank_contacts')})"
-            )
+            safety_ok = bool(metrics.get("safety_envelope_ok", True))
+            ok = bool(info["in_basin"] and no_broken and safety_ok)
 
-        return RolloutResult(
-            spec=spec,
-            success=ok,
-            steps=steps,
-            init_qpos=init_qpos,
-            init_qvel=init_qvel,
-            init_eq_active=init_eq_active,
-            metrics=metrics,
-            branch_snapshot=None,
-            failure_reason=failure_reason,
-            regrasps=0,
-            align_improvement_m=float(info["improvement_m"]),
-        )
+            failure_reason = ""
+            if not info["in_basin"]:
+                failure_reason = (
+                    f"funnel_out_of_basin(xy={info['err_xy_final_m']*1000:.1f}mm,"
+                    f"yaw={info['err_yaw_final_deg']:.1f}deg)"
+                )
+            elif not no_broken:
+                failure_reason = (
+                    f"flash_broken_during_funnel(neg={metrics.get('broken_neg_y', 0)},"
+                    f"pos={metrics.get('broken_pos_y', 0)})"
+                )
+            elif not safety_ok:
+                failure_reason = (
+                    f"safety_envelope_violated(F={metrics.get('peak_ext_force_max')},"
+                    f"br={metrics.get('peak_brace_force')},"
+                    f"tilt={metrics.get('max_tank_tilt_deg')},"
+                    f"tbl={metrics.get('robot_table_contacts')},"
+                    f"met={metrics.get('metal_tank_contacts')},"
+                    f"nh={metrics.get('non_hand_tank_contacts')})"
+                )
+
+            return RolloutResult(
+                spec=spec,
+                success=ok,
+                steps=steps,
+                init_qpos=init_qpos,
+                init_qvel=init_qvel,
+                init_eq_active=init_eq_active,
+                metrics=metrics,
+                branch_snapshot=None,
+                failure_reason=failure_reason,
+                regrasps=0,
+                align_improvement_m=float(info["improvement_m"]),
+            )
+        finally:
+            if hasattr(self.env, "set_use_vel_ff"):
+                self.env.set_use_vel_ff(prev_vel_ff)

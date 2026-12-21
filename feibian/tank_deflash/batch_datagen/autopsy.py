@@ -87,7 +87,7 @@ def _find_first_violation(
     metal_ids = t.metal_hand_geom_ids
     nh_ids = t.robot_non_hand_geom_ids
     tank_ids = t.tank_geom_ids
-    table_id = int(getattr(t, "table_top_gid", -1))
+    table_ids = getattr(t, "table_geom_ids", None) or ()
     robot_ids = t.robot_all_geom_ids
 
     for k in range(d.ncon):
@@ -98,7 +98,7 @@ def _find_first_violation(
         n1 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g1) or f"g{g1}"
         n2 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g2) or f"g{g2}"
         # Table contact
-        if (g1 == table_id and g2 in robot_ids) or (g2 == table_id and g1 in robot_ids):
+        if (g1 in table_ids and g2 in robot_ids) or (g2 in table_ids and g1 in robot_ids):
             return {
                 "kind": "table",
                 "step": step_idx,
@@ -198,12 +198,17 @@ def _run_one_autopsy(spec_dict: dict[str, Any], gate_dict: dict[str, Any]) -> di
     step_counter = [0]
     orig_step = env.step_control
 
-    def _wrapped_step(n_substeps: int = 10, phase: SkillPhase = SkillPhase.IDLE) -> dict[str, Any]:
+    def _wrapped_step(*args: Any, **kwargs: Any) -> dict[str, Any]:
         nonlocal first_viol
-        tel = orig_step(n_substeps=n_substeps, phase=phase)
+        tel = orig_step(*args, **kwargs)
         step_counter[0] += 1
         if first_viol is None:
-            v = _find_first_violation(env, step_counter[0], phase, tel)
+            raw_phase = tel.get("phase_id", kwargs.get("phase", SkillPhase.IDLE))
+            try:
+                phase_val = SkillPhase(int(raw_phase))
+            except (TypeError, ValueError):
+                phase_val = SkillPhase.IDLE
+            v = _find_first_violation(env, step_counter[0], phase_val, tel)
             if v is not None:
                 first_viol = v
         return tel

@@ -6,38 +6,41 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import time
-from typing import Any
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import mujoco
 import numpy as np
 
-from feibian.tank_deflash.real2sim.mcap_loader import ARM_IDS, RealEpisode, load_real_episode
+from feibian.tank_deflash.real2sim.mcap_loader import (
+    ARM_IDS,
+    RealEpisode,
+    load_real_episode,
+)
 from feibian.tank_deflash.real2sim.mit_controller import (
     DEFAULT_SCENE_XML,
-    GripperDelayFilter,
-    GripperDynamicsSpec,
     PHASE4_ARM_KD,
     PHASE4_ARM_KP,
     PHASE4_ARM_TORQUE_LIMIT,
+    GripperDelayFilter,
+    GripperDynamicsSpec,
     SimBindings,
     SysIdParams,
     apply_dynamics_in_place,
     build_real2sim_model,
     map_real_grip_to_finger_q,
+    read_sim_ft_wrench_gravity_free,
 )
 from feibian.tank_deflash.real2sim.replay_align import (
     ARTIFACT_DIR,
     DEFAULT_MCAP_DIR,
     DEFAULT_OUT_DIR,
 )
-from feibian.tank_deflash.real2sim.run_contact_and_visual_check import build_rigid_tank_scene_xml
+from feibian.tank_deflash.real2sim.run_contact_and_visual_check import (
+    build_rigid_tank_scene_xml,
+)
 
 CALIB_JSON = Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
 
@@ -232,8 +235,8 @@ def replay_compliant_contact(
             t_sim += dt
 
         sim_q[i_ev] = data.qpos[arm_qadr]
-        sim_ft_l[i_ev] = data.sensordata[b.ft_force_adr["L"] : b.ft_force_adr["L"] + 3]
-        sim_ft_r[i_ev] = data.sensordata[b.ft_force_adr["R"] : b.ft_force_adr["R"] + 3]
+        sim_ft_l[i_ev] = read_sim_ft_wrench_gravity_free(b, "L")[:3]
+        sim_ft_r[i_ev] = read_sim_ft_wrench_gravity_free(b, "R")[:3]
 
     # Clean startup: skip initial 0.15 s settle impulse before filtering & taring over [0.15 s, 0.65 s]
     dt_ev = float(np.median(np.diff(eval_t))) if n_eval > 1 else 0.02
@@ -398,6 +401,11 @@ def main() -> None:
     )
 
     # Plot blind ep001 comparison (Real vs Calibrated Rigid+Silicone vs Full Flexcomp)
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.2), dpi=140)
     t_ep = blind_rig_001["series"]["t"]
     for ax, side, title in ((axes[0], "L", "Blind ep001: Left Hand |ΔF_ft|"), (axes[1], "R", "Blind ep001: Right Hand |ΔF_ft|")):

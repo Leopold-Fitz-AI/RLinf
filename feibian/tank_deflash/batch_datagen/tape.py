@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 TAPE_SCHEMA_VERSION = "2.1-compact-tape"
 DEFAULT_TAPE_HZ = 50.0
+_WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
 
 
 @dataclass
@@ -143,8 +144,12 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
     q_cmd = _stack(("q_cmd_14", "q_cmd"), np.float32, 14)
     grip_state = _stack(("grip_state_2", "grip_state"), np.float32, 2)
     grip_cmd = _stack(("grip_cmd_2", "grip_cmd"), np.float32, 2)
-    ft_ext_L = _stack(("ft_ext_L_6", "ft_ext_L"), np.float32, 6)
-    ft_ext_R = _stack(("ft_ext_R_6", "ft_ext_R"), np.float32, 6)
+    has_sensor_ft = (
+        ("ft_sensor_L_6" in steps[0] or "ft_real_L_6" in steps[0])
+        and ("ft_sensor_R_6" in steps[0] or "ft_real_R_6" in steps[0])
+    )
+    ft_ext_L = _stack(("ft_sensor_L_6", "ft_real_L_6", "ft_ext_L_6", "ft_ext_L"), np.float32, 6)
+    ft_ext_R = _stack(("ft_sensor_R_6", "ft_real_R_6", "ft_ext_R_6", "ft_ext_R"), np.float32, 6)
     eq_active = _stack(("eq_active",), np.uint8)
     phase_id = _stack(("phase_id",), np.uint8).reshape(-1)
 
@@ -174,16 +179,71 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
         metrics.update(res_metrics)
     if env is not None and hasattr(env, "use_vel_ff"):
         metrics.setdefault("use_vel_ff", bool(env.use_vel_ff))
+    if has_sensor_ft:
+        metrics["ft_tape_frame"] = "real_sensor_env_on_tool"
 
-    # Populate tape-derived summary values if absent so downstream consumers always see them.
+    # Record exact pre-action state at t_0 (before q_cmd[0] executes) so derive_policy_steps()
+    # has zero backward causal leak even after HDF5 round-trip without a live env instance.
+    if env is not None and "init_state_pre0" not in metrics and hasattr(env, "arm_qpos_idx"):
+        arm_q_idx = np.concatenate([env.arm_qpos_idx["L"], env.arm_qpos_idx["R"]])
+        arm_d_idx = np.concatenate([env.arm_dof_idx["L"], env.arm_dof_idx["R"]])
+        if len(init_qpos) > int(np.max(arm_q_idx)) and len(init_qvel) > int(np.max(arm_d_idx)):
+            init_q_arm = init_qpos[arm_q_idx].astype(np.float32)
+            init_qd_arm = init_qvel[arm_d_idx].astype(np.float32)
+            if hasattr(env, "_compute_static_gravity_torques"):
+                init_tau_arm = (
+                    env._compute_static_gravity_torques(init_qpos)[arm_d_idx].astype(np.float32)
+                )
+            else:
+                init_tau_arm = tau_arm[0].astype(np.float32)
+            init_grip = grip_state[0].astype(np.float32).copy()
+            task = getattr(env, "task", None)
+            if task is not None and hasattr(task, "finger_qadr"):
+                f_open = float(task.finger_open)
+                f_closed = float(task.finger_closed)
+                span = f_open - f_closed
+                if abs(span) > 1e-9:
+                    for idx_s, side in enumerate(("L", "R")):
+                        q_m = float(np.mean(init_qpos[task.finger_qadr[side]]))
+                        init_grip[idx_s] = float(np.clip((q_m - f_closed) / span, 0.0, 1.0))
+            init_ft_l = np.zeros(6, dtype=np.float32)
+            init_ft_r = np.zeros(6, dtype=np.float32)
+            if isinstance(init_snap, dict) and "last_ft_ext" in init_snap:
+                last_ft = init_snap["last_ft_ext"]
+                if isinstance(last_ft, dict) and "L" in last_ft and "R" in last_ft:
+                    if has_sensor_ft and hasattr(env, "canonical_to_real_sensor_ft"):
+                        init_ft_l = env.canonical_to_real_sensor_ft("L", last_ft["L"]).astype(np.float32)
+                        init_ft_r = env.canonical_to_real_sensor_ft("R", last_ft["R"]).astype(np.float32)
+                    else:
+                        init_ft_l = np.asarray(last_ft["L"], dtype=np.float32).reshape(6)
+                        init_ft_r = np.asarray(last_ft["R"], dtype=np.float32).reshape(6)
+            metrics["init_state_pre0"] = {
+                "q_arm": init_q_arm.tolist(),
+                "qd_arm": init_qd_arm.tolist(),
+                "tau_arm": init_tau_arm.tolist(),
+                "grip_state": init_grip.tolist(),
+                "ft_ext_L": init_ft_l.tolist(),
+                "ft_ext_R": init_ft_r.tolist(),
+            }
+
+    # Populate tape-derived summary values cleanly separating actuator j4..j6 torque
+    # from external F/T sensor moment.
     ft_l_norm = np.linalg.norm(ft_ext_L[:, :3], axis=1)
     ft_r_norm = np.linalg.norm(ft_ext_R[:, :3], axis=1)
-    tau_l_norm = np.linalg.norm(ft_ext_L[:, 3:], axis=1)
-    tau_r_norm = np.linalg.norm(ft_ext_R[:, 3:], axis=1)
+    ext_mom_l_norm = np.linalg.norm(ft_ext_L[:, 3:], axis=1)
+    ext_mom_r_norm = np.linalg.norm(ft_ext_R[:, 3:], axis=1)
+    tape_j4_j6_tau = float(np.max(np.abs(tau_arm[:, _WRIST_J4_J6_INDICES])))
+    tape_ext_moment = float(max(np.max(ext_mom_l_norm), np.max(ext_mom_r_norm)))
     metrics.setdefault("peak_ext_force_L", float(np.max(ft_l_norm)))
     metrics.setdefault("peak_ext_force_R", float(np.max(ft_r_norm)))
     metrics.setdefault("peak_ext_force_max", float(max(np.max(ft_l_norm), np.max(ft_r_norm))))
-    metrics.setdefault("peak_wrist_torque_nm", float(max(np.max(tau_l_norm), np.max(tau_r_norm))))
+    metrics["peak_wrist_j4_j6_torque_nm"] = max(
+        float(metrics.get("peak_wrist_j4_j6_torque_nm", 0.0)), tape_j4_j6_tau
+    )
+    metrics.setdefault("peak_wrist_torque_nm", metrics["peak_wrist_j4_j6_torque_nm"])
+    metrics["peak_wrist_ext_moment_nm"] = max(
+        float(metrics.get("peak_wrist_ext_moment_nm", 0.0)), tape_ext_moment
+    )
     metrics.setdefault("num_steps_50hz", int(len(sim_time)))
     metrics.setdefault(
         "duration_s",
@@ -337,10 +397,14 @@ def derive_policy_steps(
     tape: CompactPhysicsTape,
     policy_hz: float = 25.0,
 ) -> dict[str, np.ndarray]:
-    """Subsample a 50 Hz physics tape to ``policy_hz`` and derive VLA state/action arrays.
+    """Subsample a 50 Hz physics tape to ``policy_hz`` with strict causal ``(obs, action)`` alignment.
 
-    Commands ``q_cmd`` and ``grip_cmd`` are averaged over each policy interval ``[i:i_next]``
-    rather than raw-sliced so PD preload and sub-step transitions are preserved cleanly.
+    Each recorded tape index ``i`` stores post-step state ``state(t_{i+1})`` and command
+    ``(q_cmd[i], grip_cmd[i])`` that drove ``t_i -> t_{i+1}``. Therefore policy step ``k``
+    spanning tape interval ``[i, i_next)`` pairs the exact pre-action state at ``t_i``
+    (``init_*`` for ``i == 0``, ``tape[i - 1]`` for ``i > 0``) with the future end-of-interval
+    target command ``[q_cmd[i_next - 1], grip_cmd[i_next - 1]]`` — eliminating both the 20 ms
+    backward causal leak and binary gripper ``0.5`` averaging artifacts.
     """
     if not math.isfinite(policy_hz) or policy_hz <= 0.0:
         raise ValueError(f"policy_hz must be a positive finite float, got {policy_hz!r}")
@@ -351,10 +415,10 @@ def derive_policy_steps(
 
     dt_policy = 1.0 / float(policy_hz)
     diffs = np.diff(tape.sim_time)
+    med_dt = float(np.median(diffs)) if n_steps >= 2 else (1.0 / DEFAULT_TAPE_HZ)
     if n_steps < 2:
         step_indices = np.array([0], dtype=np.int32)
     else:
-        med_dt = float(np.median(diffs))
         is_uniform = med_dt > 0.0 and bool(np.allclose(diffs, med_dt, atol=2e-4))
         ratio = dt_policy / med_dt if med_dt > 0.0 else 0.0
         nearest_stride = int(round(ratio))
@@ -372,6 +436,13 @@ def derive_policy_steps(
     state_56 = np.zeros((t_len, 56), dtype=np.float32)
     state_28 = np.zeros((t_len, 28), dtype=np.float32)
     action_16 = np.zeros((t_len, 16), dtype=np.float32)
+    qpos_out = np.zeros((t_len, tape.qpos.shape[1]), dtype=np.float32)
+    eq_active_out = np.zeros((t_len, tape.eq_active.shape[1]), dtype=np.uint8)
+    sim_time_out = np.zeros((t_len,), dtype=np.float64)
+
+    metrics = tape.metrics if tape.metrics_json else {}
+    pre0 = metrics.get("init_state_pre0") if isinstance(metrics, dict) else None
+    dt_step = med_dt if med_dt > 0.0 else (1.0 / DEFAULT_TAPE_HZ)
 
     for k in range(t_len):
         i = int(step_indices[k])
@@ -379,12 +450,43 @@ def derive_policy_steps(
         if i_next <= i:
             i_next = min(i + 1, n_steps)
 
-        q_arm_i = tape.q_arm[i]
-        qd_arm_i = tape.qd_arm[i]
-        tau_arm_i = tape.tau_arm[i]
-        grip_i = tape.grip_state[i]
-        ft_l_i = tape.ft_ext_L[i]
-        ft_r_i = tape.ft_ext_R[i]
+        if i == 0:
+            qpos_out[k] = np.asarray(tape.init_qpos, dtype=np.float32)
+            eq_active_out[k] = np.asarray(tape.init_eq_active, dtype=np.uint8)
+            t0_pre = float(tape.sim_time[0]) - dt_step
+            sim_time_out[k] = 0.0 if abs(t0_pre) < 1e-12 else t0_pre
+            if isinstance(pre0, dict) and "q_arm" in pre0:
+                q_arm_i = np.asarray(pre0["q_arm"], dtype=np.float32).reshape(14)
+                qd_arm_i = np.asarray(pre0["qd_arm"], dtype=np.float32).reshape(14)
+                tau_arm_i = np.asarray(pre0["tau_arm"], dtype=np.float32).reshape(14)
+                grip_i = np.asarray(pre0["grip_state"], dtype=np.float32).reshape(2)
+                ft_l_i = np.asarray(pre0["ft_ext_L"], dtype=np.float32).reshape(6)
+                ft_r_i = np.asarray(pre0["ft_ext_R"], dtype=np.float32).reshape(6)
+            elif len(tape.init_qpos) == 14 and len(tape.init_qvel) == 14:
+                q_arm_i = np.asarray(tape.init_qpos, dtype=np.float32).reshape(14)
+                qd_arm_i = np.asarray(tape.init_qvel, dtype=np.float32).reshape(14)
+                tau_arm_i = tape.tau_arm[0]
+                grip_i = tape.grip_state[0]
+                ft_l_i = np.zeros(6, dtype=np.float32)
+                ft_r_i = np.zeros(6, dtype=np.float32)
+            else:
+                q_arm_i = tape.q_arm[0]
+                qd_arm_i = tape.qd_arm[0]
+                tau_arm_i = tape.tau_arm[0]
+                grip_i = tape.grip_state[0]
+                ft_l_i = tape.ft_ext_L[0]
+                ft_r_i = tape.ft_ext_R[0]
+        else:
+            obs_idx = i - 1
+            qpos_out[k] = tape.qpos[obs_idx].astype(np.float32)
+            eq_active_out[k] = tape.eq_active[obs_idx].astype(np.uint8)
+            sim_time_out[k] = float(tape.sim_time[obs_idx])
+            q_arm_i = tape.q_arm[obs_idx]
+            qd_arm_i = tape.qd_arm[obs_idx]
+            tau_arm_i = tape.tau_arm[obs_idx]
+            grip_i = tape.grip_state[obs_idx]
+            ft_l_i = tape.ft_ext_L[obs_idx]
+            ft_r_i = tape.ft_ext_R[obs_idx]
 
         # state_56: [q_arm(14), qd_arm(14), tau_arm(14), grip_state(2), ft_ext_L(6), ft_ext_R(6)]
         state_56[k, 0:14] = q_arm_i
@@ -400,19 +502,18 @@ def derive_policy_steps(
         state_28[k, 16:22] = ft_l_i
         state_28[k, 22:28] = ft_r_i
 
-        # action_16: interval-averaged [q_cmd(14), grip_cmd(2)] over [i:i_next]
-        q_cmd_avg = np.mean(tape.q_cmd[i:i_next], axis=0, dtype=np.float64)
-        grip_cmd_avg = np.mean(tape.grip_cmd[i:i_next], axis=0, dtype=np.float64)
-        action_16[k, 0:14] = q_cmd_avg.astype(np.float32)
-        action_16[k, 14:16] = grip_cmd_avg.astype(np.float32)
+        # action_16: exact future end-of-interval target [q_cmd(14), grip_cmd(2)] at i_next - 1
+        cmd_idx = i_next - 1
+        action_16[k, 0:14] = tape.q_cmd[cmd_idx].astype(np.float32)
+        action_16[k, 14:16] = tape.grip_cmd[cmd_idx].astype(np.float32)
 
     return {
         "state_56": state_56,
         "state_28": state_28,
         "action_16": action_16,
-        "qpos": tape.qpos[step_indices].astype(np.float32),
-        "eq_active": tape.eq_active[step_indices].astype(np.uint8),
-        "sim_time": tape.sim_time[step_indices].astype(np.float64),
+        "qpos": qpos_out,
+        "eq_active": eq_active_out,
+        "sim_time": sim_time_out,
         "phase_id": tape.phase_id[step_indices].astype(np.uint8),
         "tape_indices": step_indices,
     }
@@ -470,9 +571,10 @@ def evaluate_quality_gate(
     spec = tape.spec
     metrics = tape.metrics
 
-    # Cross-check external force & wrist torque against BOTH metrics and raw tape arrays.
+    # Cross-check external force, actuator j4..j6 wrist torque, and external F/T moment separately.
     tape_peak_f = 0.0
-    tape_peak_tau = 0.0
+    tape_peak_ext_moment = 0.0
+    tape_peak_j4_j6_tau = 0.0
     if n_steps > 0 and np.all(np.isfinite(tape.ft_ext_L)) and np.all(np.isfinite(tape.ft_ext_R)):
         tape_peak_f = float(
             max(
@@ -480,12 +582,14 @@ def evaluate_quality_gate(
                 np.max(np.linalg.norm(tape.ft_ext_R[:, :3], axis=1)),
             )
         )
-        tape_peak_tau = float(
+        tape_peak_ext_moment = float(
             max(
                 np.max(np.linalg.norm(tape.ft_ext_L[:, 3:], axis=1)),
                 np.max(np.linalg.norm(tape.ft_ext_R[:, 3:], axis=1)),
             )
         )
+    if n_steps > 0 and np.all(np.isfinite(tape.tau_arm)):
+        tape_peak_j4_j6_tau = float(np.max(np.abs(tape.tau_arm[:, _WRIST_J4_J6_INDICES])))
 
     peak_ext_force = max(float(metrics.get("peak_ext_force_max", 0.0)), tape_peak_f)
     if peak_ext_force > gate.max_single_arm_ext_force_n:
@@ -499,10 +603,23 @@ def evaluate_quality_gate(
             f"peak_brace_force_exceeded:{peak_brace_force:.2f}N>{gate.max_brace_force_n:.2f}N"
         )
 
-    peak_wrist_torque = max(float(metrics.get("peak_wrist_torque_nm", 0.0)), tape_peak_tau)
+    peak_wrist_torque = max(
+        float(metrics.get("peak_wrist_j4_j6_torque_nm", 0.0)),
+        float(metrics.get("peak_wrist_torque_nm", 0.0)),
+        tape_peak_j4_j6_tau,
+    )
     if peak_wrist_torque > gate.max_wrist_torque_nm:
         reasons.append(
             f"peak_wrist_torque_exceeded:{peak_wrist_torque:.2f}Nm>{gate.max_wrist_torque_nm:.2f}Nm"
+        )
+
+    peak_wrist_ext_moment = max(
+        float(metrics.get("peak_wrist_ext_moment_nm", 0.0)),
+        tape_peak_ext_moment,
+    )
+    if peak_wrist_ext_moment > gate.max_wrist_ext_moment_nm:
+        reasons.append(
+            f"peak_wrist_ext_moment_exceeded:{peak_wrist_ext_moment:.2f}Nm>{gate.max_wrist_ext_moment_nm:.2f}Nm"
         )
 
     max_tilt = float(metrics.get("max_tank_tilt_deg", 0.0))
@@ -697,11 +814,13 @@ def _run_verify_tape_replay_body(
 ) -> dict[str, Any]:
     env.reset_episode(spec)
 
-    # 2. Restore exact recorded initial physics state.
+    # 2. Restore exact recorded initial physics state and resync controllers/buffers.
     env.data.qpos[:] = np.asarray(tape.init_qpos, dtype=np.float64)
     env.data.qvel[:] = np.asarray(tape.init_qvel, dtype=np.float64)
     env.data.eq_active[:] = np.asarray(tape.init_eq_active, dtype=np.uint8)
     mujoco.mj_forward(env.model, env.data)
+    if hasattr(env, "sync_controllers_to_current_state"):
+        env.sync_controllers_to_current_state()
 
     # 3. Precompute recorded L/R TCP trajectories via scratch MjData FK (no live state mutation).
     scratch = mujoco.MjData(env.model)

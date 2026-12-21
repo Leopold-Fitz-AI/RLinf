@@ -80,50 +80,49 @@ _Q_SEED_R_EAR = np.array(
 class TwoStageLongConfig:
     """Physical and safety parameters for two-stage long-flash (``neg_y``) removal."""
 
-    # Stage-1 Left flat_pad brace on right-center lower shelf: (+0.04, -0.28) on warm (zero
-    # non-hand recoil contacts across all poses), (+0.08, -0.28) on cooled (full +277 mm arm).
-    stage1_brace_xy_local: tuple[float, float] = (0.04, -0.28)
-    stage1_brace_xy_local_cooled: tuple[float, float] = (0.07, -0.28)
-    stage1_brace_force_warm_n: float = 36.0
-    stage1_brace_force_cooled_n: float = 39.0
+    # Unified Stage-1 Left flat_pad brace on right-center lower shelf (pre-contact unimodal).
+    stage1_brace_xy_local: tuple[float, float] = (0.06, -0.28)
+    stage1_brace_force_n: float = 38.0
     stage1_brace_bleed_thresh_n: float = 40.0
     brace_jaw_lift_rad: float = 0.02
-    stage2_brace_jaw_lift_rad: float = 0.02
+    stage2_brace_jaw_lift_rad: float = 0.00
 
     # Stage-1 Right outward-C2b +X ear north-tip bite in tank-local frame.
     ear_bite_local: tuple[float, float, float] = (0.264, -0.240, 0.078)
     ear_z_in_local: tuple[float, float, float] = (-0.34, 0.91, -0.24)
     ear_roll_deg: float = -5.0
-    ear_pry_deg: float = 35.0
+    ear_pry_deg: float = 34.0
     ear_capstan_curl_deg: float = 25.0
-    ear_curl_min_z_above_table_m: float = 0.31
+    ear_curl_min_z_above_table_m: float = 0.29
 
-    # Stage-1 speed, force, and tilt envelope.
+    # Stage-1 speed, base-vs-adaptive resistance force ceiling, and tilt envelope.
     ear_flip_speed_mps: float = 0.44
-    apron_speed_warm_mps: float = 0.30
-    apron_speed_cooled_mps: float = 0.25
-    peel_f_soft_ear_warm_n: float = 54.0
-    peel_f_cap_ear_warm_n: float = 64.0
-    peel_f_soft_warm_n: float = 46.0
-    peel_f_cap_warm_n: float = 58.0
-    peel_f_soft_cooled_n: float = 63.0
-    peel_f_cap_cooled_n: float = 71.0
-    max_tilt_throttle_deg: float = 1.05
-    max_tilt_hold_deg: float = 1.50
+    apron_speed_mps: float = 0.30
+    peel_f_soft_ear_base_n: float = 55.0
+    peel_f_cap_ear_base_n: float = 65.0
+    peel_f_soft_ear_stiff_n: float = 63.0
+    peel_f_cap_ear_stiff_n: float = 71.0
+    peel_f_soft_base_n: float = 47.0
+    peel_f_cap_base_n: float = 58.0
+    peel_f_soft_stiff_n: float = 69.0
+    peel_f_cap_stiff_n: float = 74.0
+    max_tilt_throttle_deg: float = 1.10
+    max_tilt_hold_deg: float = 1.55
     max_world_x_m: float = 1.48
     min_world_y_from_base_m: float = 0.38
 
-    # Stage-2 Right flat_pad brace on flat left high dome (matches human teleop plateau) + Left peel.
+    # Unified Stage-2 Right flat_pad brace on flat left high dome + Left peel.
     enable_stage2: bool = True
-    stage2_brace_xy_local: tuple[float, float] = (-0.10, -0.26)
-    stage2_brace_xy_local_cooled: tuple[float, float] = (-0.12, -0.28)
-    stage2_brace_xy_local_cooled_heavy: tuple[float, float] = (-0.13, -0.28)
-    stage2_brace_force_warm_n: float = 37.0
-    stage2_brace_force_cooled_n: float = 39.0
-    stage2_brace_bleed_thresh_n: float = 39.0
-    stage2_peel_speed_warm_mps: float = 0.30
-    stage2_peel_speed_cooled_mps: float = 0.25
-    stage2_post_clip_curl_deg: float = 28.0
+    stage2_brace_xy_local: tuple[float, float] = (-0.118, -0.270)
+    stage2_brace_force_n: float = 38.0
+    stage2_brace_bleed_thresh_n: float = 38.5
+    stage2_peel_speed_mps: float = 0.27
+    stage2_peel_speed_stiff_mps: float = 0.25
+    stage2_f_soft_base_n: float = 44.0
+    stage2_f_cap_base_n: float = 54.0
+    stage2_f_soft_stiff_n: float = 61.0
+    stage2_f_cap_stiff_n: float = 70.0
+    stage2_post_clip_curl_deg: float = 29.0
     stage2_max_regrasps: int = 2
 
     # Final carry-out offsets after full detachment.
@@ -545,165 +544,103 @@ class TwoStageLongFlashPeeler:
         spec: EpisodeSpec,
         q_r: np.ndarray,
         open_r: float,
+        br1_nom: float,
         brace_hold: Callable[..., float],
         step_cb: Callable[[SkillPhase], None],
-    ) -> tuple[np.ndarray, float]:
-        """Peel ``+X`` ear (8/8) + right front apron + Clip 1 (``w17..w14``) cleanly."""
+    ) -> tuple[np.ndarray, float, float]:
+        """Peel ``+X`` ear (8/8) + right front apron + Clip 1 via live F/T feedback.
+
+        Returns ``(q_r, open_r, obs_stiff)`` where ``obs_stiff in [0, 1]`` is the
+        post-contact stiffness observed strictly from live Stage-1 wrist F/T force.
+        """
         task = self.env.task
         th = float(self.env.station_spec.table_height_m)
         base_pos, _, _, _ = self.env.get_base_frame()
-        is_cooled = spec.thermal_state == "cooled"
-        is_hard = is_cooled or (spec.adhesion_level == "heavy")
         is_pos = self.env.control_mode == ControlMode.POSITION_FF
-        self.brace.snap_shed_n = 0.0 if is_cooled else 12.0
-        self.brace.snap_shed_ticks = 0 if is_cooled else 5
-        spd_scale = (
-            float(np.clip(spec.peel_speed_scale, 0.85, 0.98))
-            if is_hard
-            else float(np.clip(spec.peel_speed_scale, 0.88, 1.02))
-        )
+        self.brace.snap_shed_n = 8.0
+        self.brace.snap_shed_ticks = 3
+        spd_scale = float(np.clip(spec.peel_speed_scale, 0.85, 1.00))
 
         v_ear = max(0.42, self.cfg.ear_flip_speed_mps * spd_scale)
-        v_ap = (0.30 if is_cooled else self.cfg.apron_speed_warm_mps) * spd_scale
-        f_soft_ear = (
-            self.cfg.peel_f_soft_cooled_n
-            if is_hard
-            else self.cfg.peel_f_soft_ear_warm_n
-        )
-        f_cap_ear = (
-            self.cfg.peel_f_cap_cooled_n if is_hard else self.cfg.peel_f_cap_ear_warm_n
-        )
-        is_cooled_heavy = is_cooled and (spec.adhesion_level == "heavy")
-        f_soft = (
-            69.0
-            if is_cooled_heavy
-            else (
-                65.0
-                if is_cooled
-                else (50.0 if (is_hard or is_pos) else self.cfg.peel_f_soft_warm_n)
-            )
-        )
-        f_cap = (
-            75.0
-            if is_cooled_heavy
-            else (
-                72.0
-                if is_cooled
-                else (60.0 if (is_hard or is_pos) else self.cfg.peel_f_cap_warm_n)
-            )
-        )
-        tilt_thr = 1.40 if is_cooled else self.cfg.max_tilt_throttle_deg
-        tilt_hold = (
-            (2.15 if is_cooled_heavy else 1.90)
-            if is_cooled
-            else self.cfg.max_tilt_hold_deg
-        )
+        v_ap = self.cfg.apron_speed_mps * spd_scale
+        f_soft_ear_base = self.cfg.peel_f_soft_ear_base_n
+        f_cap_ear_base = self.cfg.peel_f_cap_ear_base_n
+        f_soft_base = 50.0 if is_pos else self.cfg.peel_f_soft_base_n
+        f_cap_base = 60.0 if is_pos else self.cfg.peel_f_cap_base_n
 
         rot_r0_loc = self._ear_rot_local()
-        is_pos_hard = is_hard and is_pos
-        pry_deg = 25.0 if is_pos else (33.0 if is_cooled else self.cfg.ear_pry_deg)
+        pry_deg = 25.0 if is_pos else self.cfg.ear_pry_deg
         rot_pry_loc = self._ear_pitch_local(pry_deg)
         rot_curl_loc = self._ear_pitch_local(self.cfg.ear_capstan_curl_deg)
+        rot_post_clip1_loc = self._ear_pitch_local(6.0)
 
         # Phase 1a (wp 0): wrist-pry ear north tip col 7 upward with minimal +Y tank drag;
-        # Phase 1b (wp 1): briskly unzip ear 8/8; Phase 1c (wp 2..6): South-Up arc with
-        # gentle 25 deg capstan curl to pop Clip 1 + unzip to ac_max <= 13 (zipper tip beside col 10).
+        # Phase 1b (wp 1): briskly unzip ear 8/8; Phase 1c (wp 2..7): South-Up arc with
+        # gentle 25 deg capstan curl to pop Clip 1 + unzip past Clip 1.
         w0_target = np.array(
-            [0.282, -0.18, 0.205]
-            if is_pos_hard
-            else (
-                [0.285, -0.21, 0.215]
-                if is_pos
-                else ([0.285, -0.21, 0.200] if is_cooled else [0.285, -0.21, 0.210])
-            ),
+            [0.285, -0.21, 0.215] if is_pos else [0.285, -0.21, 0.205],
             dtype=np.float64,
         )
-        v_w0 = 0.30 if is_pos_hard else (0.34 if is_pos else v_ear)
-        if is_cooled:
-            # Cooled Clip 1 (58 N): 45-50 deg South-Up arc aligned with w17 (+0.04) and L brace
-            # (+0.08) cuts vertical Fz tipping; q[3] <= -2.52 escape below prevents SW elbow stall.
+        v_w0 = 0.34 if is_pos else v_ear
+        if is_pos:
             ap_wps = (
-                [0.24, -0.49, 0.36],
-                [0.20, -0.55, 0.43],
-                [0.18, -0.58, 0.50],
-                [0.17, -0.58, 0.61],
-                [0.17, -0.58, 0.72],
+                [0.295, -0.44, 0.39],
+                [0.295, -0.46, 0.53],
+                [0.28, -0.46, 0.64],
+                [0.28, -0.45, 0.74],
+                [0.29, -0.44, 0.80],
             )
-            wp_max_steps = (140, 140, 75, 110, 120, 160, 140)
         else:
-            # Keep warm apron ribbon East/South of L_wrist_pitch_link without over-pulling East
-            # out of R jaws; POS_FF uses slightly wider X=0.295 -> 0.275 to clear w14 on SW.
-            if is_pos:
-                ap_wps = (
-                    [0.295, -0.44, 0.39],
-                    [0.295, -0.46, 0.53],
-                    [0.28, -0.46, 0.64],
-                    [0.28, -0.45, 0.74],
-                    [0.29, -0.44, 0.80],
-                )
-            else:
-                ap_wps = (
-                    [0.28, -0.45, 0.39],
-                    [0.28, -0.48, 0.53],
-                    [0.28, -0.49, 0.64],
-                    [0.28, -0.48, 0.74],
-                    [0.29, -0.47, 0.80],
-                )
-            wp_max_steps = (180, 180, 180, 180, 180, 180, 120)
+            ap_wps = (
+                [0.275, -0.46, 0.38],
+                [0.275, -0.49, 0.52],
+                [0.275, -0.50, 0.63],
+                [0.275, -0.49, 0.73],
+                [0.285, -0.48, 0.79],
+            )
+        # Under sustained post-contact clip resistance (live F/T > 40 N without breaking),
+        # blend toward a lower 45-50 deg South-Up arc to reduce vertical Fz tipping torque.
+        ap_wps_stiff: dict[int, np.ndarray] = {
+            2: np.array([0.24, -0.49, 0.36], dtype=np.float64),
+            3: np.array([0.20, -0.55, 0.43], dtype=np.float64),
+            4: np.array([0.18, -0.58, 0.50], dtype=np.float64),
+            5: np.array([0.17, -0.58, 0.61], dtype=np.float64),
+            6: np.array([0.17, -0.58, 0.72], dtype=np.float64),
+            7: np.array([0.24, -0.52, 0.78], dtype=np.float64),
+        }
+        wp_max_steps = (160, 160, 140, 150, 150, 160, 140)
         s1_wps = (
-            (w0_target, v_w0, f_soft_ear, f_cap_ear, wp_max_steps[0]),
+            (w0_target, v_w0, True, wp_max_steps[0]),
             (
                 np.array([0.30, -0.36, 0.26], dtype=np.float64),
                 v_ear,
-                f_soft_ear,
-                f_cap_ear,
+                True,
                 wp_max_steps[1],
             ),
-            (
-                np.array(ap_wps[0], dtype=np.float64),
-                v_ap,
-                f_soft,
-                f_cap,
-                wp_max_steps[2],
-            ),
-            (
-                np.array(ap_wps[1], dtype=np.float64),
-                v_ap,
-                f_soft,
-                f_cap,
-                wp_max_steps[3],
-            ),
+            (np.array(ap_wps[0], dtype=np.float64), v_ap, False, wp_max_steps[2]),
+            (np.array(ap_wps[1], dtype=np.float64), v_ap, False, wp_max_steps[3]),
             (
                 np.array(ap_wps[2], dtype=np.float64),
                 0.90 * v_ap,
-                f_soft,
-                f_cap,
+                False,
                 wp_max_steps[4],
             ),
             (
                 np.array(ap_wps[3], dtype=np.float64),
                 0.85 * v_ap,
-                f_soft,
-                f_cap,
+                False,
                 wp_max_steps[5],
             ),
             (
                 np.array(ap_wps[4], dtype=np.float64),
                 0.85 * v_ap,
-                f_soft,
-                f_cap,
+                False,
                 wp_max_steps[6],
             ),
-            (
-                np.array([0.24, -0.48, 0.80], dtype=np.float64),
-                0.80 * v_ap,
-                f_soft,
-                f_cap,
-                120,
-            ),
+            (np.array([0.24, -0.48, 0.80], dtype=np.float64), 0.80 * v_ap, False, 120),
         )
-        # Strictly South-East progressive East-Up ramp after Clip 1; cooled stays further East-South
-        # so the stiff detached ribbon clears L_wrist_pitch_link even under +10 deg CCW yaw drift.
+        # Strictly South-East progressive East-Up ramp after Clip 1 so detached ribbon clears
+        # L_wrist_pitch_link across all poses.
         post_clip1_wps = (
             {
                 2: (0.295, -0.46, 0.56),
@@ -714,44 +651,41 @@ class TwoStageLongFlashPeeler:
                 7: (0.24, -0.44, 0.80),
             }
             if is_pos
-            else (
-                {
-                    2: (0.31, -0.54, 0.54),
-                    3: (0.31, -0.54, 0.64),
-                    4: (0.31, -0.53, 0.72),
-                    5: (0.31, -0.52, 0.78),
-                    6: (0.31, -0.52, 0.82),
-                    7: (0.29, -0.52, 0.80),
-                }
-                if is_cooled
-                else {
-                    2: (0.28, -0.49, 0.56),
-                    3: (0.28, -0.49, 0.65),
-                    4: (0.28, -0.48, 0.73),
-                    5: (0.28, -0.47, 0.78),
-                    6: (0.28, -0.47, 0.82),
-                    7: (0.24, -0.48, 0.80),
-                }
-            )
+            else {
+                2: (0.295, -0.51, 0.55),
+                3: (0.295, -0.51, 0.64),
+                4: (0.295, -0.50, 0.72),
+                5: (0.295, -0.49, 0.78),
+                6: (0.295, -0.49, 0.82),
+                7: (0.265, -0.50, 0.80),
+            }
         )
-        min_y_off = (
-            0.28
-            if is_cooled
-            else (self.cfg.min_world_y_from_base_m if is_pos else 0.34)
-        )
-        curl_min_z = 0.28 if is_cooled else self.cfg.ear_curl_min_z_above_table_m
-        # Track live tank pose with yaw tracking capped at +/-5 deg from Stage-1 start so normal
-        # episodes stay aligned with L_wrist_pitch_link while blocking positive-feedback CCW spin.
-        s1_stop_col = 11 if is_cooled else 13
+        # Track live tank pose with yaw tracking capped at +/-4.5 deg from Stage-1 start.
         _, _, yaw0, _ = self.env.get_tank_pose_se2()
         at_clip1_ticks = 0
         prev_tilt_s1 = 0.0
+        prev_intact_s1 = int(self.env.get_seam_state("neg_y")["intact"])
+        stall_ticks_s1 = 0
+        resist_s1 = 0.0
+        peak_fm_s1 = 0.0
+        s1_apron_fms: list[float] = []
+        s1_clip1_fms: list[float] = []
 
-        for wp_i, (wp_l, v_nom, fs, fc, max_st) in enumerate(s1_wps):
+        def _s1_obs_stiff() -> float:
+            samples = s1_clip1_fms if len(s1_clip1_fms) >= 12 else s1_apron_fms
+            if not samples:
+                return 0.0
+            p90 = float(np.percentile(samples, 90))
+            return float(np.clip((p90 - 38.5) / 4.0, 0.0, 1.0))
+
+        for wp_i, (wp_l, v_nom, is_ear_wp, max_st) in enumerate(s1_wps):
             lost_ticks = 0
             for step_i in range(max_st):
                 sm = self.env.get_seam_state("neg_y")
+                intact_now = int(sm["intact"])
                 clip1_done = int(task.metrics.clips_broken) >= 1
+                s1_stiff_live = _s1_obs_stiff()
+                s1_stop_col = 12
                 if (
                     int(sm["ear_broken"]) == 8
                     and sm["active_cols"]
@@ -761,25 +695,56 @@ class TwoStageLongFlashPeeler:
                     break
                 if wp_i == 0 and int(sm["ear_broken"]) >= 1:
                     break
-                if is_cooled:
-                    # Keep L brace solid (snap_shed=0) through w24..w18 on cooled so intermediate
-                    # breaks never unload L before Clip 1; arm 8 N snap-unload once Clip 1 is live.
-                    if (
-                        (not clip1_done)
-                        and sm["active_cols"]
-                        and max(sm["active_cols"]) <= 17
-                    ):
-                        at_clip1_ticks += 1
-                        if at_clip1_ticks >= 3:
-                            self.brace.snap_shed_n = 8.0
-                            self.brace.snap_shed_ticks = 3
-                    elif clip1_done:
-                        self.brace.snap_shed_n = 8.0
-                        self.brace.snap_shed_ticks = 3
+
+                fw, _ = _ext_wrench_world(self.env, "R")
+                fm = float(np.linalg.norm(fw))
+                if wp_i >= 2 and fm > peak_fm_s1:
+                    peak_fm_s1 = fm
+                if int(sm["ear_broken"]) == 8 and (not clip1_done):
+                    s1_apron_fms.append(fm)
+                    if sm["active_cols"] and max(sm["active_cols"]) <= 17:
+                        s1_clip1_fms.append(fm)
+
+                # Post-contact observable resistance estimator (live F/T force vs seam progress).
+                if intact_now < prev_intact_s1:
+                    stall_ticks_s1 = 0
+                    if fm < 34.0:
+                        resist_s1 = max(0.0, resist_s1 - 0.12)
+                else:
+                    resist_thr = 46.0 if is_ear_wp else 38.0
+                    resist_wait = 2
+                    if fm >= resist_thr:
+                        stall_ticks_s1 += 1
+                        if stall_ticks_s1 >= resist_wait:
+                            resist_s1 = min(1.0, resist_s1 + 0.14)
+                    elif fm < 28.0:
+                        stall_ticks_s1 = 0
+                        resist_s1 = max(0.0, resist_s1 - 0.04)
+                prev_intact_s1 = intact_now
 
                 p_tcp, r_tcp = self.env.get_site_pose(self.env.tcp_site_id["R"])
                 p_tk, r_tk = self._tank_pose()
                 _, _, yaw_now, tilt = self.env.get_tank_pose_se2()
+                tfn_l = float(task._filtered_tank_fn.get("L", 0.0))
+
+                # Keep L brace solid when high peel load or tilt is active prior to Clip 1;
+                # arm smooth snap-unload once Clip 1 is live or load is light.
+                if (not clip1_done) and (resist_s1 > 0.20 or fm > 38.0 or tilt > 0.85):
+                    if sm["active_cols"] and max(sm["active_cols"]) <= 17:
+                        at_clip1_ticks += 1
+                        if at_clip1_ticks >= 3:
+                            self.brace.snap_shed_n = 8.0
+                            self.brace.snap_shed_ticks = 3
+                        else:
+                            self.brace.snap_shed_n = 0.0
+                            self.brace.snap_shed_ticks = 0
+                    else:
+                        self.brace.snap_shed_n = 0.0
+                        self.brace.snap_shed_ticks = 0
+                else:
+                    self.brace.snap_shed_n = 8.0 if clip1_done else 10.0
+                    self.brace.snap_shed_ticks = 3 if clip1_done else 4
+
                 dyaw = math.atan2(math.sin(yaw_now - yaw0), math.cos(yaw_now - yaw0))
                 dyaw_clamped = float(
                     np.clip(dyaw, -math.radians(4.5), math.radians(4.5))
@@ -796,15 +761,25 @@ class TwoStageLongFlashPeeler:
                 eff_wp = wp_l.copy()
                 if wp_i >= 2 and clip1_done:
                     eff_wp = np.array(post_clip1_wps[wp_i], dtype=np.float64)
+                    if (not is_pos) and s1_stiff_live >= 0.5:
+                        eff_wp[0] = max(float(eff_wp[0]), 0.31)
+                        eff_wp[1] = min(float(eff_wp[1]), -0.52)
+                elif wp_i >= 2 and (not is_pos) and resist_s1 > 0.0:
+                    eff_wp = (1.0 - resist_s1) * eff_wp + resist_s1 * ap_wps_stiff[wp_i]
                 if wp_i >= 2:
-                    if is_cooled and float(q_r[3]) <= -2.54:
-                        # Escape R elbow -2.65 rad hard stop on far-SW cooled poses.
-                        eff_wp[0] = max(float(eff_wp[0]), 0.24)
-                        eff_wp[1] = max(float(eff_wp[1]), -0.52)
-                    elif is_pos and float(q_r[3]) <= -2.42:
+                    if is_pos and float(q_r[3]) <= -2.42:
                         # Escape R elbow -2.65 rad hard stop on far-SW position-mode poses.
                         eff_wp[0] = max(float(eff_wp[0]), 0.30)
                         eff_wp[1] = max(float(eff_wp[1]), -0.42)
+                    elif (not is_pos) and float(q_r[3]) <= -2.54:
+                        # Escape R elbow -2.65 rad hard stop on far-SW poses.
+                        eff_wp[0] = max(float(eff_wp[0]), 0.24)
+                        eff_wp[1] = max(float(eff_wp[1]), -0.52)
+                min_y_off = (
+                    self.cfg.min_world_y_from_base_m
+                    if is_pos
+                    else (0.34 - 0.06 * resist_s1)
+                )
                 p_tgt = p_tk + r_eff @ eff_wp
                 p_tgt[0] = min(float(p_tgt[0]), self.cfg.max_world_x_m)
                 p_tgt[1] = max(float(p_tgt[1]), float(base_pos[1]) + min_y_off)
@@ -813,7 +788,12 @@ class TwoStageLongFlashPeeler:
                 dist = float(np.linalg.norm(err))
                 if wp_i >= 1 and (
                     dist < 0.024
-                    or (is_cooled and wp_i in (2, 3) and step_i >= 45 and dist < 0.055)
+                    or (
+                        resist_s1 > 0.4
+                        and wp_i in (2, 3)
+                        and step_i >= 45
+                        and dist < 0.055
+                    )
                 ):
                     break
                 if (
@@ -823,11 +803,7 @@ class TwoStageLongFlashPeeler:
                 ):
                     break
 
-                fw, _ = _ext_wrench_world(self.env, "R")
-                fm = float(np.linalg.norm(fw))
-                tfn_l = float(task._filtered_tank_fn.get("L", 0.0))
                 jaw_now = self.env.get_jaw_straddle("R", "neg_y")
-
                 if wp_i >= 2:
                     if (not jaw_now["straddled"]) and fm < 5.0:
                         lost_ticks += 1
@@ -835,6 +811,30 @@ class TwoStageLongFlashPeeler:
                             break
                     else:
                         lost_ticks = 0
+
+                if is_ear_wp:
+                    fs = (
+                        f_soft_ear_base
+                        + (self.cfg.peel_f_soft_ear_stiff_n - f_soft_ear_base)
+                        * resist_s1
+                    )
+                    fc = (
+                        f_cap_ear_base
+                        + (self.cfg.peel_f_cap_ear_stiff_n - f_cap_ear_base) * resist_s1
+                    )
+                else:
+                    fs = (
+                        f_soft_base
+                        + (self.cfg.peel_f_soft_stiff_n - f_soft_base) * resist_s1
+                    )
+                    fc = min(
+                        self.cfg.peel_f_cap_stiff_n,
+                        f_cap_base
+                        + (self.cfg.peel_f_cap_stiff_n - f_cap_base) * resist_s1,
+                    )
+
+                tilt_thr = self.cfg.max_tilt_throttle_deg + 0.30 * resist_s1
+                tilt_hold = self.cfg.max_tilt_hold_deg + 0.55 * resist_s1
 
                 if fm < fs:
                     v_sc = 1.0
@@ -846,32 +846,27 @@ class TwoStageLongFlashPeeler:
                 if tilt > tilt_hold:
                     v_sc = min(v_sc, 0.0)
                 elif tilt > tilt_thr:
-                    v_sc = min(v_sc, 0.35 if is_cooled else 0.30)
-                if (
-                    (not is_cooled)
-                    and wp_i >= 2
-                    and float(jaw_now["total_force_n"]) < 145.0
-                ):
+                    v_sc = min(v_sc, 0.30 + 0.05 * resist_s1)
+                if wp_i >= 2 and fm < 45.0 and float(jaw_now["total_force_n"]) < 140.0:
                     v_sc = min(v_sc, 0.35)
                 if wp_i >= 2 and tfn_l < 27.0 and fm > 18.0:
                     v_sc = min(v_sc, 0.06)
 
-                if v_sc > 0.0 and dist > 0.01:
+                if is_pos and tilt > 1.80 and tilt >= prev_tilt_s1 and fm > 15.0:
+                    # Predictive Cartesian unwind in stiff POSITION_FF before Stage-1 tips > 3 deg.
+                    v_cmd = -0.18 * (fw / max(fm, 1.0))
+                elif v_sc > 0.0 and dist > 0.01:
                     v_cmd = (v_nom * v_sc) * (err / dist)
                 elif fm > fc:
                     v_cmd = -0.06 * (fw / max(fm, 1.0))
-                elif (
-                    is_cooled
-                    and tilt > (2.35 if is_cooled_heavy else 2.05)
-                    and fm > 15.0
-                ):
+                elif tilt > (tilt_hold + 0.20) and fm > 15.0:
                     # Unwind along a blend of -fw and -Z so both horizontal and vertical peel
                     # forces drop quickly without walking R North into the flex sheet.
                     u_uw = _normalize(
                         -0.55 * (fw / max(fm, 1.0))
                         + np.array([0.0, 0.0, -0.45], dtype=np.float64)
                     )
-                    v_cmd = (0.075 if is_cooled_heavy else 0.11) * u_uw
+                    v_cmd = (0.16 if is_pos else 0.095) * u_uw
                 else:
                     v_cmd = np.zeros(3, dtype=np.float64)
 
@@ -880,11 +875,23 @@ class TwoStageLongFlashPeeler:
                 elif wp_i == 1:
                     w_cmd = 1.6 * rotmat_to_rotvec((r_eff @ rot_r0_loc) @ r_tcp.T)
                 elif (
-                    abs(float(q_r[4])) < 2.72
-                    and abs(float(q_r[5])) < (1.56 if is_cooled else 1.35)
-                    and float(p_tcp[2] - th) >= curl_min_z
+                    (not clip1_done)
+                    and abs(float(q_r[4])) < 2.72
+                    and abs(float(q_r[5])) < 1.54
+                    and float(p_tcp[2] - th) >= self.cfg.ear_curl_min_z_above_table_m
                 ):
                     w_cmd = 2.0 * rotmat_to_rotvec((r_eff @ rot_curl_loc) @ r_tcp.T)
+                elif (
+                    clip1_done
+                    and wp_i >= 2
+                    and float(q_r[3]) > (-2.10 if (is_pos and wp_i >= 3) else -2.02)
+                ):
+                    # Half-uncurl toward +6 deg when elbow is open (q3 > -2.02 rad)
+                    # so R_elbow_yaw_link lifts clear of the swinging ribbon without folding
+                    # wrist toward shoulder.
+                    w_cmd = 1.5 * rotmat_to_rotvec(
+                        (r_eff @ rot_post_clip1_loc) @ r_tcp.T
+                    )
                 else:
                     w_cmd = None
 
@@ -907,51 +914,35 @@ class TwoStageLongFlashPeeler:
                         else (0.010 if wp_i == 1 else 0.015)
                     ),
                 )
-                if (
-                    is_cooled
-                    and tilt > 2.30
-                    and tilt >= prev_tilt_s1 - 0.005
-                    and fm > 15.0
-                ):
-                    # Emergency rate-gated MIT spring bleed only on true nascent Stage-1 tips.
+                if tilt > 2.30 and tilt >= prev_tilt_s1 - 0.005 and fm > 15.0:
+                    # Emergency rate-gated MIT spring bleed on nascent Stage-1 tips.
                     q_r_live = self.env.get_arm_qpos("R")
                     q_r = q_r + 0.24 * (q_r_live - q_r)
                 prev_tilt_s1 = tilt
 
                 g_m = float(self.env.read_gripper_open_frac()[1])
-                if float(jaw_now["total_force_n"]) < (290.0 if is_cooled else 260.0):
-                    open_r = max(
-                        0.01 if is_cooled else 0.02,
-                        min(open_r - 0.030, g_m - (0.10 if is_cooled else 0.09)),
-                    )
+                if float(jaw_now["total_force_n"]) < 280.0:
+                    open_r = max(0.015, min(open_r - 0.030, g_m - 0.10))
 
                 self.env.command_arm("R", q_r)
                 self.env.command_gripper("R", open_r)
-                f1_thr = 0.85 if is_cooled_heavy else 0.95
+                f1_thr = 0.90
                 f1_ov = (
-                    min(
-                        47.0 if is_cooled_heavy else 46.0,
-                        self.cfg.stage1_brace_force_cooled_n + 8.0 * (tilt - f1_thr),
-                    )
-                    if (is_cooled and tilt > f1_thr)
+                    min(46.5, br1_nom + 8.0 * (tilt - f1_thr))
+                    if tilt > f1_thr
                     else None
                 )
-                if is_cooled:
-                    # Prioritized normal-over-tangential force allocation: smoothly taper anti-yaw
-                    # shear FF over 37.5..40.5 N (down to 0.25) so L preserves normal anti-tipping
-                    # preload without hitting primitives.py's 40.5 N cliff.
-                    f_l_w, _ = _ext_wrench_world(self.env, "L")
-                    f_l_mag = float(np.linalg.norm(f_l_w))
-                    shear_alpha = float(
-                        np.clip(1.0 - (f_l_mag - 37.5) / 3.0, 0.25, 1.0)
-                    )
-                    brace_hold(
-                        fm=(None if tilt > 1.80 else fm),
-                        fw=shear_alpha * fw,
-                        f_ov=f1_ov,
-                    )
-                else:
-                    brace_hold(fm=fm, fw=fw, f_ov=f1_ov)
+                # Prioritized normal-over-tangential force allocation: smoothly taper anti-yaw
+                # shear FF over 37.5..40.5 N (down to 0.25) so L preserves normal anti-tipping
+                # preload without hitting primitives.py's 40.5 N cliff.
+                f_l_w, _ = _ext_wrench_world(self.env, "L")
+                f_l_mag = float(np.linalg.norm(f_l_w))
+                shear_alpha = float(np.clip(1.0 - (f_l_mag - 37.5) / 3.0, 0.25, 1.0))
+                brace_hold(
+                    fm=(None if tilt > 1.80 else fm),
+                    fw=shear_alpha * fw,
+                    f_ov=f1_ov,
+                )
                 step_cb(
                     SkillPhase.EAR_PEEL
                     if int(sm["ear_broken"]) < 8
@@ -959,6 +950,7 @@ class TwoStageLongFlashPeeler:
                 )
 
             sm = self.env.get_seam_state("neg_y")
+            s1_stop_col = 12
             if (
                 int(sm["ear_broken"]) == 8
                 and sm["active_cols"]
@@ -967,13 +959,14 @@ class TwoStageLongFlashPeeler:
             ):
                 break
 
-        return q_r, open_r
+        return q_r, open_r, _s1_obs_stiff()
 
     # ------------------------------------------------------------------ Handoff & Stage 2
     def _handoff_stage1_to_stage2(
         self,
         q_r: np.ndarray,
         open_r: float,
+        obs_stiff: float,
         brace_hold: Callable[..., float],
         step_cb: Callable[[SkillPhase], None],
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -981,15 +974,12 @@ class TwoStageLongFlashPeeler:
         th = float(self.env.station_spec.table_height_m)
         base_pos, _, _, _ = self.env.get_base_frame()
 
-        # On cooled runs, briefly slacken high elastic ribbon tension before opening R so the
-        # stiff ribbon never slingshots into L_wrist_pitch_link or yanks the tank CCW in retreat.
-        is_cooled_ho = (
-            getattr(self.env.task, "episode_thermal_state", "warm") == "cooled"
-        )
-        if is_cooled_ho:
+        # When live F/T shows stored elastic ribbon tension (>10 N) or stiff Stage-1 peel,
+        # briefly slacken downward before opening R so a taut ribbon never slingshots into L.
+        fw_ho, _ = _ext_wrench_world(self.env, "R")
+        taut_ribbon = (obs_stiff >= 0.5) or float(np.linalg.norm(fw_ho)) > 10.0
+        if taut_ribbon:
             p_r_sl0, _ = self.env.get_site_pose(self.env.tcp_site_id["R"])
-            # Gently slacken downward (-5 cm Z) while holding the ribbon so elastic tension drops
-            # before opening R without yanking the tank or col 10 ahead of Stage 2.
             p_r_slack = np.array(
                 [
                     min(float(p_r_sl0[0]) + 0.02, self.cfg.max_world_x_m),
@@ -1015,28 +1005,23 @@ class TwoStageLongFlashPeeler:
                 safe_margin=0.018,
                 brace_hold_cb=lambda: brace_hold(f_ov=34.0),
             )
-        # Open R briskly and lift East-Up immediately once jaws clear the sheet (0.65 on cooled)
-        # so the uncoiling ribbon never brushes R_elbow_yaw_link during retreat.
         self._open_jaws_smooth(
             "R",
             q_r,
-            max(float(open_r), 0.32) if is_cooled_ho else open_r,
+            max(float(open_r), 0.30) if taut_ribbon else open_r,
             brace_hold,
             step_cb,
             phase=SkillPhase.RETREAT,
-            brace_f_ov=34.0 if is_cooled_ho else 26.0,
+            brace_f_ov=32.0 if taut_ribbon else 26.0,
             max_ticks=18,
             open_done_frac=0.90,
         )
         p_r0, _ = self.env.get_site_pose(self.env.tcp_site_id["R"])
         p_r_clr = np.array(
             [
-                min(
-                    float(p_r0[0]) + (0.03 if is_cooled_ho else 0.0),
-                    self.cfg.max_world_x_m,
-                ),
+                min(float(p_r0[0]) + 0.02, self.cfg.max_world_x_m),
                 float(p_r0[1]),
-                min(float(p_r0[2]) + (0.09 if is_cooled_ho else 0.07), th + 0.65),
+                min(float(p_r0[2]) + 0.08, th + 0.65),
             ],
             dtype=np.float64,
         )
@@ -1055,7 +1040,7 @@ class TwoStageLongFlashPeeler:
             max_steps=16,
             allow_tank_contact=False,
             safe_margin=0.020,
-            brace_hold_cb=lambda: brace_hold(f_ov=30.0 if is_cooled_ho else 26.0),
+            brace_hold_cb=lambda: brace_hold(f_ov=28.0),
         )
         self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self.brace.release(step_cb, hold_other_arm_q=q_r)
@@ -1094,7 +1079,7 @@ class TwoStageLongFlashPeeler:
             [
                 max(float(p_r_now[0]), float(base_pos[0]) + 0.24),
                 max(float(p_r_now[1]), float(base_pos[1]) + 0.42),
-                max(float(p_r_now[2]), th + 0.63),
+                max(float(p_r_now[2]), th + 0.66),
             ],
             dtype=np.float64,
         )
@@ -1176,6 +1161,7 @@ class TwoStageLongFlashPeeler:
         self,
         active_cols: list[int],
         exclude: set[int] | None = None,
+        obs_stiff: float = 0.0,
     ) -> int:
         """Select the highest, flattest exposed intact column for Stage-2 Left outward-C2b clamp."""
         _, u_fwd, u_left, u_up = self.env.get_base_frame()
@@ -1193,21 +1179,16 @@ class TwoStageLongFlashPeeler:
             if front_avail:
                 avail = front_avail
         col10_droop = float(vn[5, 10, 2] - vn[6, 10, 2])
-        is_cooled_sel = (
-            getattr(self.env.task, "episode_thermal_state", "warm") == "cooled"
-        )
         p6_10_h = float(vn[6, 10, 2] - th)
-        # On warm drooping col 10 (<104 mm), check actual static table clearance at the
-        # pre-approach pose: skip col 10 for col 9 only when L_side_palm_pad actually sits near
-        # table_top (<35 mm, e.g. tank shifted North over table) and keep col 10 when p_pre hangs
-        # well clear off the front table edge (e.g. >60 mm).
+        # Purely geometric drooping-lip table-clearance check (no hidden simulator labels):
+        # skip col 10 for col 9 when col 10 is an unsupported drooping edge or L_side_palm_pad
+        # sits too close to table_top (<24 mm) at the pre-approach pose.
         col10_low_over_table = False
         if (
-            (not is_cooled_sel)
-            and 10 in avail
+            10 in avail
             and 9 in avail
             and col10_droop > 0.015
-            and p6_10_h < 0.104
+            and p6_10_h < 0.106
             and float(vn[6, 9, 2] - th) >= 0.110
         ):
             p5_10, p6_10 = vn[5, 10], vn[6, 10]
@@ -1248,17 +1229,21 @@ class TwoStageLongFlashPeeler:
                 ik_pre_10.q, "L", allow_tank_contact=False
             )
             col10_low_over_table = (
-                float(det_pre_10["d_table"]) < 0.024
-                or p6_10_h < 0.097
-                or (max_ac == 10 and p6_10_h < 0.106)
+                (float(det_pre_10["d_table"]) < 0.010 or p6_10_h < 0.105)
+                if obs_stiff >= 0.5
+                else (
+                    float(det_pre_10["d_table"]) < 0.016
+                    or p6_10_h < 0.0975
+                    or (max_ac == 10 and p6_10_h < 0.106)
+                )
             )
         col10_is_drooping_edge = (
             10 in avail
             and 9 in avail
             and (
                 (
-                    self.env.control_mode != ControlMode.POSITION_FF
-                    and is_cooled_sel
+                    obs_stiff < 0.5
+                    and self.env.control_mode != ControlMode.POSITION_FF
                     and max_ac == 10
                     and col10_droop > 0.015
                 )
@@ -1269,7 +1254,7 @@ class TwoStageLongFlashPeeler:
         pref_order = (
             (9, 10, 11, 12, 8, 7, 6, 5, 4, 3, 2, 1, 0)
             if col10_is_drooping_edge
-            else (10, 11, 12, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+            else (10, 9, 11, 12, 8, 7, 6, 5, 4, 3, 2, 1, 0)
         )
         ordered = [c for c in pref_order if c in avail]
         for c in sorted(avail, reverse=True):
@@ -1347,6 +1332,7 @@ class TwoStageLongFlashPeeler:
         self,
         col: int,
         wps_l: tuple[tuple[np.ndarray, float, float, float], ...],
+        obs_stiff: float,
         brace_hold: Callable[..., float],
         step_cb: Callable[[SkillPhase], None],
     ) -> tuple[bool, np.ndarray, float]:
@@ -1361,13 +1347,16 @@ class TwoStageLongFlashPeeler:
         p_raw = 0.80 * p5 + 0.20 * p4
         z_comp = 0.002 if self.env.control_mode == ControlMode.MIT_PHASE4 else 0.0
         p_bite = p_raw + np.array([0.0, 0.0, z_comp], dtype=np.float64)
-        is_cooled_s2_pre = getattr(task, "episode_thermal_state", "warm") == "cooled"
-        p_bite[2] = max(float(p_bite[2]), th + (0.096 if is_cooled_s2_pre else 0.099))
+        p_bite[2] = max(float(p_bite[2]), th + 0.098)
 
         blends = (
-            (0.25, 0.55, 0.80, 1.40, 2.40)
-            if col <= 5
-            else ((0.25, 0.55, 0.80) if col <= 9 else (0.0, 0.30, 0.55))
+            (-0.35, 0.0, 0.25, 0.55, 0.80, 1.40, 2.40)
+            if col <= 3
+            else (
+                (0.25, 0.55, 0.80, 1.40, 2.40)
+                if col <= 5
+                else ((0.25, 0.55, 0.80) if col <= 9 else (0.0, 0.30, 0.55))
+            )
         )
         base_pos_l, _, _, _ = self.env.get_base_frame()
         best_rot: np.ndarray | None = None
@@ -1401,7 +1390,8 @@ class TwoStageLongFlashPeeler:
                 best_rot, best_ik, best_inw = rot_c, ik_c, cand_inw
             if ik_c.pos_err_m <= 0.008 and ik_c.min_clearance_m >= 0.012:
                 break
-        if best_ik is None or best_rot is None or best_ik.pos_err_m > 0.018:
+        max_bite_err = 0.025 if col <= 2 else 0.018
+        if best_ik is None or best_rot is None or best_ik.pos_err_m > max_bite_err:
             return False, self.env.get_arm_qpos("L").copy(), 1.0
 
         rot_l, ik_b, inw_xy = best_rot, best_ik, best_inw
@@ -1409,12 +1399,7 @@ class TwoStageLongFlashPeeler:
         _, det_b, *_ = self.ik.clearance_breakdown(
             ik_b.q, "L", allow_tank_contact=False
         )
-        bite_lifted = (
-            is_mit_pre
-            and (not is_cooled_s2_pre)
-            and col >= 10
-            and float(det_b["d_table"]) < 0.020
-        )
+        bite_lifted = is_mit_pre and col >= 10 and float(det_b["d_table"]) < 0.020
         if bite_lifted:
             p_bite[2] = float(p_bite[2]) + (0.022 - float(det_b["d_table"]))
             ik_b = self.ik.solve_arm_ik(
@@ -1439,14 +1424,9 @@ class TwoStageLongFlashPeeler:
         )
         p_pre[0] = max(float(p_pre[0]), 0.47)
         p_pre[2] = max(float(p_pre[2]), th + 0.095)
-        # Lift low warm front-lip pre-approaches against MIT downward overshoot without rising
+        # Lift low front-lip pre-approaches against MIT downward overshoot without rising
         # above p6 - 2 mm (so open bottom jaw L_jaw1 always clears under drooping lips).
-        low_table_pre = (
-            is_mit_pre
-            and (not is_cooled_s2_pre)
-            and col >= 10
-            and float(p_pre[2]) < th + 0.115
-        )
+        low_table_pre = is_mit_pre and col >= 10 and float(p_pre[2]) < th + 0.115
         if low_table_pre:
             p_pre[2] = max(
                 float(p_pre[2]),
@@ -1470,15 +1450,13 @@ class TwoStageLongFlashPeeler:
             ik_p.q, "L", allow_tank_contact=False
         )
         # If static palm-pad clearance at p_pre still drops below 24 mm (MIT) or 18 mm (POSITION_FF)
-        # on warm front lips, lift p_pre so descent never kisses table_top.
+        # on front lips, lift p_pre without rising above p6 - 2 mm so bottom jaw stays under lip.
         d_tbl_pre_thr = 0.024 if is_mit_pre else 0.018
-        if (
-            (not is_cooled_s2_pre)
-            and col >= 10
-            and float(det_p["d_table"]) < d_tbl_pre_thr
-        ):
-            p_pre[2] = float(p_pre[2]) + (
-                (0.026 if is_mit_pre else 0.020) - float(det_p["d_table"])
+        if col >= 10 and float(det_p["d_table"]) < d_tbl_pre_thr:
+            p_pre[2] = min(
+                float(p_pre[2])
+                + ((0.026 if is_mit_pre else 0.020) - float(det_p["d_table"])),
+                float(p6[2]) - 0.002,
             )
             ik_p = self.ik.solve_arm_ik(
                 "L",
@@ -1608,8 +1586,8 @@ class TwoStageLongFlashPeeler:
             q_l,
             brace_hold,
             step_cb,
-            min_open=0.02,
-            target_fn_n=185.0,
+            min_open=0.00,
+            target_fn_n=210.0,
             max_ticks=95,
         )
         # Closed-loop micro-correction retry on any column before abandoning the grasp.
@@ -1653,13 +1631,9 @@ class TwoStageLongFlashPeeler:
                 + 0.010 * inw_xy
                 + np.array([0.0, 0.0, z_comp + dz_adj], dtype=np.float64)
             )
-            p_retry[2] = max(
-                float(p_retry[2]), th + (0.096 if is_cooled_s2_pre else 0.099)
-            )
+            p_retry[2] = max(float(p_retry[2]), th + 0.098)
             p_back_adj = p_pre + np.array([0.0, 0.0, dz_adj], dtype=np.float64)
-            p_back_adj[2] = max(
-                float(p_back_adj[2]), th + (0.095 if is_cooled_s2_pre else 0.099)
-            )
+            p_back_adj[2] = max(float(p_back_adj[2]), th + 0.097)
             q_l = self._move_linear_ik_ramp(
                 "L",
                 p_pre,
@@ -1698,8 +1672,8 @@ class TwoStageLongFlashPeeler:
                 q_l,
                 brace_hold,
                 step_cb,
-                min_open=0.02,
-                target_fn_n=185.0,
+                min_open=0.00,
+                target_fn_n=210.0,
                 max_ticks=95,
             )
         if not ok_l:
@@ -1711,41 +1685,50 @@ class TwoStageLongFlashPeeler:
         _, _, yaw0_s2, _ = self.env.get_tank_pose_se2()
         col_loc_y = float((r_tk0.T @ (p_raw - p_tk0))[1])
         base_pos_s2, _, _, _ = self.env.get_base_frame()
-        is_cooled_ep = getattr(task, "episode_thermal_state", "warm") == "cooled"
-        # On warm West-corner clamps (col <= 9, right beside tank_body_hull_2), pull West-South-Up
-        # (y=-0.44 stays >= col_loc_y - 0.04 so it is never dropped by the wrong-side filter) so
-        # L_base_cam_bracket_col moves outward clear of hull_2 without disturbing col 10.
         wps_src = list(wps_l)
-        if (not is_cooled_ep) and col <= 9 and len(wps_src) >= 3:
+        ac_cur_s2 = list(self.env.get_seam_state("neg_y")["active_cols"])
+        skip_warm_wp0 = (
+            obs_stiff < 0.5 and col <= 9 and bool(ac_cur_s2) and max(ac_cur_s2) <= 10
+        )
+        stiff_c9_starter = obs_stiff >= 0.5 and col == 9 and len(wps_src) > 1
+        if stiff_c9_starter:
+            # High South-East-Up starter pull for stiff col=9 (stretches sticky East
+            # crack tips without self/tank contact; exits early as soon as a seam breaks).
             wps_src[0] = (
-                np.array([-0.326, -0.44, 0.35], dtype=np.float64),
-                wps_src[0][1],
-                wps_src[0][2],
-                wps_src[0][3],
+                np.array([-0.14, -0.58, 0.46], dtype=np.float64),
+                0.28,
+                56.0,
+                68.0,
             )
-            wps_src[1] = (
-                np.array([-0.315, -0.37, 0.48], dtype=np.float64),
-                wps_src[1][1],
-                wps_src[1][2],
-                wps_src[1][3],
+        eff_wps = (
+            wps_src[1:]
+            if skip_warm_wp0 and len(wps_src) > 1
+            else (
+                wps_src
+                if col >= 8
+                else (
+                    [
+                        w
+                        for idx, w in enumerate(wps_src)
+                        if idx >= 3 or float(w[0][1]) >= col_loc_y - 0.04
+                    ]
+                    or wps_src
+                )
             )
-            wps_src[2] = (
-                np.array([-0.32, -0.26, 0.57], dtype=np.float64),
-                wps_src[2][1],
-                wps_src[2][2],
-                wps_src[2][3],
-            )
-        eff_wps = [
-            w
-            for idx, w in enumerate(wps_src)
-            if idx >= 3 or float(w[0][1]) >= col_loc_y - 0.04
-        ] or wps_src
-        curl_deg_s2 = 30.0 if is_cooled_ep else self.cfg.stage2_post_clip_curl_deg
+        )
+        rot_l_pre_curl = human_forehand_clamp_orientation(
+            "L",
+            inw_xy,
+            u_up,
+            pitch_into_sheet_rad=-math.radians(14.0),
+            robot_fwd=u_fwd,
+            robot_left=u_left,
+        )
         rot_l_curl = human_forehand_clamp_orientation(
             "L",
             inw_xy,
             u_up,
-            pitch_into_sheet_rad=-math.radians(curl_deg_s2),
+            pitch_into_sheet_rad=-math.radians(self.cfg.stage2_post_clip_curl_deg),
             robot_fwd=u_fwd,
             robot_left=u_left,
         )
@@ -1754,18 +1737,30 @@ class TwoStageLongFlashPeeler:
         r_repositioned = False
         q_r_unpinned: np.ndarray | None = None
         prev_tilt_s2 = 0.0
+        prev_fm_s2 = 0.0
         prev_intact_s2 = int(self.env.get_seam_state("neg_y")["intact"])
+        intact_at_clamp = prev_intact_s2
+        zero_break_ticks_s2 = 0
+        prev_clips_s2 = int(task.metrics.clips_broken)
         snag_ticks = 0
         unhook_phase = 0  # 0=off, 1=slacken-out South-Down, 2=lift-over West-Up
         unhook_rem = 0
         unhook_total = 0
         unhook_cooldown = 0
+        stall_ticks_s2 = 0
+        tilt_stall_ticks_s2 = 0
+        resist_s2 = float(np.clip(obs_stiff, 0.0, 1.0))
+        peak_fm_s2 = 0.0
+        slip_cushion_rem = 0
+        clip_cushion_rem = 0
+        tilt_deadlock_ticks = 0
         for wp_i, (wp_l, v_nom, fs, fc) in enumerate(eff_wps):
             lost_ticks = 0
-            wp_budget = 240 if (is_cooled_ep and wp_i <= 2) else 180
+            wp_budget = 240 if (obs_stiff >= 0.5 and wp_i <= 2) else 180
             for _ in range(wp_budget):
                 sm = self.env.get_seam_state("neg_y")
-                if int(sm["intact"]) == 0:
+                intact_cur = int(sm["intact"])
+                if intact_cur == 0:
                     break
                 p_tcp, r_tcp = self.env.get_site_pose(self.env.tcp_site_id["L"])
                 p_tk_live, r_tk_live = self._tank_pose()
@@ -1786,24 +1781,91 @@ class TwoStageLongFlashPeeler:
                 else:
                     r_eff_s2 = r_tk_live
                 clips_done = int(task.metrics.clips_broken) >= 3
-                is_cooled_s2 = (
-                    getattr(task, "episode_thermal_state", "warm") == "cooled"
-                )
-                p_tgt = p_tk_live + r_eff_s2 @ wp_l
+
+                fw, _ = _ext_wrench_world(self.env, "L")
+                fm = float(np.linalg.norm(fw))
+                if fm > peak_fm_s2:
+                    peak_fm_s2 = fm
+                tfn_r = float(task._filtered_tank_fn.get("R", 0.0))
+
+                # Post-contact observable resistance estimator: ramps up when seams resist
+                # above 43 N (pre-clip) / 41 N (post-clip) for >=4-5 ticks, or remain deadlocked
+                # at tilt >= 1.35 deg & fm >= 30 N for >=25 ticks (0.50 s) without breaking.
+                seam_just_broke = intact_cur < prev_intact_s2
+                if seam_just_broke:
+                    if not (
+                        clips_done and float(fw[2]) > 0.72 * max(fm, 1.0) and fm > 52.0
+                    ):
+                        snag_ticks = 0
+                    stall_ticks_s2 = 0
+                    tilt_stall_ticks_s2 = 0
+                    if fm < 32.0:
+                        resist_s2 = max(obs_stiff, resist_s2 - 0.08)
+                else:
+                    r_thr = 41.0 if clips_done else 43.0
+                    r_wait = 4 if clips_done else 5
+                    r_step = (
+                        0.16
+                        if (clips_done and peak_fm_s2 >= 50.0)
+                        else (0.12 if clips_done else 0.11)
+                    )
+                    if fm >= r_thr:
+                        stall_ticks_s2 += 1
+                        if stall_ticks_s2 >= r_wait:
+                            resist_s2 = min(1.0, resist_s2 + r_step)
+                    elif fm < 26.0:
+                        stall_ticks_s2 = 0
+                        resist_s2 = max(obs_stiff, resist_s2 - 0.03)
+                    if (not clips_done) and fm >= 30.0 and tilt >= 1.35:
+                        tilt_stall_ticks_s2 += 1
+                        if tilt_stall_ticks_s2 >= 25:
+                            resist_s2 = min(1.0, resist_s2 + 0.08)
+                    elif fm < 26.0 or clips_done:
+                        tilt_stall_ticks_s2 = 0
+                prev_intact_s2 = intact_cur
+
+                if stiff_c9_starter and wp_i == 0 and intact_cur < intact_at_clamp:
+                    # As soon as the stiff col-9 East starter opens a seam, advance
+                    # immediately to the West-South-Up Clip-2/3 peel arc.
+                    break
+
+                if skip_warm_wp0 and (not clips_done) and intact_cur == intact_at_clamp:
+                    zero_break_ticks_s2 += 1
+                else:
+                    zero_break_ticks_s2 = 0
+
+                wp_eff = wp_l.copy()
+                warm_zero_break = obs_stiff < 0.5 and zero_break_ticks_s2 >= 120
+                if warm_zero_break:
+                    # Causal zero-break stall escape: when skipping the East starter pull
+                    # leaves zero seams broken (sticky weld east of col 9), pull East-South-Up
+                    # until the crack opens.
+                    wp_eff = np.array([-0.18, -0.52, 0.30], dtype=np.float64)
+                elif (
+                    int(task.metrics.clips_broken) < 2
+                    and obs_stiff < 0.5
+                    and wp_i <= 1
+                    and resist_s2 > 0.15
+                ):
+                    # Additional South-Down lean when compliant-prior flash meets a sticky
+                    # Clip 2 before it snaps.
+                    p_nom_y = float((p_tk_live + r_eff_s2 @ wp_l)[1])
+                    if p_nom_y > float(base_pos_s2[1]) + 0.35:
+                        lean = (resist_s2 - 0.15) / 0.85
+                        wp_eff[1] -= 0.06 * lean
+                        wp_eff[2] -= 0.05 * lean
+                p_tgt = p_tk_live + r_eff_s2 @ wp_eff
                 p_tgt[0] = max(float(p_tgt[0]), float(base_pos_s2[0]) - 0.64)
                 p_tgt[1] = max(
                     float(p_tgt[1]),
                     float(base_pos_s2[1])
-                    + ((0.45 if is_cooled_s2 else 0.41) if clips_done else 0.32),
+                    + ((0.41 + 0.04 * resist_s2) if clips_done else 0.32),
                 )
                 err = p_tgt - p_tcp
                 dist = float(np.linalg.norm(err))
                 if dist < 0.025:
                     break
 
-                fw, _ = _ext_wrench_world(self.env, "L")
-                fm = float(np.linalg.norm(fw))
-                tfn_r = float(task._filtered_tank_fn.get("R", 0.0))
                 jaw_now = self.env.get_jaw_straddle("L", "neg_y")
                 if wp_i >= 1 and (not jaw_now["straddled"]) and fm < 4.0:
                     lost_ticks += 1
@@ -1812,89 +1874,199 @@ class TwoStageLongFlashPeeler:
                 else:
                     lost_ticks = 0
 
-                # On cooled episodes, detect post-clip ribbon pinning under R_pad (flex sheet
-                # trapped between R_pad and dome blocks direct tank contact while clamping the
-                # ribbon with >12 N) and reposition R onto the cleared center-right dome so L
-                # snaps w03..w00 without dragging an unbraced tank.
+                # Detect genuine post-clip stiff-ribbon pinning under R_pad (flex sheet trapped
+                # between R_pad and dome blocks direct tank contact while clamping >16 N during a
+                # stalled high-force pull with >=2 seams left) and reposition R safely via high air.
+                fr_w_chk, _ = _ext_wrench_world(self.env, "R")
+                f_r_mag_now = float(np.linalg.norm(fr_w_chk))
                 if (
-                    is_cooled_s2
-                    and clips_done
+                    clips_done
                     and self.brace.active
                     and (not r_repositioned)
-                    and int(sm["intact"]) <= 4
-                    and tfn_r < 3.0
-                    and tilt < 1.5
+                    and 2 <= intact_cur <= 7
+                    and tfn_r < 2.5
+                    and tilt < 1.2
+                    and fm > 34.0
+                    and (resist_s2 > 0.40 or peak_fm_s2 >= 52.0)
+                    and f_r_mag_now > 16.0
                 ):
-                    fr_w, _ = _ext_wrench_world(self.env, "R")
-                    if float(np.linalg.norm(fr_w)) > 12.0:
-                        pin_ticks += 1
-                    else:
-                        pin_ticks = 0
+                    pin_ticks += 1
                 else:
                     pin_ticks = 0
-                if pin_ticks >= 8 and self.brace.active and (not r_repositioned):
+                if pin_ticks >= 14 and self.brace.active and (not r_repositioned):
                     r_repositioned = True
                     pin_ticks = 0
-                    # Slacken L tension below 10 N while R still holds the tank flat so releasing
-                    # R never lets L's stored upward spring flip the unbraced tank.
-                    for _ in range(18):
+                    # Drop MIT pull windup and slacken L tension while holding R frozen (no
+                    # downward push through the receding ribbon, preventing dome recontact slam)
+                    # and keeping L jaws tightly closed so the ribbon stays straddled.
+                    q_l = self.env.get_arm_qpos("L").copy()
+                    q_r_freeze = self.env.get_arm_qpos("R").copy()
+                    open_l = 0.0
+                    self.brace._contact_q = q_r_freeze.copy()
+                    self.brace._force_cmd_n = min(self.brace._force_cmd_n, 10.0)
+                    for _ in range(36):
                         fw_sl, _ = _ext_wrench_world(self.env, "L")
                         fm_sl = float(np.linalg.norm(fw_sl))
-                        if fm_sl < 10.0:
+                        jaw_sl = self.env.get_jaw_straddle("L", "neg_y")
+                        if fm_sl < 10.0 or float(jaw_sl["total_force_n"]) < 145.0:
                             break
-                        v_sl = -0.14 * (fw_sl / max(fm_sl, 1.0))
+                        u_sl = _normalize(
+                            -0.75 * (fw_sl / max(fm_sl, 1.0))
+                            + np.array([0.0, 0.0, -0.25], dtype=np.float64),
+                            -fw_sl / max(fm_sl, 1.0),
+                        )
+                        v_sl = 0.28 * u_sl
                         q_l = self.ik.step_differential_ik(
                             "L",
                             v_sl,
                             None,
                             site_kind="tcp",
                             dt=0.02,
-                            max_dq_rad=0.045,
+                            max_dq_rad=0.070,
                             check_clearance=True,
                             allow_tank_contact=True,
                             q_cur=q_l,
-                            rot_weight=0.10,
-                            safe_margin=0.015,
+                            rot_weight=0.05,
+                            safe_margin=0.004,
                         )
                         self.env.command_arm("L", q_l)
                         self.env.command_gripper("L", open_l)
-                        brace_hold(fm=None, fw=None, f_ov=24.0)
+                        self.env.command_arm("R", q_r_freeze)
+                        self.env.command_gripper("R", 0.0)
                         step_cb(SkillPhase.SEAM_PEEL)
-                    self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                    self.brace.release(step_cb, hold_other_arm_q=q_l)
-                    self.brace.snap_shed_n = 2.0
-                    self.brace.snap_shed_ticks = 1
-                    self.brace.engage(
-                        "R",
-                        "neg_y",
-                        self.env.data.xpos[task.tank_body].copy(),
-                        26.0,
-                        step_cb,
-                        hold_other_arm_q=q_l,
-                        target_local_xy=(0.04, -0.26),
-                        press_mode="flat_pad",
-                        jaw_lift_rad=0.0
-                        if is_cooled_s2
-                        else self.cfg.stage2_brace_jaw_lift_rad,
-                        forward_hint=_normalize(0.94 * u_fwd + 0.30 * u_left),
-                    )
-                    if not self.brace.active:
-                        q_r_unpinned = self.env.get_arm_qpos("R").copy()
-                        self.brace.q_cmd = q_r_unpinned.copy()
-                        self.brace.grip_open_frac = 0.0
-                # After all 3 clips break, cap L pull gently (40/48 warm; on cooled, keep 55/66 N
-                # when R_pad is solidly on the dome so stiff -X spear welds w03..w00 snap cleanly,
-                # and drop to 48/58 N if tfn_r < 8 N indicates ribbon pinning under R_pad).
+                    fw_rel_chk, _ = _ext_wrench_world(self.env, "L")
+                    if float(np.linalg.norm(fw_rel_chk)) < 16.0:
+                        q_l = self.env.get_arm_qpos("L").copy()
+                        # Lift R straight up 3 cm (unconstrained wrist) before release() so
+                        # re-enforcing rot_target never pitches the pad heel into the dome.
+                        q_r_rel = self.env.get_arm_qpos("R").copy()
+                        for _ in range(4):
+                            q_r_rel = self.ik.step_differential_ik(
+                                "R",
+                                np.array([0.0, 0.0, 0.35], dtype=np.float64),
+                                None,
+                                site_kind="pad",
+                                dt=0.02,
+                                max_dq_rad=0.055,
+                                check_clearance=True,
+                                allow_tank_contact=True,
+                                q_cur=q_r_rel,
+                                rot_weight=0.0,
+                                safe_margin=0.004,
+                            )
+                            self.env.command_arm("R", q_r_rel)
+                            self.env.command_gripper("R", 0.0)
+                            self.env.command_arm("L", q_l)
+                            self.env.command_gripper("L", open_l)
+                            step_cb(SkillPhase.RETREAT)
+                        self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                        self.brace.release(step_cb, hold_other_arm_q=q_l)
+                        # Lift R high above the draped ribbon before shifting over (-0.10, -0.21)
+                        # keeping flat_pad orientation so engage() approaches from clear air
+                        # (fR ~ 0 N) and stays in the same joint branch (never swings toward PLC).
+                        fwd_re = _normalize(0.81 * u_fwd + 0.58 * u_left)
+                        hit_re = self.env.raycast_tank_surface_local(
+                            -0.10, -0.21, normal_out=True
+                        )
+                        if hit_re is not None:
+                            p_surf_re, n_surf_re = hit_re
+                            rot_re = self.ik.pad_brace_orientation(
+                                n_surf_re, "R", forward_hint=fwd_re, jaw_lift_rad=0.0
+                            )
+                            p_r_rel_now, _ = self.env.get_site_pose(
+                                self.env.pad_site_id["R"]
+                            )
+                            z_clr_re = max(float(p_surf_re[2]) + 0.24, th + 0.56)
+                            p_r_up_re = np.array(
+                                [
+                                    float(p_r_rel_now[0]),
+                                    float(p_r_rel_now[1]),
+                                    max(float(p_r_rel_now[2]) + 0.14, z_clr_re),
+                                ],
+                                dtype=np.float64,
+                            )
+                            _move_cartesian_guarded(
+                                self.env,
+                                self.ik,
+                                "R",
+                                p_r_up_re,
+                                rot_re,
+                                "pad",
+                                0.0,
+                                SkillPhase.RETREAT,
+                                step_cb,
+                                max_speed_mps=0.38,
+                                pos_tol_m=0.020,
+                                rot_tol_rad=0.18,
+                                max_steps=18,
+                                allow_tank_contact=False,
+                                safe_margin=0.016,
+                                hold_other_arm_q=q_l,
+                            )
+                            p_hov_re = np.array(
+                                [
+                                    float(p_surf_re[0]),
+                                    float(p_surf_re[1]),
+                                    z_clr_re,
+                                ],
+                                dtype=np.float64,
+                            )
+                            _move_cartesian_guarded(
+                                self.env,
+                                self.ik,
+                                "R",
+                                p_hov_re,
+                                rot_re,
+                                "pad",
+                                0.0,
+                                SkillPhase.APPROACH,
+                                step_cb,
+                                max_speed_mps=0.38,
+                                pos_tol_m=0.015,
+                                rot_tol_rad=0.12,
+                                max_steps=24,
+                                allow_tank_contact=False,
+                                safe_margin=0.016,
+                                hold_other_arm_q=q_l,
+                            )
+                        self.brace.snap_shed_n = 2.0
+                        self.brace.snap_shed_ticks = 1
+                        self.brace.engage(
+                            "R",
+                            "neg_y",
+                            self.env.data.xpos[task.tank_body].copy(),
+                            15.0,
+                            step_cb,
+                            hold_other_arm_q=q_l,
+                            target_local_xy=(-0.10, -0.21),
+                            press_mode="flat_pad",
+                            jaw_lift_rad=0.0,
+                            forward_hint=fwd_re,
+                        )
+                        if not self.brace.active:
+                            q_r_unpinned = self.env.get_arm_qpos("R").copy()
+                            self.brace.q_cmd = q_r_unpinned.copy()
+                            self.brace.grip_open_frac = 0.0
+                # Smoothly adapt pull force ceiling to observed resistance (gentle 44/52-54 N
+                # on compliant seams, ramping up to 63/71 N pre-clip or 58/69 N post-clip when
+                # stiff welds resist without breaking; capped to 48/58 N if R_pad sees pinning).
                 if clips_done:
-                    if is_cooled_s2:
-                        fs_eff = 55.0 if tfn_r >= 8.0 else 48.0
-                        fc_eff = 66.0 if tfn_r >= 8.0 else 58.0
+                    if tfn_r >= 8.0:
+                        fs_eff = 44.0 + 14.0 * resist_s2
+                        fc_eff = 52.0 + 17.0 * resist_s2
                     else:
-                        fs_eff = 44.0
-                        fc_eff = 52.0
+                        fs_eff = 44.0 + 4.0 * resist_s2
+                        fc_eff = 52.0 + 6.0 * resist_s2
+                    if (
+                        intact_cur > 1
+                        and float(fw[2]) > 0.68 * max(fm, 1.0)
+                        and float(p_tcp[2] - th) < 0.38
+                    ):
+                        fs_eff = min(fs_eff, 54.0)
+                        fc_eff = min(fc_eff, 64.0)
                 else:
-                    fs_eff = fs
-                    fc_eff = fc
+                    fs_eff = fs + (self.cfg.stage2_f_soft_stiff_n - fs) * resist_s2
+                    fc_eff = fc + (self.cfg.stage2_f_cap_stiff_n - fc) * resist_s2
                 if fm < fs_eff:
                     v_sc = 1.0
                 elif fm < fc_eff:
@@ -1903,21 +2075,20 @@ class TwoStageLongFlashPeeler:
                     v_sc = -0.12
 
                 if clips_done:
-                    s2_t_hold = 1.55 if is_cooled_s2 else 1.35
-                    s2_t_thr = 1.05 if is_cooled_s2 else 0.95
-                    s2_t_yield = 1.85 if is_cooled_s2 else 1.60
+                    s2_t_hold = 1.35 + 0.20 * resist_s2
+                    s2_t_thr = 0.95 + 0.10 * resist_s2
+                    s2_t_yield = 1.60 + 0.25 * resist_s2
                 else:
-                    s2_t_hold = 1.85 if is_cooled_s2 else 1.40
-                    s2_t_thr = 1.15 if is_cooled_s2 else 0.95
-                    s2_t_yield = 2.12 if is_cooled_s2 else 1.65
+                    s2_t_hold = 1.40 + 0.45 * resist_s2
+                    s2_t_thr = 0.95 + 0.20 * resist_s2
+                    s2_t_yield = 1.65 + 0.47 * resist_s2
                 if tilt > s2_t_hold or tfn_r > 44.0:
                     v_sc = min(v_sc, 0.0)
                 elif tilt > s2_t_thr or tfn_r > 40.0:
-                    v_sc = min(v_sc, 0.35 if is_cooled_s2 else 0.30)
+                    v_sc = min(v_sc, 0.30 + 0.05 * resist_s2)
                 # Pause L briefly if R brace preload sags deeply (<25 N) while tank tilt is
-                # elevated (>1.35 deg cooled to avoid flat-run deadlocks; >0.75 deg warm so R_pad
-                # rebuilds full contact after intermediate seam breaks).
-                sag_tilt_thr = 1.35 if is_cooled_s2 else 0.75
+                # elevated, scaling threshold with observed resistance to avoid flat deadlocks.
+                sag_tilt_thr = 0.75 + 0.60 * resist_s2
                 if (
                     (not clips_done)
                     and tfn_r < 25.0
@@ -1926,40 +2097,44 @@ class TwoStageLongFlashPeeler:
                 ):
                     v_sc = min(v_sc, 0.0)
 
-                # Detect post-clip detached tail hooked under the front table lip: pulling North
-                # (+u_fwd) against an under-table snag stalls seam progress with sustained positive
-                # f_fwd at high total force. Phase 1 slackens South-Down to drop under-table normal
-                # friction and pull the tail clear past the front edge; phase 2 lifts West-Up over
-                # the table top before resuming the -X spear peel.
-                intact_cur = int(sm["intact"])
-                if intact_cur < prev_intact_s2:
-                    snag_ticks = 0
-                prev_intact_s2 = intact_cur
+                # Detect post-clip detached tail hooked under the front table lip / apron:
+                # either sustained Northward snag (f_fwd > 35% of fm) or high vertical pull
+                # (>52 N, fz > 68% of fm) on a flat, well-braced tank without breaking a seam.
                 f_fwd = float(np.dot(fw, u_fwd))
+                snagged_now = (
+                    float(p_tcp[2] - th) < 0.44
+                    and tfn_r >= 8.0
+                    and tilt < 1.30
+                    and (
+                        (f_fwd > 12.0 and f_fwd > 0.35 * max(fm, 1.0) and fm > 36.0)
+                        or (float(fw[2]) > 0.68 * max(fm, 1.0) and fm > 52.0)
+                    )
+                )
                 if clips_done and intact_cur > 0:
+                    fwd_clear_chk = float(np.dot(p_tcp - base_pos_s2, u_fwd))
                     if unhook_phase == 1:
                         unhook_rem -= 1
-                        if (f_fwd < 2.0 and fm < 18.0) or unhook_rem <= 0:
+                        if (fwd_clear_chk <= 0.32 and fm < 12.0) or unhook_rem <= 0:
                             unhook_phase = 2
-                            unhook_rem = 24
-                            unhook_total += 24
+                            unhook_rem = 36
+                            unhook_total += 36
                     elif unhook_phase == 2:
                         unhook_rem -= 1
-                        if f_fwd > 12.0 and fm > 36.0 and unhook_total < 110:
+                        if snagged_now and unhook_total < 160:
                             unhook_phase = 1
-                            unhook_rem = 14
-                            unhook_total += 14
-                        elif unhook_rem <= 0:
+                            unhook_rem = 24
+                            unhook_total += 24
+                        elif unhook_rem <= 0 or float(p_tcp[2] - th) >= 0.58:
                             unhook_phase = 0
-                            unhook_cooldown = 20
+                            unhook_cooldown = 16
                     elif unhook_cooldown > 0:
                         unhook_cooldown -= 1
-                    elif f_fwd > 10.0 and fm > 36.0 and unhook_total < 120:
+                    elif snagged_now and unhook_total < 180:
                         snag_ticks += 1
                         if snag_ticks >= 8:
                             unhook_phase = 1
-                            unhook_rem = 18
-                            unhook_total += 18
+                            unhook_rem = 28
+                            unhook_total += 28
                             snag_ticks = 0
                     else:
                         snag_ticks = max(0, snag_ticks - 1)
@@ -1968,26 +2143,70 @@ class TwoStageLongFlashPeeler:
                     unhook_phase = 0
                     unhook_rem = 0
 
+                if (
+                    (not clips_done)
+                    and tilt > s2_t_hold
+                    and fm < fc_eff - 3.0
+                    and (not seam_just_broke)
+                ):
+                    tilt_deadlock_ticks += 1
+                elif seam_just_broke or clips_done or tilt <= s2_t_thr:
+                    tilt_deadlock_ticks = 0
+
+                is_mit_s2 = self.env.control_mode == ControlMode.MIT_PHASE4
+                bleed_thr_s2 = (
+                    2.02 if warm_zero_break else (2.24 if obs_stiff >= 0.5 else 2.34)
+                )
+                tilt_rate_s2 = tilt - prev_tilt_s2
+                tilt_pred_s2 = tilt + 3.0 * max(tilt_rate_s2, 0.0)
+                if not clips_done:
+                    nascent_tip = (tilt > bleed_thr_s2 and tilt_rate_s2 >= -0.005) or (
+                        tilt > 1.85 and tilt_rate_s2 > 0.08 and tilt_pred_s2 > 2.38
+                    )
+                else:
+                    nascent_tip = (tilt > 2.25 and tilt_rate_s2 >= -0.005) or (
+                        tilt > 1.70 and tilt_rate_s2 > 0.10 and tilt_pred_s2 > 2.30
+                    )
+                pos_tip_arrest = (
+                    (not is_mit_s2)
+                    and fm > 15.0
+                    and (
+                        (tilt > 1.80 and tilt_rate_s2 >= 0.0)
+                        or (tilt > 1.55 and tilt_rate_s2 > 0.05 and tilt_pred_s2 > 2.05)
+                    )
+                )
+
                 if unhook_phase == 1:
                     fwd_clear = float(np.dot(p_tcp - base_pos_s2, u_fwd))
-                    south_w = -0.82 if fwd_clear > 0.41 else 0.0
-                    down_w = -0.50 if float(p_tcp[2] - th) > 0.24 else 0.0
-                    left_w = (
-                        0.28 if float(p_tcp[0]) > float(base_pos_s2[0]) - 0.58 else 0.0
-                    )
-                    u_uh = _normalize(
-                        south_w * u_fwd + left_w * u_left + down_w * u_up, -u_fwd
-                    )
-                    v_cmd = 0.30 * u_uh
+                    if fm > fc_eff:
+                        v_cmd = -0.12 * (fw / max(fm, 1.0)) - (
+                            0.10 * u_fwd if fwd_clear > 0.29 else np.zeros(3)
+                        )
+                        if float(p_tcp[2] - th) <= 0.24 and float(v_cmd[2]) < 0.0:
+                            v_cmd[2] = 0.0
+                    else:
+                        south_w = -0.92 if fwd_clear > 0.29 else 0.0
+                        down_w = -0.35 if float(p_tcp[2] - th) > 0.26 else 0.0
+                        left_w = (
+                            0.25
+                            if float(p_tcp[0]) > float(base_pos_s2[0]) - 0.58
+                            else 0.0
+                        )
+                        u_uh = _normalize(
+                            south_w * u_fwd + left_w * u_left + down_w * u_up, -u_fwd
+                        )
+                        v_cmd = (0.18 if fm > fs_eff else 0.30) * u_uh
                 elif unhook_phase == 2:
+                    fwd_clear = float(np.dot(p_tcp - base_pos_s2, u_fwd))
                     if fm > fc_eff or tilt > s2_t_hold:
                         v_cmd = -0.08 * (fw / max(fm, 1.0))
+                        if float(p_tcp[2] - th) <= 0.24 and float(v_cmd[2]) < 0.0:
+                            v_cmd[2] = 0.0
                     else:
-                        fwd_clear = float(np.dot(p_tcp - base_pos_s2, u_fwd))
-                        south_w = -0.22 if fwd_clear > 0.43 else 0.0
-                        up_w = 0.87 if float(p_tcp[2] - th) < 0.74 else 0.0
+                        south_w = -0.38 if fwd_clear > 0.34 else 0.0
+                        up_w = 0.88 if float(p_tcp[2] - th) < 0.72 else 0.0
                         left_w = (
-                            0.45
+                            0.40
                             if float(p_tcp[0]) > float(base_pos_s2[0]) - 0.58
                             else 0.0
                         )
@@ -1996,6 +2215,9 @@ class TwoStageLongFlashPeeler:
                         )
                         v_uh = 0.16 if (fm > fs_eff or tilt > s2_t_thr) else 0.28
                         v_cmd = v_uh * u_uh
+                elif pos_tip_arrest:
+                    # Brisk Cartesian unwind in stiff POSITION_FF to arrest fast dynamic tips.
+                    v_cmd = -0.20 * (fw / max(fm, 1.0))
                 elif v_sc > 0.0:
                     v_cmd = (v_nom * v_sc) * (err / dist)
                 elif fm > fc_eff:
@@ -2003,6 +2225,18 @@ class TwoStageLongFlashPeeler:
                 elif tilt > s2_t_yield and fm > 15.0:
                     # Unwind virtual impedance spring briskly so nascent tank tips arrest under 2.5 deg.
                     v_cmd = -0.14 * (fw / max(fm, 1.0))
+                elif (
+                    (not clips_done)
+                    and tilt_deadlock_ticks >= 25
+                    and fm < fc_eff - 3.0
+                    and float(np.dot(p_tcp - base_pos_s2, u_fwd)) > 0.30
+                ):
+                    # Static tilt-equilibrium escape: when vertical +Z pull pins tilt at s2_t_hold
+                    # below break force, peel purely South-Out (zero +Z) to cut tipping torque while
+                    # raising outward seam tension.
+                    dz_esc = -0.18 if float(p_tcp[2] - th) > 0.19 else 0.0
+                    u_esc = _normalize(-u_fwd + dz_esc * u_up, -u_fwd)
+                    v_cmd = (0.18 if fm < fs_eff else 0.10) * u_esc
                 else:
                     v_cmd = np.zeros(3, dtype=np.float64)
 
@@ -2015,11 +2249,20 @@ class TwoStageLongFlashPeeler:
                 if (
                     clips_done
                     and unhook_phase == 0
-                    and int(sm["intact"]) > 3
+                    and intact_cur > 3
                     and float(p_tcp[2] - th) >= 0.36
                     and abs(float(q_l[4])) < q4_curl_lim
                 ):
                     w_cmd_l = 1.8 * rotmat_to_rotvec(rot_l_curl @ r_tcp.T)
+                elif (
+                    (not clips_done)
+                    and obs_stiff >= 0.5
+                    and float(p_tcp[2] - th) >= 0.25
+                    and abs(float(q_l[4])) < q4_curl_lim
+                ):
+                    # Gentle 14 deg capstan wrist curl on high-force stiff clips once TCP clears
+                    # the lower hull so 60 N pulls lock over the jaw lip without axial slip-out.
+                    w_cmd_l = 1.4 * rotmat_to_rotvec(rot_l_pre_curl @ r_tcp.T)
                 else:
                     w_cmd_l = None
                 q_l = self.ik.step_differential_ik(
@@ -2028,16 +2271,15 @@ class TwoStageLongFlashPeeler:
                     w_cmd_l,
                     site_kind="tcp",
                     dt=0.02,
-                    max_dq_rad=0.050,
+                    max_dq_rad=0.070 if pos_tip_arrest else 0.050,
                     check_clearance=True,
                     allow_tank_contact=True,
                     q_cur=q_l,
                     rot_weight=0.18 if w_cmd_l is not None else 0.10,
                     safe_margin=0.015,
                 )
-                is_mit_s2 = self.env.control_mode == ControlMode.MIT_PHASE4
                 # Cap post-clip MIT virtual spring windup (1.00 rad) so L keeps pulling West-Up
-                # on stiff cooled -X spear welds instead of winding over the shoulder and inverting
+                # on stiff -X spear welds instead of winding over the shoulder and inverting
                 # vertical tension into horizontal/downward shear on w00.
                 if is_mit_s2 and clips_done:
                     q_l_live_aw = self.env.get_arm_qpos("L")
@@ -2045,104 +2287,170 @@ class TwoStageLongFlashPeeler:
                     dq_aw_n = float(np.linalg.norm(dq_aw))
                     if dq_aw_n > 1.00:
                         q_l = q_l_live_aw + (1.00 / dq_aw_n) * dq_aw
-                # PD predictive MIT spring bleed: preserves full quasistatic break tension on flat
-                # or slowly creeping pulls while arresting fast dynamic tips (high upward tilt rate
-                # or post-clip R_pad air-gap rebound) before rotational inertia carries past 3 deg.
-                bleed_thr_s2 = 2.38 if is_cooled_s2 else 2.30
-                tilt_rate_s2 = tilt - prev_tilt_s2
-                tilt_pred_s2 = tilt + 3.0 * max(tilt_rate_s2, 0.0)
+                # Cushion R_pad on true tension loss (grip slip or post-clip landing) without
+                # dropping brace preload mid-pull when Clip 2 breaks under active Clip-3 load.
                 tilt_falling_fast = (prev_tilt_s2 - tilt) > 0.08
-                if not clips_done:
-                    nascent_tip = (tilt > bleed_thr_s2 and tilt_rate_s2 >= -0.005) or (
-                        is_cooled_s2
-                        and tilt > 1.85
-                        and tilt_rate_s2 > 0.08
-                        and tilt_pred_s2 > 2.38
+                clips_now = int(task.metrics.clips_broken)
+                clip_just_broke = clips_now > prev_clips_s2
+                prev_clips_s2 = clips_now
+                grip_slip_drop = (prev_fm_s2 - fm) > 12.0 and fm < 12.0 and tilt > 0.40
+                if grip_slip_drop:
+                    slip_cushion_rem = 8
+                elif slip_cushion_rem > 0:
+                    slip_cushion_rem -= 1
+                    if fm >= 18.0:
+                        slip_cushion_rem = 0
+                if clip_just_broke and (
+                    (clips_now >= 3 and (tilt > 0.85 or fm < 26.0))
+                    or (clips_now == 2 and fm < 24.0 and tilt_rate_s2 <= 0.0)
+                ):
+                    clip_cushion_rem = 5
+                elif clip_cushion_rem > 0:
+                    clip_cushion_rem -= 1
+                tilted_clip_snap = (
+                    seam_just_broke
+                    and clips_now >= 2
+                    and tilt > 1.00
+                    and fm < 24.0
+                    and (clips_now >= 3 or tilt_rate_s2 < 0.0)
+                )
+                post_clip_landing = (
+                    is_mit_s2
+                    and tilt_falling_fast
+                    and tilt > 0.35
+                    and (
+                        fm < 18.0
+                        or (clips_now >= 3 and fm < 32.0)
+                        or (
+                            clips_now == 2
+                            and tilt < 1.18
+                            and (prev_tilt_s2 - tilt) > 0.14
+                        )
+                        or (
+                            tilt < 0.90
+                            and (prev_tilt_s2 - tilt) > 0.20
+                            and f_r_mag_now > 32.0
+                            and fm < 34.0
+                        )
                     )
-                else:
-                    nascent_tip = (tilt > 2.25 and tilt_rate_s2 >= -0.005) or (
-                        tilt > 1.70 and tilt_rate_s2 > 0.10 and tilt_pred_s2 > 2.30
-                    )
+                )
                 if is_mit_s2 and nascent_tip and fm > 15.0:
                     q_l_live = self.env.get_arm_qpos("L")
                     bleed_k = 0.28 if (tilt > 2.35 or tilt_pred_s2 > 2.65) else 0.22
                     q_l = q_l + bleed_k * (q_l_live - q_l)
                 prev_tilt_s2 = tilt
+                prev_fm_s2 = fm
                 g_m = float(self.env.read_gripper_open_frac()[0])
-                op_floor = 0.01
-                if float(jaw_now["total_force_n"]) < 260.0:
-                    open_l = max(op_floor, min(open_l - 0.030, g_m - 0.10))
+                op_floor = 0.00
+                if float(jaw_now["total_force_n"]) < 310.0:
+                    open_l = max(op_floor, min(open_l - 0.035, g_m - 0.12))
 
                 self.env.command_arm("L", q_l)
                 self.env.command_gripper("L", open_l)
-                # Keep R brace rock-solid (zero snap_shed) through all 3 clips on cooled so Clip 2
-                # never unloads R before Clip 3; once all 3 clips snap, shed preload gently so
-                # loss of upward peel tension never rebounds R_pad.
-                if clips_done:
-                    intact_now = int(sm["intact"])
-                    if (not is_cooled_s2) and is_mit_s2 and intact_now <= 2:
-                        # Shed 10 N on final 2 warm welds so detachment settling never spikes R_pad.
-                        self.brace.snap_shed_n = 10.0
-                        self.brace.snap_shed_ticks = 4
-                    else:
-                        warm_tail_shed = (
-                            (not is_cooled_s2) and is_mit_s2 and intact_now <= 5
-                        )
-                        self.brace.snap_shed_n = (
-                            4.0 if (is_cooled_s2 or warm_tail_shed) else 2.0
-                        )
-                        self.brace.snap_shed_ticks = (
-                            2 if (is_cooled_s2 or warm_tail_shed) else 1
-                        )
-                elif (not is_cooled_s2) and int(task.metrics.clips_broken) >= 2:
-                    self.brace.snap_shed_n = 4.0
+                # Cushion R brace immediately on true grip slip or tilted clip snap so tank
+                # landing inertia never rebounds R_pad above 52 N, while keeping R rock-solid
+                # during active pre-clip pulls (no pogo-stick unloading).
+                ribbon_under_r = clips_done and (
+                    (tfn_r < 3.0 and f_r_mag_now > 5.0)
+                    or (tfn_r < 12.0 and f_r_mag_now > tfn_r + 5.0)
+                )
+                if (ribbon_under_r or slip_cushion_rem > 0) and self.brace.active:
+                    # Zero stored downward spring windup during ribbon-under-pad or grip-slip
+                    # landing so R_pad settles softly (prevents >52 N air-gap / landing slam).
+                    self.brace._contact_q = self.env.get_arm_qpos("R").copy()
+                    self.brace._force_cmd_n = min(self.brace._force_cmd_n, 14.0)
+                elif (
+                    (
+                        clip_cushion_rem > 0
+                        or post_clip_landing
+                        or (clips_done and fm < 8.0 and tfn_r > 32.0)
+                    )
+                    and is_mit_s2
+                    and self.brace.active
+                ):
+                    # Softly bleed stored R downward spring windup on Clip-2/3 snap landing or
+                    # unloaded post-clip settling so tank drop inertia never rebounds R_pad > 52 N.
+                    q_r_cur = self.env.get_arm_qpos("R")
+                    self.brace._contact_q = self.brace._contact_q + 0.50 * (
+                        q_r_cur - self.brace._contact_q
+                    )
+                    self.brace._force_cmd_n = min(self.brace._force_cmd_n, 18.0)
+                if (
+                    grip_slip_drop
+                    or slip_cushion_rem > 0
+                    or clip_cushion_rem > 0
+                    or tilted_clip_snap
+                ):
+                    self.brace.snap_shed_n = 10.0
+                    self.brace.snap_shed_ticks = 3
+                elif clips_done:
+                    # Stiff post-clip seams store higher elastic snapback energy than
+                    # compliant seams, so shed 6 N / 3 ticks on stiff flash vs 4 N / 2 ticks.
+                    self.brace.snap_shed_n = 6.0 if obs_stiff >= 0.5 else 4.0
+                    self.brace.snap_shed_ticks = 3 if obs_stiff >= 0.5 else 2
+                elif obs_stiff < 0.5 and clips_now >= 2 and fm < 28.0 and tilt < 1.2:
+                    self.brace.snap_shed_n = 5.0
                     self.brace.snap_shed_ticks = 2
                 else:
                     self.brace.snap_shed_n = 0.0
                     self.brace.snap_shed_ticks = 0
-                if clips_done:
-                    if is_cooled_s2:
-                        f_shed: float | None = 28.0
-                    else:
-                        f_shed = (
-                            15.0 if (is_mit_s2 and int(sm["intact"]) <= 5) else 24.0
-                        )
-                elif (
-                    is_mit_s2
-                    and tilt_falling_fast
-                    and tilt > 0.50
-                    and ((not is_cooled_s2) or fm < 18.0)
-                ):
-                    # Cushion R_pad softly as a tipped tank returns to the table (>4 deg/s)
-                    # after grip slip or warm peel drop so landing inertia never exceeds 52 N.
+                if grip_slip_drop or slip_cushion_rem > 0:
+                    f_shed: float | None = 15.0
+                elif ribbon_under_r:
+                    f_shed = 14.0
+                elif clip_cushion_rem > 0 or post_clip_landing:
                     f_shed = 18.0
+                elif clips_done:
+                    if r_repositioned:
+                        f_shed = 26.0
+                    elif resist_s2 >= 0.35 or fm > 42.0:
+                        f_shed = 28.0
+                    else:
+                        f_shed = 20.0 if (is_mit_s2 and intact_cur <= 5) else 24.0
                 elif tilt > 1.05:
-                    base_f = (
-                        self.cfg.stage2_brace_force_cooled_n
-                        if is_cooled_s2
-                        else self.cfg.stage2_brace_force_warm_n
-                    )
+                    base_f = 39.0 if obs_stiff >= 0.5 else self.cfg.stage2_brace_force_n
                     if is_mit_s2:
-                        f_shed = min(39.5, base_f + 4.0 * (tilt - 1.05))
+                        cap_f = 39.5 if obs_stiff >= 0.5 else 37.5
+                        f_shed = min(cap_f, base_f + 3.5 * (tilt - 1.05))
                     else:
                         f_shed = min(43.0, base_f + 6.0 * (tilt - 1.05))
+                elif obs_stiff >= 0.5 and fm > 15.0:
+                    # Post-contact preload boost once L is actively pulling stiff flash.
+                    f_shed = 39.0
                 else:
                     f_shed = None
                 if self.brace.active:
-                    # In MIT_PHASE4, prioritize normal over tangential shear FF on cooled pre-clip
-                    # pulls over 36.5..39.5 N so combined ||F_R|| avoids primitives.py's 40.5 N cliff.
-                    if clips_done:
+                    # Suppress weld-drop snap impulse during unloaded post-clip air-gap
+                    # feather-touch (fm < 22 N) so hold_step() never jumps 5 N -> 12 N on
+                    # recontact while still allowing firm re-contact under active stiff pulls.
+                    if clips_done and f_r_mag_now < 3.5 and fm < 22.0:
+                        self.brace._prev_active_welds = int(
+                            np.sum(self.env.data.eq_active > 0.5)
+                        )
+                        self.brace._prev_caller_welds = intact_cur
+                    # In MIT_PHASE4, taper tangential shear FF smoothly over 35.5..39.0 N so
+                    # combined ||F_R|| never hits primitives.py's 40.5 N bleed cliff.
+                    if (
+                        clips_done
+                        or grip_slip_drop
+                        or slip_cushion_rem > 0
+                        or clip_cushion_rem > 0
+                    ):
                         fw_s2: np.ndarray | None = None
-                    elif is_cooled_s2 and is_mit_s2:
+                    elif is_mit_s2:
                         f_r_w, _ = _ext_wrench_world(self.env, "R")
                         f_r_mag = float(np.linalg.norm(f_r_w))
                         s2_shear_alpha = float(
-                            np.clip(1.0 - (f_r_mag - 37.5) / 3.0, 0.25, 1.0)
+                            np.clip(1.0 - (f_r_mag - 35.5) / 3.5, 0.15, 1.0)
                         )
-                        fw_s2 = (0.30 * s2_shear_alpha) * fw
+                        fw_s2 = (0.28 * s2_shear_alpha) * fw
                     else:
-                        fw_s2 = (0.30 * fw) if is_mit_s2 else fw
-                    brace_hold(fm=None, fw=fw_s2, f_ov=f_shed)
+                        fw_s2 = fw
+                    brace_hold(
+                        fm=(fm if (grip_slip_drop or slip_cushion_rem > 0) else None),
+                        fw=fw_s2,
+                        f_ov=f_shed,
+                    )
                 elif q_r_unpinned is not None:
                     self.env.command_arm("R", q_r_unpinned)
                     self.env.command_gripper("R", 0.0)
@@ -2158,10 +2466,12 @@ class TwoStageLongFlashPeeler:
             and 0 < int(sm_tail["intact"]) <= 3
             and self.env.get_jaw_straddle("L", "neg_y")["straddled"]
         ):
-            is_cooled_tail = getattr(task, "episode_thermal_state", "warm") == "cooled"
-            tail_wp = np.array([-0.63, -0.34, 0.66], dtype=np.float64)
+            tail_wp = np.array([-0.63, -0.32, 0.70], dtype=np.float64)
+            tail_prev_intact = int(sm_tail["intact"])
+            tail_stall = 0
             for _ in range(95):
-                if int(self.env.get_seam_state("neg_y")["intact"]) == 0:
+                intact_t = int(self.env.get_seam_state("neg_y")["intact"])
+                if intact_t == 0:
                     break
                 p_tcp, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
                 p_tk_live, r_tk_live = self._tank_pose()
@@ -2170,7 +2480,7 @@ class TwoStageLongFlashPeeler:
                 p_tgt[0] = max(float(p_tgt[0]), float(base_pos_s2[0]) - 0.68)
                 p_tgt[1] = max(
                     float(p_tgt[1]),
-                    float(base_pos_s2[1]) + (0.45 if is_cooled_tail else 0.41),
+                    float(base_pos_s2[1]) + (0.41 + 0.04 * resist_s2),
                 )
                 err = p_tgt - p_tcp
                 dist = float(np.linalg.norm(err))
@@ -2178,13 +2488,22 @@ class TwoStageLongFlashPeeler:
                     break
                 fw, _ = _ext_wrench_world(self.env, "L")
                 fm = float(np.linalg.norm(fw))
+                if intact_t < tail_prev_intact:
+                    tail_stall = 0
+                elif fm >= 42.0:
+                    tail_stall += 1
+                    if tail_stall >= 4:
+                        resist_s2 = min(1.0, resist_s2 + 0.14)
+                tail_prev_intact = intact_t
                 jaw_now = self.env.get_jaw_straddle("L", "neg_y")
                 if (not jaw_now["straddled"]) and fm < 4.0:
                     break
+                fs_tail = 44.0 + 14.0 * resist_s2
+                fc_tail = 54.0 + 17.5 * resist_s2
                 v_sc = (
                     0.0
-                    if (tilt > 1.50 or fm > 54.0)
-                    else (0.35 if (tilt > 1.00 or fm > 44.0) else 1.0)
+                    if (tilt > 1.55 or fm > fc_tail)
+                    else (0.35 if (tilt > 1.00 or fm > fs_tail) else 1.0)
                 )
                 v_cmd = (
                     (0.28 * v_sc) * (err / dist)
@@ -2213,9 +2532,7 @@ class TwoStageLongFlashPeeler:
                 self.env.command_arm("L", q_l)
                 self.env.command_gripper("L", open_l)
                 if self.brace.active:
-                    brace_hold(
-                        fm=None, fw=None, f_ov=(24.0 if is_cooled_tail else 18.0)
-                    )
+                    brace_hold(fm=None, fw=None, f_ov=(24.0 if fm > 36.0 else 18.0))
                 elif q_r_unpinned is not None:
                     self.env.command_arm("R", q_r_unpinned)
                     self.env.command_gripper("R", 0.0)
@@ -2228,26 +2545,21 @@ class TwoStageLongFlashPeeler:
         spec: EpisodeSpec,
         q_l: np.ndarray,
         q_r: np.ndarray,
+        obs_stiff: float,
         step_cb: Callable[[SkillPhase], None],
     ) -> int:
         """Engage Right brace on left dome, peel remaining left flash to 33/33, carry & drop."""
         task = self.env.task
         th = float(self.env.station_spec.table_height_m)
         base_pos, u_fwd, u_left, _ = self.env.get_base_frame()
-        is_hard = (spec.thermal_state == "cooled") or (spec.adhesion_level == "heavy")
-        spd_scale = (
-            float(np.clip(spec.peel_speed_scale, 0.85, 0.98))
-            if is_hard
-            else float(np.clip(spec.peel_speed_scale, 0.88, 1.02))
-        )
+        spd_scale = float(np.clip(spec.peel_speed_scale, 0.85, 1.00))
 
         # Transit R high center-right before engage so R clears both the dome and plc_cabinet_body.
-        is_cooled = spec.thermal_state == "cooled"
         p_r_hi = np.array(
             [
                 float(base_pos[0]) + 0.12,
                 float(base_pos[1]) + 0.44,
-                th + 0.58,
+                th + 0.65,
             ],
             dtype=np.float64,
         )
@@ -2269,22 +2581,10 @@ class TwoStageLongFlashPeeler:
             hold_other_arm_q=q_l,
         )
 
-        is_heavy = spec.adhesion_level == "heavy"
-        br2_nom = (
-            self.cfg.stage2_brace_force_cooled_n
-            if is_cooled
-            else self.cfg.stage2_brace_force_warm_n
-        )
-        s2_xy = (
-            self.cfg.stage2_brace_xy_local_cooled_heavy
-            if (is_cooled and is_heavy)
-            else (
-                self.cfg.stage2_brace_xy_local_cooled
-                if is_cooled
-                else self.cfg.stage2_brace_xy_local
-            )
-        )
-        s2_jaw_lift = 0.0 if is_cooled else self.cfg.stage2_brace_jaw_lift_rad
+        # Unimodal pre-contact Stage-2 R brace geometry and preload.
+        br2_nom = self.cfg.stage2_brace_force_n
+        s2_xy = self.cfg.stage2_brace_xy_local
+        s2_jaw_lift = self.cfg.stage2_brace_jaw_lift_rad
         self.brace.snap_shed_n = 0.0
         self.brace.snap_shed_ticks = 0
         self.brace.engage(
@@ -2297,158 +2597,58 @@ class TwoStageLongFlashPeeler:
             target_local_xy=s2_xy,
             press_mode="flat_pad",
             jaw_lift_rad=s2_jaw_lift,
-            forward_hint=_normalize(0.94 * u_fwd + 0.30 * u_left),
+            forward_hint=_normalize(0.81 * u_fwd + 0.58 * u_left),
         )
         br2_hold = self._make_brace_hold(
             "R", br2_nom, self.cfg.stage2_brace_bleed_thresh_n
         )
 
         is_pos = self.env.control_mode == ControlMode.POSITION_FF
-        v_s2 = (
-            0.25
-            if is_pos
-            else (
-                self.cfg.stage2_peel_speed_cooled_mps
-                if is_hard
-                else self.cfg.stage2_peel_speed_warm_mps
-            )
-        ) * spd_scale
-        fs2 = (
-            63.0
-            if (is_cooled and is_heavy)
-            else (60.0 if is_cooled else (47.0 if is_heavy else 42.0))
+        v_base_s2 = (
+            self.cfg.stage2_peel_speed_mps * (1.0 - obs_stiff)
+            + self.cfg.stage2_peel_speed_stiff_mps * obs_stiff
         )
-        fc2 = (
-            71.0
-            if (is_cooled and is_heavy)
-            else (68.0 if is_cooled else (56.0 if is_heavy else 53.0))
-        )
+        v_s2 = (0.25 if is_pos else v_base_s2) * spd_scale
+        fs2 = self.cfg.stage2_f_soft_base_n
+        fc2 = self.cfg.stage2_f_cap_base_n
 
-        # Proven Clip 2/3 arc (wp 0..2) into pure West-High -X spear finish (wp 3..8) keeping
-        # >55 deg peel angle on w02..w00 while staying >=41-45 cm clear of torso_link.
-        if is_cooled:
-            # 50-55 deg South-Up (-Y/+Z) clip arc keeps outward peel angle >50 deg (no wrong-side
-            # lock) while -F_y at z=+14 cm opposes +F_z tipping torque on cooled 58 N clips.
-            s2_wps = (
-                (
-                    np.array([-0.26, -0.51, 0.30], dtype=np.float64),
-                    0.74 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.28, -0.39, 0.46], dtype=np.float64),
-                    0.88 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.32, -0.26, 0.57], dtype=np.float64),
-                    1.00 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.38, -0.16, 0.65], dtype=np.float64),
-                    1.00 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.45, -0.16, 0.70], dtype=np.float64),
-                    0.95 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.50, -0.22, 0.75], dtype=np.float64),
-                    0.90 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.55, -0.25, 0.78], dtype=np.float64),
-                    0.85 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.58, -0.27, 0.74], dtype=np.float64),
-                    0.85 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.58, -0.31, 0.72], dtype=np.float64),
-                    0.85 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-            )
-        else:
-            s2_wps = (
-                (
-                    np.array([-0.26, -0.44, 0.36], dtype=np.float64),
-                    0.80 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.28, -0.34, 0.50], dtype=np.float64),
-                    0.90 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.32, -0.24, 0.58], dtype=np.float64),
-                    1.00 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.38, -0.16, 0.65], dtype=np.float64),
-                    1.00 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.45, -0.16, 0.70], dtype=np.float64),
-                    0.95 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.50, -0.22, 0.75], dtype=np.float64),
-                    0.90 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.55, -0.25, 0.78], dtype=np.float64),
-                    0.85 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.58, -0.27, 0.77], dtype=np.float64),
-                    0.85 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-                (
-                    np.array([-0.58, -0.31, 0.76], dtype=np.float64),
-                    0.85 * v_s2,
-                    fs2,
-                    fc2,
-                ),
-            )
+        # Post-contact peel arc smoothly interpolated from live Stage-1 F/T stiffness
+        # (compliant arc -> 50-55 deg South-Out stiff clip arc, followed by West-High -X spear).
+        wp0 = (1.0 - obs_stiff) * np.array([-0.26, -0.44, 0.36]) + obs_stiff * np.array(
+            [-0.26, -0.465, 0.345]
+        )
+        wp1 = (1.0 - obs_stiff) * np.array([-0.28, -0.34, 0.50]) + obs_stiff * np.array(
+            [-0.28, -0.36, 0.485]
+        )
+        wp2 = (1.0 - obs_stiff) * np.array([-0.32, -0.24, 0.58]) + obs_stiff * np.array(
+            [-0.32, -0.26, 0.57]
+        )
+        wp3 = (1.0 - obs_stiff) * np.array([-0.40, -0.21, 0.66]) + obs_stiff * np.array(
+            [-0.38, -0.18, 0.65]
+        )
+        wp4 = (1.0 - obs_stiff) * np.array([-0.47, -0.21, 0.71]) + obs_stiff * np.array(
+            [-0.45, -0.18, 0.70]
+        )
+        s2_wps = (
+            (wp0, (0.80 - 0.06 * obs_stiff) * v_s2, fs2, fc2),
+            (wp1, (0.90 - 0.02 * obs_stiff) * v_s2, fs2, fc2),
+            (wp2, 1.00 * v_s2, fs2, fc2),
+            (wp3, 1.00 * v_s2, fs2, fc2),
+            (wp4, 0.95 * v_s2, fs2, fc2),
+            (np.array([-0.50, -0.22, 0.75], dtype=np.float64), 0.90 * v_s2, fs2, fc2),
+            (np.array([-0.55, -0.25, 0.78], dtype=np.float64), 0.85 * v_s2, fs2, fc2),
+            (np.array([-0.58, -0.27, 0.75], dtype=np.float64), 0.85 * v_s2, fs2, fc2),
+            (np.array([-0.58, -0.31, 0.74], dtype=np.float64), 0.85 * v_s2, fs2, fc2),
+        )
 
         ac_s2 = list(self.env.get_seam_state("neg_y")["active_cols"])
         tried_cols: set[int] = set()
-        col_pick = self._select_stage2_col(ac_s2, exclude=tried_cols)
+        col_pick = self._select_stage2_col(
+            ac_s2, exclude=tried_cols, obs_stiff=obs_stiff
+        )
         tried_cols.add(col_pick)
         ok_l, q_l, open_l = self._stage2_clamp_and_peel(
-            col_pick, s2_wps, br2_hold, step_cb
+            col_pick, s2_wps, obs_stiff, br2_hold, step_cb
         )
 
         # Closed-loop adaptive follow-through regrasp if any -X spear seams remain intact.
@@ -2496,16 +2696,11 @@ class TwoStageLongFlashPeeler:
                 brace_f_ov=26.0,
                 max_ticks=22,
             )
-            # Lift L cleanly above the table before re-approaching a new column.
+            # Lift L cleanly South-West and above the table before re-approaching a new column
+            # while keeping R brace firm so residual ribbon snag cannot tip the tank.
             p_l_rg, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
-            p_l_rg_up = np.array(
-                [
-                    float(p_l_rg[0]),
-                    float(p_l_rg[1]),
-                    max(float(p_l_rg[2]) + 0.16, th + 0.44),
-                ],
-                dtype=np.float64,
-            )
+            p_l_rg_up = p_l_rg - 0.04 * u_fwd + 0.03 * u_left
+            p_l_rg_up[2] = max(float(p_l_rg[2]) + 0.16, th + 0.44)
             q_l = _move_cartesian_guarded(
                 self.env,
                 self.ik,
@@ -2521,21 +2716,42 @@ class TwoStageLongFlashPeeler:
                 max_steps=30,
                 allow_tank_contact=False,
                 safe_margin=0.018,
-                brace_hold_cb=lambda: br2_hold(f_ov=26.0),
+                brace_hold_cb=lambda: br2_hold(f_ov=32.0),
             )
-            # Re-seat R brace onto the flat dome plateau if it drifted South/East during prior pull.
+            # Re-seat R brace onto the flat dome plateau if it drifted South/East during prior pull
+            # and L carries no residual ribbon tension.
             if self.brace.active:
+                fw_rg_chk, _ = _ext_wrench_world(self.env, "L")
                 p_r_chk, _ = self.env.get_site_pose(self.env.pad_site_id["R"])
                 p_tk_rg, r_tk_rg = self._tank_pose()
                 p_r_loc = r_tk_rg.T @ (p_r_chk - p_tk_rg)
                 tfn_rg = float(task._filtered_tank_fn.get("R", 0.0))
-                if (
+                if float(np.linalg.norm(fw_rg_chk)) < 12.0 and (
                     float(p_r_loc[1]) < -0.310
                     or float(p_r_loc[0]) > -0.075
                     or tfn_rg < 24.0
                 ):
                     self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
                     self.brace.release(step_cb, hold_other_arm_q=q_l)
+                    # Transit R cleanly through high center-right air before re-engaging so
+                    # _safe_move_joint_guarded never swings R_elbow into head_pitch_link/PLC.
+                    _move_cartesian_guarded(
+                        self.env,
+                        self.ik,
+                        "R",
+                        p_r_hi,
+                        None,
+                        "tcp",
+                        0.0,
+                        SkillPhase.APPROACH,
+                        step_cb,
+                        max_speed_mps=0.36,
+                        pos_tol_m=0.030,
+                        max_steps=34,
+                        allow_tank_contact=False,
+                        safe_margin=0.020,
+                        hold_other_arm_q=q_l,
+                    )
                     self.brace.snap_shed_n = 0.0
                     self.brace.snap_shed_ticks = 0
                     self.brace.engage(
@@ -2548,12 +2764,14 @@ class TwoStageLongFlashPeeler:
                         target_local_xy=s2_xy,
                         press_mode="flat_pad",
                         jaw_lift_rad=s2_jaw_lift,
-                        forward_hint=_normalize(0.94 * u_fwd + 0.30 * u_left),
+                        forward_hint=_normalize(0.81 * u_fwd + 0.58 * u_left),
                     )
             ac_rem = list(self.env.get_seam_state("neg_y")["active_cols"])
             if not ac_rem:
                 break
-            rcol = self._select_stage2_col(ac_rem, exclude=tried_cols)
+            rcol = self._select_stage2_col(
+                ac_rem, exclude=tried_cols, obs_stiff=obs_stiff
+            )
             tried_cols.add(rcol)
             s2_rem_wps = (
                 s2_wps
@@ -2577,12 +2795,18 @@ class TwoStageLongFlashPeeler:
                         fs2,
                         fc2,
                     ),
+                    (
+                        np.array([-0.62, -0.34, 0.74], dtype=np.float64),
+                        0.85 * v_s2,
+                        fs2,
+                        fc2,
+                    ),
                 )
             )
             ok_l, q_l, open_l = self._stage2_clamp_and_peel(
-                rcol, s2_rem_wps, br2_hold, step_cb
+                rcol, s2_rem_wps, obs_stiff, br2_hold, step_cb
             )
-            if not ok_l and len(tried_cols) >= len(ac_rem):
+            if not ok_l and all(c in tried_cols for c in ac_rem):
                 break
 
         # Once fully detached (0 intact welds), lift L gently while R still holds the tank flat
@@ -2590,27 +2814,41 @@ class TwoStageLongFlashPeeler:
         fully_detached = int(self.env.get_seam_state("neg_y")["intact"]) == 0
         q_r_hold: np.ndarray | None = None
         if fully_detached:
+            # Drop residual MIT pull windup immediately upon detachment so a snagged or
+            # pad-pinned ribbon never transmits upward tipping tension into the tank.
+            q_l = self.env.get_arm_qpos("L").copy()
             if self.brace.active:
+                # Reset deep peel-phase R spring windup before carry-drop hold so unloaded
+                # downward preload never bottoms R_base_cam_bracket_col out on the dome.
+                self.brace._contact_q = self.env.get_arm_qpos("R").copy()
+                self.brace._force_cmd_n = min(self.brace._force_cmd_n, 16.0)
+                q_r_cd_freeze = self.env.get_arm_qpos("R").copy()
+
+                def _cd_brace_hold(f_nom: float) -> None:
+                    p_rp, _ = self.env.get_site_pose(self.env.pad_site_id["R"])
+                    p_tk_r, r_tk_r = self._tank_pose()
+                    p_rp_loc = r_tk_r.T @ (p_rp - p_tk_r)
+                    # If R_pad already drifted off the curved -X dome edge, hold live qpos
+                    # instead of pushing downward into tank_body_hull_2.
+                    if float(p_rp_loc[0]) < -0.21 or float(p_rp_loc[2]) < 0.265:
+                        self.env.command_arm("R", q_r_cd_freeze)
+                        self.env.command_gripper("R", self.brace.grip_open_frac)
+                    else:
+                        br2_hold(f_ov=f_nom)
+
                 p_l_det, r_l_det = self.env.get_site_pose(self.env.tcp_site_id["L"])
-                # Early low detachments (<0.55 m above table) lift decisively straight up while
-                # staying South of the tank hull; if a flexible warm skirt detached right beside
-                # the tank's -X sidewall (tank-local x > -0.36, y > -0.40), also step outward
-                # West-South so the drooping skirt clears tank_body_hull_0_geom before dynamic
-                # contact enables (stiff cooled ribbons lift purely West-Up to avoid dragging
-                # their horizontal East tail back across the dome).
                 low_det = (float(p_l_det[2]) - th) < 0.55
                 p_tk_det, r_tk_det = self._tank_pose()
                 p_l_det_loc = r_tk_det.T @ (p_l_det - p_tk_det)
                 beside_sidewall = (
-                    (not is_cooled)
-                    and low_det
+                    low_det
                     and float(p_l_det_loc[0]) > -0.36
                     and float(p_l_det_loc[1]) > -0.40
                 )
                 p_l_clr = np.array(
                     [
                         max(
-                            float(p_l_det[0]) - (0.10 if beside_sidewall else 0.05),
+                            float(p_l_det[0]) - (0.12 if beside_sidewall else 0.08),
                             float(base_pos[0]) - 0.62,
                         ),
                         max(
@@ -2618,36 +2856,121 @@ class TwoStageLongFlashPeeler:
                             float(base_pos[1]) + (0.41 if low_det else 0.48),
                         ),
                         min(
-                            max(float(p_l_det[2]) + 0.22, th + 0.60)
+                            max(float(p_l_det[2]) + 0.28, th + 0.72)
                             if low_det
                             else float(p_l_det[2]) + 0.07,
-                            th + 0.74,
+                            th + 0.75,
                         ),
                     ],
                     dtype=np.float64,
                 )
-                q_l = _move_cartesian_guarded(
-                    self.env,
-                    self.ik,
-                    "L",
-                    p_l_clr,
-                    None if low_det else r_l_det,
-                    "tcp",
-                    open_l,
-                    SkillPhase.CARRY_DROP,
-                    step_cb,
-                    max_speed_mps=0.42 if low_det else 0.22,
-                    pos_tol_m=0.020,
-                    max_steps=32 if low_det else 14,
-                    allow_tank_contact=False,
-                    safe_margin=0.018,
-                    brace_hold_cb=lambda: br2_hold(f_ov=10.0 if low_det else 8.0),
-                )
-                for _ in range(3):
+                # Force-guarded post-detachment lift: moves L cleanly to p_l_clr when free,
+                # but yields along -fw if the detached ribbon snags under R_pad or on the hull.
+                lift_steps = 40 if low_det else 16
+                lift_spd = 0.40 if low_det else 0.22
+                for _ in range(lift_steps):
+                    p_cur_c, r_cur_c = self.env.get_site_pose(self.env.tcp_site_id["L"])
+                    err_c = p_l_clr - p_cur_c
+                    dist_c = float(np.linalg.norm(err_c))
+                    if dist_c < 0.020:
+                        break
+                    fw_c, _ = _ext_wrench_world(self.env, "L")
+                    fm_c = float(np.linalg.norm(fw_c))
+                    _, _, _, t_c = self.env.get_tank_pose_se2()
+                    if fm_c > 14.0 or t_c > 1.30:
+                        v_c = (
+                            -0.14 * (fw_c / max(fm_c, 1.0))
+                            if fm_c > 6.0
+                            else np.zeros(3)
+                        )
+                        if float(p_cur_c[2]) <= th + 0.38 and v_c[2] < 0.0:
+                            v_c[2] = 0.0
+                        w_c = None
+                    else:
+                        v_c = (lift_spd if fm_c < 9.0 else 0.12) * (err_c / dist_c)
+                        w_c = (
+                            None
+                            if low_det
+                            else (1.5 * rotmat_to_rotvec(r_l_det @ r_cur_c.T))
+                        )
+                    q_l = self.ik.step_differential_ik(
+                        "L",
+                        v_c,
+                        w_c,
+                        site_kind="tcp",
+                        dt=0.02,
+                        max_dq_rad=0.050,
+                        check_clearance=True,
+                        allow_tank_contact=False,
+                        q_cur=q_l,
+                        rot_weight=0.15 if w_c is not None else 0.08,
+                        safe_margin=0.018,
+                    )
                     self.env.command_arm("L", q_l)
                     self.env.command_gripper("L", open_l)
-                    br2_hold(f_ov=10.0 if low_det else 8.0)
+                    _cd_brace_hold(26.0 if t_c > 1.0 else 16.0)
                     step_cb(SkillPhase.CARRY_DROP)
+                # Hold adaptive R brace until post-detachment flex-tank collision has enabled
+                # (~1.30 s post-detach) and tank tilt settles, while bleeding any residual
+                # snagged-ribbon tension on L so L cannot tip the tank when R releases.
+                for _ in range(80):
+                    fw_w, _ = _ext_wrench_world(self.env, "L")
+                    fm_w = float(np.linalg.norm(fw_w))
+                    _, _, _, t_w = self.env.get_tank_pose_se2()
+                    if fm_w > 12.0:
+                        p_w_c, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
+                        v_w = -0.12 * (fw_w / max(fm_w, 1.0))
+                        if float(p_w_c[2]) <= th + 0.38 and v_w[2] < 0.0:
+                            v_w[2] = 0.0
+                        q_l = self.ik.step_differential_ik(
+                            "L",
+                            v_w,
+                            None,
+                            site_kind="tcp",
+                            dt=0.02,
+                            max_dq_rad=0.040,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            q_cur=q_l,
+                            rot_weight=0.08,
+                            safe_margin=0.018,
+                        )
+                    self.env.command_arm("L", q_l)
+                    self.env.command_gripper("L", open_l)
+                    _cd_brace_hold(26.0 if t_w > 1.0 else 15.0)
+                    step_cb(SkillPhase.CARRY_DROP)
+                    if bool(task._flex_tank_col_enabled.get("neg_y", False)):
+                        break
+                for k_set in range(28):
+                    fw_s, _ = _ext_wrench_world(self.env, "L")
+                    fm_s = float(np.linalg.norm(fw_s))
+                    _, _, _, t_set = self.env.get_tank_pose_se2()
+                    if fm_s > 9.0:
+                        p_s_c, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
+                        v_s = -0.14 * (fw_s / max(fm_s, 1.0))
+                        if float(p_s_c[2]) <= th + 0.38 and v_s[2] < 0.0:
+                            v_s[2] = 0.0
+                        q_l = self.ik.step_differential_ik(
+                            "L",
+                            v_s,
+                            None,
+                            site_kind="tcp",
+                            dt=0.02,
+                            max_dq_rad=0.040,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            q_cur=q_l,
+                            rot_weight=0.08,
+                            safe_margin=0.018,
+                        )
+                    self.env.command_arm("L", q_l)
+                    self.env.command_gripper("L", open_l)
+                    _cd_brace_hold(24.0 if t_set > 1.0 else 14.0)
+                    step_cb(SkillPhase.CARRY_DROP)
+                    if k_set >= 12 and t_set < 1.0 and fm_s < 8.0:
+                        break
+                # Sync L to live qpos before releasing R so zero virtual spring torque remains.
+                q_l = self.env.get_arm_qpos("L").copy()
                 self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
                 self.brace.release(step_cb, hold_other_arm_q=q_l)
             p_r_rel, r_r_rel = self.env.get_site_pose(self.env.tcp_site_id["R"])
@@ -2750,12 +3073,24 @@ class TwoStageLongFlashPeeler:
         return regrasps
 
     def _quantize_commands_f32(self) -> None:
-        """Snap queued arm/gripper commands to CompactPhysicsTape float32 precision."""
+        """Snap queued arm/gripper commands to CompactPhysicsTape float32 precision.
+
+        Preserves ``_vel_ff_hold_arms`` and explicit ``_qd_explicit`` / ``_qd_cmd`` in
+        both ``MIT_PHASE4`` and ``POSITION_FF`` so open-loop replay matches rollout.
+        """
         for side in ("L", "R"):
             q_f32 = np.asarray(self.env._q_cmd[side], dtype=np.float32).astype(
                 np.float64
             )
-            self.env.command_arm(side, q_f32)
+            qd_explicit = bool(self.env._qd_explicit.get(side, False))
+            qd_saved = self.env._qd_cmd[side].copy() if qd_explicit else None
+            hold_saved = side in self.env._vel_ff_hold_arms
+            self.env.command_arm(
+                side,
+                q_f32,
+                qd_des=qd_saved,
+                hold_contact=hold_saved,
+            )
             self.env.command_gripper(
                 side, float(np.float32(self.env._grip_cmd_frac[side]))
             )
@@ -2765,11 +3100,14 @@ class TwoStageLongFlashPeeler:
         step_cb: Callable[[SkillPhase], None],
     ) -> Callable[[SkillPhase], None]:
         """Wrap ``step_cb`` so every rollout tick executes exact float32 VLA tape commands."""
+        if getattr(step_cb, "_f32_quantized", False):
+            return step_cb
 
         def _wrapped(phase: SkillPhase) -> None:
             self._quantize_commands_f32()
             step_cb(phase)
 
+        _wrapped._f32_quantized = True  # type: ignore[attr-defined]
         return _wrapped
 
     # ------------------------------------------------------------------ public entry points
@@ -2792,6 +3130,8 @@ class TwoStageLongFlashPeeler:
             def step_cb(phase: SkillPhase) -> None:
                 self._quantize_commands_f32()
                 steps.append(self.env.step_control(n_substeps=10, phase=phase))
+
+            step_cb._f32_quantized = True  # type: ignore[attr-defined]
 
             for _ in range(2):
                 step_cb(SkillPhase.IDLE)
@@ -2838,34 +3178,18 @@ class TwoStageLongFlashPeeler:
                 _untuck_arms_to_ready(self.env, self.ik, step_cb)
 
             _, u_fwd, u_left, _ = self.env.get_base_frame()
-            is_hard = (spec.thermal_state == "cooled") or (
-                spec.adhesion_level == "heavy"
-            )
             br1_nom = float(
                 np.clip(
-                    max(
-                        spec.brace_force_target_n,
-                        self.cfg.stage1_brace_force_cooled_n
-                        if is_hard
-                        else self.cfg.stage1_brace_force_warm_n,
-                    ),
+                    max(spec.brace_force_target_n, self.cfg.stage1_brace_force_n),
                     34.0,
-                    42.0,
+                    40.5,
                 )
             )
             if self.env.control_mode == ControlMode.POSITION_FF:
                 br1_nom = min(br1_nom, 38.0)
 
-            s1_xy = (
-                self.cfg.stage1_brace_xy_local_cooled
-                if spec.thermal_state == "cooled"
-                else self.cfg.stage1_brace_xy_local
-            )
-            s1_fwd = (
-                _normalize(0.78 * u_fwd - 0.62 * u_left)
-                if spec.thermal_state == "cooled"
-                else _normalize(0.83 * u_fwd - 0.56 * u_left)
-            )
+            s1_xy = self.cfg.stage1_brace_xy_local
+            s1_fwd = _normalize(0.80 * u_fwd - 0.60 * u_left)
             self.brace.engage(
                 "L",
                 "neg_y",
@@ -2962,13 +3286,15 @@ class TwoStageLongFlashPeeler:
                 meta.get("q_peel", self.env.get_arm_qpos("R")), dtype=np.float64
             ).copy()
             open_r = float(meta.get("open_frac", 0.18))
-            br1_nom = float(meta.get("br1_nom", self.cfg.stage1_brace_force_warm_n))
+            br1_nom = float(meta.get("br1_nom", self.cfg.stage1_brace_force_n))
             if "brace_state" in meta:
                 self.brace.restore_controller_state(meta["brace_state"])
 
             def step_cb(phase: SkillPhase) -> None:
                 self._quantize_commands_f32()
                 steps.append(self.env.step_control(n_substeps=10, phase=phase))
+
+            step_cb._f32_quantized = True  # type: ignore[attr-defined]
 
             return self._run_post_stage1_clamp(
                 spec=spec,
@@ -3004,8 +3330,12 @@ class TwoStageLongFlashPeeler:
         br1_hold = self._make_brace_hold(
             "L", br1_nom, self.cfg.stage1_brace_bleed_thresh_n
         )
-        q_r, open_r = self._run_stage1_peel(spec, q_r, open_r, br1_hold, step_cb)
-        q_l, q_r = self._handoff_stage1_to_stage2(q_r, open_r, br1_hold, step_cb)
+        q_r, open_r, obs_stiff = self._run_stage1_peel(
+            spec, q_r, open_r, br1_nom, br1_hold, step_cb
+        )
+        q_l, q_r = self._handoff_stage1_to_stage2(
+            q_r, open_r, obs_stiff, br1_hold, step_cb
+        )
 
         regrasps = 0
         sm_mid = self.env.get_seam_state("neg_y")
@@ -3014,7 +3344,7 @@ class TwoStageLongFlashPeeler:
             and int(sm_mid["intact"]) > 0
             and sm_mid["active_cols"]
         ):
-            regrasps = self._run_stage2(spec, q_l, q_r, step_cb)
+            regrasps = self._run_stage2(spec, q_l, q_r, obs_stiff, step_cb)
 
         sm_final = self.env.get_seam_state("neg_y")
         failure_reason = ""

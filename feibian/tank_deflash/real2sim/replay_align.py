@@ -10,28 +10,20 @@ import math
 from pathlib import Path
 from typing import Any
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.optimize import minimize
 
 from feibian.tank_deflash.real2sim.mcap_loader import (
     ARM_IDS,
     DEFAULT_STEREO_CALIB_PATH,
-    LEFT_ARM_IDS,
     REAL_JOINT_NAMES,
-    RIGHT_ARM_IDS,
     RealEpisode,
     StereoLeftUndistorter,
     decode_h264_rgb,
     load_real_episode,
 )
 from feibian.tank_deflash.real2sim.mit_controller import (
-    DEFAULT_SCENE_XML,
     PHASE4_ARM_KD,
     PHASE4_ARM_KP,
     SimBindings,
@@ -39,6 +31,7 @@ from feibian.tank_deflash.real2sim.mit_controller import (
     build_real2sim_model,
     compute_mit_torque,
     map_real_grip_to_finger_q,
+    read_sim_ft_wrench_gravity_free,
 )
 
 DEFAULT_MCAP_DIR = Path(
@@ -127,6 +120,7 @@ def replay_episode_open_loop(
         for s in ("L", "R")
     }
 
+    is_mit = params.controller_mode in ("mit_phase4", "mit_from_mcap")
     t_sim = float(eval_t[0])
     for i_ev in range(n_eval):
         target_t = float(eval_t[i_ev])
@@ -146,7 +140,7 @@ def replay_episode_open_loop(
             qc = ep.cmd_q[cmd_idx]
             dqc = ep.cmd_dq[cmd_idx]
             tauc = ep.cmd_tau[cmd_idx]
-            if params.controller_mode == "mit_phase4":
+            if is_mit:
                 mujoco.mj_step1(model, data)
                 tau_applied = compute_mit_torque(b, params, qc, dqc, tauc, kp_14, kd_14)
                 data.ctrl[b.arm_act_id] = tau_applied
@@ -157,12 +151,12 @@ def replay_episode_open_loop(
             t_sim += dt
 
         sim_q[i_ev] = data.qpos[b.arm_qadr]
-        if params.controller_mode == "mit_phase4":
+        if is_mit:
             sim_tau[i_ev] = data.ctrl[b.arm_act_id]
         else:
             sim_tau[i_ev] = data.qfrc_actuator[b.arm_vadr]
-        sim_ft_l[i_ev] = data.sensordata[b.ft_force_adr["L"] : b.ft_force_adr["L"] + 3]
-        sim_ft_r[i_ev] = data.sensordata[b.ft_force_adr["R"] : b.ft_force_adr["R"] + 3]
+        sim_ft_l[i_ev] = read_sim_ft_wrench_gravity_free(b, "L")[:3]
+        sim_ft_r[i_ev] = read_sim_ft_wrench_gravity_free(b, "R")[:3]
 
     # Joint error metrics (real vs sim)
     q_err = np.abs(sim_q - eval_q_real)
@@ -293,6 +287,8 @@ def render_visual_overlay_sheet(
     sample_times_s: tuple[float, ...] = (2.0, 12.0, 26.0),
 ) -> dict[str, Any]:
     """Render 3 cameras at identical q_real and alpha-blend over real decoded MCAP frames."""
+    import cv2
+
     assert ep.cam_h264 is not None, "Load episode with load_video_bytes=True for visual overlay"
     b_bef = build_real2sim_model(params_before)
     b_aft = build_real2sim_model(params_after)

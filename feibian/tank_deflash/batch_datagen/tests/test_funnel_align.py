@@ -82,10 +82,13 @@ def test_funnel_south_drop_and_vla_replay(
             table_friction=table_friction,
             pad_friction=pad_friction,
         )
+        assert env.use_vel_ff is False
         result = executor.run_episode(spec)
+        assert env.use_vel_ff is False
         assert result.success, f"South funnel rollout failed: {result.failure_reason}"
 
         metrics = result.metrics
+        assert metrics["use_vel_ff"] is True
         assert metrics["funnel_in_basin"] is True
         assert metrics["broken_neg_y"] == 0
         assert metrics["broken_pos_y"] == 0
@@ -102,6 +105,7 @@ def test_funnel_south_drop_and_vla_replay(
             assert metrics["err_yaw_final_deg"] <= 5.0
 
             tape = build_tape_from_rollout(result, env)
+            assert bool(tape.metrics.get("use_vel_ff")) is True
             gate_ok, reasons = evaluate_quality_gate(tape, QualityGateSpec())
             assert gate_ok, f"South funnel quality gate failed: {reasons}"
             assert float(np.std(tape.tau_arm)) > 0.1
@@ -136,10 +140,13 @@ def test_funnel_west_align_skewed_offcenter_and_vla_replay() -> None:
             table_friction=0.13,
             pad_friction=0.44,
         )
+        assert env.use_vel_ff is False
         result = executor.run_episode(spec)
+        assert env.use_vel_ff is False
         assert result.success, f"West funnel rollout failed: {result.failure_reason}"
 
         metrics = result.metrics
+        assert metrics["use_vel_ff"] is True
         assert metrics["funnel_in_basin"] is True
         assert metrics["strokes_used"] >= 1
         assert metrics["align_improvement_m"] >= 0.08
@@ -154,6 +161,7 @@ def test_funnel_west_align_skewed_offcenter_and_vla_replay() -> None:
         assert metrics["max_tank_tilt_deg"] <= 3.0
 
         tape = build_tape_from_rollout(result, env)
+        assert bool(tape.metrics.get("use_vel_ff")) is True
         gate_ok, reasons = evaluate_quality_gate(tape, QualityGateSpec())
         assert gate_ok, f"West funnel quality gate failed: {reasons}"
         assert float(np.std(tape.tau_arm)) > 0.1

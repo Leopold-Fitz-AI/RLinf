@@ -407,12 +407,14 @@ def evaluate_policy_closed_loop(
     completed: dict[str, dict[str, Any]] = {}
     if eval_json_path.is_file():
         prev = json.loads(eval_json_path.read_text(encoding="utf-8"))
-        if prev.get("weights_sha256") != hs["weights_sha256"] or prev.get("inference_sha256") != hs["inference_sha256"]:
+        srv_w = hs.get("weights_sha256")
+        srv_i = hs.get("inference_sha256")
+        if prev.get("weights_sha256") != srv_w or prev.get("inference_sha256") != srv_i:
             client.close()
             raise CheckpointFingerprintError(
                 f"Existing {eval_json_path} belongs to weights={prev.get('weights_sha256')!r}, "
                 f"inference={prev.get('inference_sha256')!r}; connected server has "
-                f"weights={hs['weights_sha256']!r}, inference={hs['inference_sha256']!r}. "
+                f"weights={srv_w!r}, inference={srv_i!r}. "
                 "Use a fresh --out-dir for a new checkpoint."
             )
         for ep in prev.get("episodes", []):
@@ -453,10 +455,10 @@ def evaluate_policy_closed_loop(
             and all(e["safety_clean"] for e in eps)
         )
         return {
-            "contract_version": hs["contract_version"],
-            "backend": hs["backend"],
-            "weights_sha256": hs["weights_sha256"],
-            "inference_sha256": hs["inference_sha256"],
+            "contract_version": hs.get("contract_version", ""),
+            "backend": hs.get("backend", ""),
+            "weights_sha256": hs.get("weights_sha256", ""),
+            "inference_sha256": hs.get("inference_sha256", ""),
             "server_url": server_url,
             "suites_requested": suites,
             "episodes_per_suite": int(episodes_per_suite),

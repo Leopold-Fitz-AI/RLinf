@@ -16,9 +16,13 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
+
 import numpy as np
 import pytest
 
+from feibian.tank_deflash.batch_datagen import short_flash_two_stage as short_mod
 from feibian.tank_deflash.batch_datagen.config import (
     ControlMode,
     EpisodeSpec,
@@ -81,6 +85,112 @@ def _assert_zero_contacts(metrics: dict[str, object], context: str) -> None:
         "robot_self_contacts",
     ):
         assert int(metrics.get(key, 0)) == 0, f"{context}: expected {key}==0, got {metrics.get(key)}"
+
+
+def test_overload_unload_velocity_opposes_tool_on_env_force() -> None:
+    """Verify overload backoff strictly unloads along -f_w (F_tool_on_env convention)."""
+    peel_dir = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    out_robot = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+    for f_w in (
+        np.array([0.0, 0.0, 68.0], dtype=np.float64),
+        np.array([45.0, -30.0, 15.0], dtype=np.float64),
+        np.array([-20.0, 50.0, -25.0], dtype=np.float64),
+    ):
+        v_cmd = short_mod._overload_unload_velocity(
+            f_w,
+            peel_dir,
+            out_robot,
+            v_scale=-0.45,
+            p_tcp_z=0.35,
+            min_z=0.14,
+        )
+        expected = -0.05 * 0.45 * (f_w / np.linalg.norm(f_w))
+        assert float(np.dot(v_cmd, f_w)) < 0.0, f"Expected unloading against +f_w={f_w}, got {v_cmd}"
+        assert np.allclose(v_cmd, expected, atol=1e-9)
+
+    # Near table floor, clamp downward unloading while keeping horizontal opposition.
+    f_up_lat = np.array([30.0, -10.0, 60.0], dtype=np.float64)
+    v_floor = short_mod._overload_unload_velocity(
+        f_up_lat,
+        peel_dir,
+        out_robot,
+        v_scale=-0.45,
+        p_tcp_z=0.145,
+        min_z=0.14,
+    )
+    assert float(v_floor[2]) >= 0.0
+    assert float(np.dot(v_floor[:2], f_up_lat[:2])) < 0.0
+
+    # Zero-force fallback retreats opposite peel_dir.
+    v_zero = short_mod._overload_unload_velocity(
+        np.zeros(3, dtype=np.float64),
+        peel_dir,
+        out_robot,
+        v_scale=-0.30,
+        p_tcp_z=0.35,
+        min_z=0.14,
+    )
+    assert np.allclose(v_zero, np.array([0.0, 0.0, -0.015]), atol=1e-9)
+
+
+def test_short_solver_has_no_hidden_label_branching() -> None:
+    """Verify short-flash solver has zero pre-contact branching on hidden EpisodeSpec labels."""
+    tree = ast.parse(inspect.getsource(short_mod))
+    forbidden = {"thermal_state", "adhesion_level"}
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in forbidden:
+            found.append(f"attr:{node.attr}")
+        elif isinstance(node, ast.Name) and node.id in forbidden:
+            found.append(f"name:{node.id}")
+    assert not found, f"Hidden-label references found in short_flash_two_stage.py: {found}"
+
+    cfg = short_mod.TwoStageShortConfig()
+    assert cfg.stage1_split_seams == 8
+    assert cfg.brace_force_s1_default_n > 0.0
+    assert cfg.brace_force_s2_default_n > 0.0
+
+
+@pytest.mark.parametrize(
+    "control_mode",
+    [ControlMode.MIT_PHASE4, ControlMode.POSITION_FF],
+    ids=["mit_phase4", "position_ff"],
+)
+def test_quantize_commands_f32_preserves_hold_and_qd_explicit(
+    control_mode: ControlMode,
+) -> None:
+    """Verify _quantize_commands_f32 snaps to float32 while preserving hold_contact & qd_explicit."""
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM,
+        control_mode=control_mode,
+    )
+    try:
+        ik = GuardedDiffIK(env)
+        peeler = short_mod.TwoStageShortFlashPeeler(env, ik)
+        q_l = env.get_arm_qpos("L") + np.linspace(0.011111111, 0.077777777, 7)
+        q_r = env.get_arm_qpos("R") + np.linspace(0.012345678, 0.076543219, 7)
+        qd_l = np.array([0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7])
+        env.command_arm("L", q_l, qd_des=qd_l, hold_contact=False)
+        env.command_arm("R", q_r, qd_des=None, hold_contact=True)
+        q_l_clipped = env._q_cmd["L"].copy()
+        q_r_clipped = env._q_cmd["R"].copy()
+        env.command_gripper("L", 0.123456789)
+        env.command_gripper("R", 0.876543219)
+
+        peeler._quantize_commands_f32()
+
+        assert np.array_equal(env._q_cmd["L"], q_l_clipped.astype(np.float32).astype(np.float64))
+        assert np.array_equal(env._q_cmd["R"], q_r_clipped.astype(np.float32).astype(np.float64))
+        assert env._grip_cmd_frac["L"] == float(np.float32(0.123456789))
+        assert env._grip_cmd_frac["R"] == float(np.float32(0.876543219))
+        assert "L" not in env._vel_ff_hold_arms
+        assert "R" in env._vel_ff_hold_arms
+        assert env._qd_explicit["L"] is True
+        assert env._qd_explicit["R"] is False
+        assert np.allclose(env._qd_cmd["L"], qd_l)
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize(

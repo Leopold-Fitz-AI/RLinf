@@ -7,11 +7,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
+import os
+import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 import h5py
 import numpy as np
+
+try:
+    from rlinf.utils.logging import get_logger as _get_rlinf_logger
+
+    _LOGGER = _get_rlinf_logger()
+except Exception:
+    _LOGGER = logging.getLogger("real2sim.export_lerobot_v21")
 
 from feibian.tank_deflash.real2sim.mcap_loader import (
     ARM_IDS,
@@ -73,12 +84,77 @@ def sha256_file(path: Path | None) -> str | None:
     return h.hexdigest()
 
 
-def _write_mp4(frames_rgb: np.ndarray, out_path: Path, fps: int) -> None:
-    """Encode (T, H, W, 3) uint8 RGB frames into MP4 (PyAV libx264 preferred, OpenCV fallback)."""
+def _write_mp4_imageio_ffmpeg(frames_rgb: np.ndarray, out_path: Path, fps: int) -> str:
+    """Encode ``(T, H, W, 3)`` uint8 RGB frames into genuine H.264 MP4 via imageio_ffmpeg."""
+    import imageio_ffmpeg
+
+    t_len, h, w, _ = frames_rgb.shape
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{time.time_ns()}.mp4")
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{int(w)}x{int(h)}",
+        "-r",
+        f"{int(fps)}",
+        "-i",
+        "-",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        "20",
+        "-preset",
+        "fast",
+        "-movflags",
+        "+faststart",
+        str(tmp_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        assert proc.stdin is not None
+        for i in range(t_len):
+            proc.stdin.write(np.ascontiguousarray(frames_rgb[i], dtype=np.uint8).tobytes())
+        proc.stdin.close()
+        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        rc = proc.wait()
+        if rc != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            err = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg libx264 exited with code {rc} encoding {out_path}: {err}")
+        os.replace(tmp_path, out_path)
+        return "h264"
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_mp4(frames_rgb: np.ndarray, out_path: Path, fps: int) -> str:
+    """Encode ``(T, H, W, 3)`` uint8 RGB frames into MP4 and return the actual codec written.
+
+    Prefers genuine H.264 via PyAV (``libx264``), then ``imageio_ffmpeg`` (``libx264``),
+    and only falls back to OpenCV ``mp4v`` (returned honestly as ``"mpeg4"``) if neither
+    H.264 encoder is available.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if frames_rgb.ndim != 4 or frames_rgb.shape[-1] != 3:
         raise ValueError(f"Expected (T, H, W, 3) RGB array, got {frames_rgb.shape}")
     t_len, h, w, _ = frames_rgb.shape
+    if t_len == 0:
+        raise ValueError(f"Expected non-empty frame sequence for {out_path}, got 0 frames")
 
     try:
         import av
@@ -91,14 +167,25 @@ def _write_mp4(frames_rgb: np.ndarray, out_path: Path, fps: int) -> None:
             codec.pix_fmt = "yuv420p"
             codec.options = {"crf": "20", "preset": "fast"}
             for i in range(t_len):
-                frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(frames_rgb[i]), format="rgb24")
+                frame = av.VideoFrame.from_ndarray(
+                    np.ascontiguousarray(frames_rgb[i], dtype=np.uint8), format="rgb24"
+                )
                 for packet in stream.encode(frame):
                     container.mux(packet)
             for packet in stream.encode():
                 container.mux(packet)
-        return
+        return "h264"
     except Exception:
         pass
+
+    try:
+        return _write_mp4_imageio_ffmpeg(frames_rgb, out_path, fps=int(fps))
+    except Exception as exc:
+        _LOGGER.warning(
+            "Both PyAV and imageio_ffmpeg H.264 encoding failed (%s); falling back to OpenCV mp4v "
+            "(recording actual video.codec='mpeg4').",
+            exc,
+        )
 
     import cv2
 
@@ -111,6 +198,31 @@ def _write_mp4(frames_rgb: np.ndarray, out_path: Path, fps: int) -> None:
             writer.write(cv2.cvtColor(frames_rgb[i], cv2.COLOR_RGB2BGR))
     finally:
         writer.release()
+    return "mpeg4"
+
+
+def _probe_mp4_codec(video_path: Path) -> str:
+    """Return normalized video codec name (e.g. 'h264', 'mpeg4') by inspecting the container."""
+    try:
+        import av
+
+        with av.open(str(video_path), mode="r") as container:
+            if container.streams.video:
+                return str(container.streams.video[0].codec_context.name or "").lower()
+    except Exception:
+        pass
+    try:
+        import imageio_ffmpeg
+
+        gen = imageio_ffmpeg.read_frames(str(video_path))
+        try:
+            meta = next(gen)
+        finally:
+            gen.close()
+        raw_codec = str(meta.get("codec", "")).lower()
+        return raw_codec.split()[0] if raw_codec else ""
+    except Exception:
+        return ""
 
 
 def _count_mp4_frames(video_path: Path) -> tuple[int, tuple[int, int]]:
@@ -127,22 +239,38 @@ def _count_mp4_frames(video_path: Path) -> tuple[int, tuple[int, int]]:
                 count += 1
         return count, wh
     except Exception:
-        import cv2
+        pass
 
-        cap = cv2.VideoCapture(str(video_path))
-        count = 0
-        wh = (0, 0)
+    try:
+        import imageio_ffmpeg
+
+        n_frames, _ = imageio_ffmpeg.count_frames_and_secs(str(video_path))
+        gen = imageio_ffmpeg.read_frames(str(video_path))
         try:
-            while True:
-                ok, bgr = cap.read()
-                if not ok:
-                    break
-                if count == 0:
-                    wh = (int(bgr.shape[1]), int(bgr.shape[0]))
-                count += 1
+            meta = next(gen)
         finally:
-            cap.release()
-        return count, wh
+            gen.close()
+        size = meta.get("size", (0, 0))
+        return int(n_frames), (int(size[0]), int(size[1]))
+    except Exception:
+        pass
+
+    import cv2
+
+    cap = cv2.VideoCapture(str(video_path))
+    count = 0
+    wh = (0, 0)
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            if count == 0:
+                wh = (int(bgr.shape[1]), int(bgr.shape[0]))
+            count += 1
+    finally:
+        cap.release()
+    return count, wh
 
 
 def _sim_parent(path: Path, attrs: Any) -> str:
@@ -334,6 +462,25 @@ class _RealGravityCompensator:
         return out
 
 
+def _resize_rgb(rgb: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Resize an RGB uint8 image via OpenCV if available, else PIL."""
+    if rgb.shape[1] == out_w and rgb.shape[0] == out_h:
+        return np.ascontiguousarray(rgb, dtype=np.uint8)
+    try:
+        import cv2
+
+        return cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    except ImportError:
+        from PIL import Image
+
+        return np.asarray(
+            Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB").resize(
+                (out_w, out_h), resample=Image.Resampling.BILINEAR
+            ),
+            dtype=np.uint8,
+        )
+
+
 def _load_real_mcap_episode(
     mcap_path: Path,
     spec: VlaContractSpec,
@@ -342,8 +489,6 @@ def _load_real_mcap_episode(
     max_steps: int | None = None,
 ) -> dict[str, Any]:
     """Load and resample one raw 6214 MCAP into the unified 25 Hz contract."""
-    import cv2
-
     ep = load_real_episode(
         mcap_path,
         load_video_bytes=True,
@@ -405,7 +550,7 @@ def _load_real_mcap_episode(
                 rgb = decode_h264_rgb(ep.cam_h264[cam][fi])
                 if cam == "head_cam":
                     rgb = undist.undistort_and_crop(rgb)
-                cache[fi] = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                cache[fi] = _resize_rgb(rgb, out_w, out_h)
             arr_out[step_i] = cache[fi]
         imgs[cam] = arr_out
 
@@ -548,6 +693,7 @@ def export_lerobot_v21_dataset(
     sidecar_episodes: list[dict[str, Any]] = []
     train_states: list[np.ndarray] = []
     train_actions: list[np.ndarray] = []
+    codecs_written: set[str] = set()
     global_idx = 0
 
     cam_export_names = {
@@ -619,7 +765,7 @@ def export_lerobot_v21_dataset(
                 / f"observation.images.{vid_cam}"
                 / f"episode_{ep_idx:06d}.mp4"
             )
-            _write_mp4(ep["images"][cam], vid_path, fps=fps)
+            codecs_written.add(_write_mp4(ep["images"][cam], vid_path, fps=fps))
 
         ft_l_norm = np.linalg.norm(state_56[:, 44:47], axis=1)
         ft_r_norm = np.linalg.norm(state_56[:, 50:53], axis=1)
@@ -763,6 +909,11 @@ def export_lerobot_v21_dataset(
     }
     if openpi_cruzr_compat:
         features["observation.state_full56"] = {"dtype": "float32", "shape": [spec.state_dim], "names": STATE_NAMES}
+    actual_video_codec = (
+        next(iter(codecs_written))
+        if len(codecs_written) == 1
+        else ",".join(sorted(codecs_written)) if codecs_written else "h264"
+    )
     for cam in spec.cameras:
         vid_cam = cam_export_names[cam]
         features[f"observation.images.{vid_cam}"] = {
@@ -771,7 +922,7 @@ def export_lerobot_v21_dataset(
             "names": ["height", "width", "channel"],
             "video_info": {
                 "video.fps": float(fps),
-                "video.codec": "h264",
+                "video.codec": actual_video_codec,
                 "video.pix_fmt": "yuv420p",
                 "video.is_depth_map": False,
                 "has_audio": False,
@@ -790,6 +941,7 @@ def export_lerobot_v21_dataset(
         "total_chunks": (len(episodes) + chunks_size - 1) // chunks_size,
         "chunks_size": chunks_size,
         "fps": fps,
+        "video_codec": actual_video_codec,
         "splits": {
             "train": f"0:{len(train_ep_ids)}",
             "val": f"{len(train_ep_ids)}:{len(episodes)}",
@@ -808,6 +960,7 @@ def export_lerobot_v21_dataset(
         "action_dim": spec.action_dim,
         "cameras": [cam_export_names[c] for c in spec.cameras],
         "image_size": list(spec.image_size),
+        "video_codec": actual_video_codec,
         "mit_kp_14": list(spec.mit_kp_14),
         "mit_kd_14": list(spec.mit_kd_14),
         "calib_json": str(calib_json),
@@ -826,6 +979,7 @@ def export_lerobot_v21_dataset(
         "total_frames": global_idx,
         "train_episodes": len(train_ep_ids),
         "val_episodes": len(val_ep_ids),
+        "video_codec": actual_video_codec,
         "norm_stats_sha256": sidecar["norm_stats_sha256"],
     }
 
@@ -837,6 +991,17 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
     info = json.loads((out_dir / "meta" / "info.json").read_text(encoding="utf-8"))
     sidecar = json.loads((out_dir / "meta" / "r2s2r_sidecar.json").read_text(encoding="utf-8"))
     norm = json.loads((out_dir / "norm_stats.json").read_text(encoding="utf-8"))["norm_stats"]
+
+    assert "images" not in norm, "Nested 'images' dict inside norm_stats breaks openpi.shared.normalize.load()"
+    for nk, nval in norm.items():
+        assert isinstance(nval, dict), f"norm_stats[{nk}] must be a dict"
+        for stat_k in ("mean", "std", "q01", "q99"):
+            assert stat_k in nval, f"norm_stats[{nk}] missing OpenPI key {stat_k!r}"
+            vec = np.asarray(nval[stat_k], dtype=np.float64)
+            assert vec.ndim == 1 and vec.size > 0 and np.all(np.isfinite(vec)), (
+                f"Invalid norm_stats[{nk}][{stat_k}]"
+            )
+        assert np.all(np.asarray(nval["std"], dtype=np.float64) > 0.0), f"Zero std in norm_stats[{nk}]"
 
     expected_state_dim = int(sidecar["state_dim"])
     for key, dim in (("state", expected_state_dim), ("actions", 16)):
@@ -880,6 +1045,14 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
             n_vid, wh = _count_mp4_frames(vp)
             assert n_vid == n_rows, f"Video {vp} frames {n_vid} != parquet rows {n_rows}"
             assert wh == expected_wh, f"Video {vp} resolution {wh} != {expected_wh}"
+            declared_codec = str(
+                info["features"][f"observation.images.{cam}"]["video_info"]["video.codec"]
+            ).lower()
+            probed_codec = _probe_mp4_codec(vp)
+            if probed_codec:
+                assert declared_codec in probed_codec or probed_codec in declared_codec, (
+                    f"Video {vp} declared codec {declared_codec!r} != actual stream codec {probed_codec!r}"
+                )
         total_frames += n_rows
 
     assert total_frames == int(info["total_frames"]), f"Total frames {total_frames} != info {info['total_frames']}"

@@ -5,26 +5,16 @@
 from __future__ import annotations
 
 import json
-import math
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
-import xml.etree.ElementTree as ET
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import mujoco
 import numpy as np
-from PIL import Image, ImageDraw
 
 from feibian.tank_deflash.real2sim.mcap_loader import (
     ARM_IDS,
-    DEFAULT_STEREO_CALIB_PATH,
-    REAL_JOINT_NAMES,
     RealEpisode,
-    StereoLeftUndistorter,
-    decode_h264_rgb,
     load_real_episode,
 )
 from feibian.tank_deflash.real2sim.mit_controller import (
@@ -37,6 +27,7 @@ from feibian.tank_deflash.real2sim.mit_controller import (
     apply_dynamics_in_place,
     build_real2sim_model,
     map_real_grip_to_finger_q,
+    read_sim_ft_wrench_gravity_free,
 )
 from feibian.tank_deflash.real2sim.replay_align import (
     ARTIFACT_DIR,
@@ -161,8 +152,8 @@ def replay_with_tank_contact(
 
         sim_q[i_ev] = data.qpos[arm_qadr]
         sim_tau[i_ev] = data.ctrl[arm_act]
-        sim_ft_l[i_ev] = data.sensordata[b.ft_force_adr["L"] : b.ft_force_adr["L"] + 3]
-        sim_ft_r[i_ev] = data.sensordata[b.ft_force_adr["R"] : b.ft_force_adr["R"] + 3]
+        sim_ft_l[i_ev] = read_sim_ft_wrench_gravity_free(b, "L")[:3]
+        sim_ft_r[i_ev] = read_sim_ft_wrench_gravity_free(b, "R")[:3]
 
     # Compare against real F/T and real q
     real_ft_net, sim_ft_net = {}, {}
@@ -282,6 +273,11 @@ def main() -> None:
         )
 
     # Render Stage-1 Summary Diagnostic Plot (Joint Tracking + Contact Force on BLIND ep001)
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     s = r1["series"]
     fig, axes = plt.subplots(3, 1, figsize=(13, 9.5), dpi=130, sharex=True)
     # Panel 1: Joint tracking (L_shoulder_pitch, L_elbow_roll, R_elbow_roll)

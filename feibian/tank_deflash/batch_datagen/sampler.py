@@ -180,7 +180,7 @@ def make_branch_specs(
     extra = num_branches - 1
     m = max(1, int(math.ceil(math.log2(extra))))
     engine = qmc.Sobol(
-        d=5,
+        d=4,
         scramble=True,
         rng=np.random.default_rng(_derive_episode_seed(parent.seed, root_parent_id, salt=7919)),
     )
@@ -200,11 +200,7 @@ def make_branch_specs(
         sticky_scale = _lerp(float(u[2]), *dr_spec.sticky_force_scale_range)
         brace_force = _lerp(float(u[3]), *dr_spec.brace_force_target_range_n)
         # Ensure branches cover both nominal and post-grasp recovery regimes cleanly.
-        rec_idx = int(b_idx % len(post_grasp_recoveries))
-        if float(u[4]) < 0.35 and rec_idx == 0:
-            rec_kind = RecoveryKind.NONE
-        else:
-            rec_kind = post_grasp_recoveries[rec_idx]
+        rec_kind = post_grasp_recoveries[int(b_idx % len(post_grasp_recoveries))]
 
         specs.append(
             replace(
@@ -484,13 +480,21 @@ class FeasibleStratifiedSampler:
             ty = peel_basin.center_y + _lerp(float(u[1]), -hy, hy)
             tyaw = peel_basin.center_yaw_rad + math.radians(_lerp(float(u[2]), -hyaw_deg, hyaw_deg))
         else:
-            tx = _lerp(float(u[0]), *dr.tank_x_range)
-            ty = _lerp(float(u[1]), *dr.tank_y_range)
+            nx, ny = self._nominal_tank_xy
+            shift_x = nx - 0.90
+            shift_y = ny - (-0.24)
+            x_lo = dr.tank_x_range[0] + shift_x
+            x_hi = dr.tank_x_range[1] + shift_x
+            y_lo = dr.tank_y_range[0] + shift_y
+            y_hi = dr.tank_y_range[1] + shift_y
+            tx = _lerp(float(u[0]), x_lo, x_hi)
+            ty = _lerp(float(u[1]), y_lo, y_hi)
             if skill == SkillKind.ALIGN_SOUTH_FIXED:
-                nx, ny = self._nominal_tank_xy
                 # Keep tank south of nominal Y (-1.5 cm margin) so direct zero-normal-load
                 # +X/-X/+Y sidewall pushes always reduce alignment error by >= 4 cm at any mu_table.
-                ty = min(ty, ny - 0.015)
+                y_hi_align = min(y_hi, ny - 0.015)
+                y_lo_align = min(y_lo, y_hi_align)
+                ty = min(ty, y_hi_align)
                 dx = tx - nx
                 dy = ty - ny
                 dist = math.hypot(dx, dy)
@@ -502,19 +506,17 @@ class FeasibleStratifiedSampler:
                     else:
                         ux_d, uy_d = dx / dist, dy / dist
                     target_r = min_offset + 0.025 * float(u[17])
-                    tx = float(np.clip(nx + ux_d * target_r, dr.tank_x_range[0], dr.tank_x_range[1]))
-                    ty = float(np.clip(ny + uy_d * target_r, dr.tank_y_range[0], min(dr.tank_y_range[1], ny - 0.015)))
+                    tx = float(np.clip(nx + ux_d * target_r, x_lo, x_hi))
+                    ty = float(np.clip(ny + uy_d * target_r, y_lo_align, y_hi_align))
                     rem_dy = ty - ny
                     if math.hypot(tx - nx, rem_dy) < min_offset:
                         req_dx = math.sqrt(max(0.0, min_offset * min_offset - rem_dy * rem_dy))
                         sign_x = 1.0 if ux_d >= 0.0 else -1.0
                         cand_x = nx + sign_x * req_dx
-                        if dr.tank_x_range[0] <= cand_x <= dr.tank_x_range[1]:
+                        if x_lo <= cand_x <= x_hi:
                             tx = cand_x
                         else:
-                            tx = float(
-                                np.clip(nx - sign_x * req_dx, dr.tank_x_range[0], dr.tank_x_range[1])
-                            )
+                            tx = float(np.clip(nx - sign_x * req_dx, x_lo, x_hi))
             yaw_center = _center_yaw_for_skill(skill)
             yaw_jitter_rad = math.radians(_lerp(float(u[2]), *dr.tank_yaw_deg_range))
             tyaw = yaw_center + yaw_jitter_rad
@@ -636,6 +638,7 @@ class FeasibleStratifiedSampler:
         # 2. Sample stratified QMC candidates round-robin across configured skills.
         while rejections < max_rejections:
             skill = self._skills[self._skill_cursor % len(self._skills)]
+            self._skill_cursor += 1
             u = self._next_qmc_vector(skill)
             ep_id = self._next_episode_id
             candidate = self._build_candidate_spec(skill, u, ep_id)
@@ -643,7 +646,6 @@ class FeasibleStratifiedSampler:
 
             ok, info = self._check_feasible(candidate)
             if ok:
-                self._skill_cursor += 1
                 self._next_episode_id += id_stride
                 self._accepted_candidates += 1
                 self._per_skill_accepted[skill.value] += 1
@@ -656,9 +658,9 @@ class FeasibleStratifiedSampler:
             rejections += 1
 
         logger.warning(
-            "Pre-filter exhausted max_rejections=%d for skill=%s (acceptance=%.1f%%)",
+            "Pre-filter exhausted max_rejections=%d across skills=%s (acceptance=%.1f%%)",
             max_rejections,
-            self._skills[self._skill_cursor % len(self._skills)].value,
+            [s.value for s in self._skills],
             self.get_stats()["acceptance_rate"] * 100.0,
         )
         return None
