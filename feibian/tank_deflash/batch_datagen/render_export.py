@@ -2714,18 +2714,11 @@ def run_parallel_render_and_export(
     # image channel summaries live at top-level "image_stats" (and meta/stats.json).
     norm_stats_payload = {
         "norm_stats": {
-            "state": {
-                k: state_stats_norm[k]
-                for k in ("mean", "std", "min", "max", "q01", "q99")
-            },
+            "state": {k: state_stats_norm[k] for k in ("mean", "std", "q01", "q99")},
             "state_full56": {
-                k: state56_stats_norm[k]
-                for k in ("mean", "std", "min", "max", "q01", "q99")
+                k: state56_stats_norm[k] for k in ("mean", "std", "q01", "q99")
             },
-            "actions": {
-                k: action_stats_norm[k]
-                for k in ("mean", "std", "min", "max", "q01", "q99")
-            },
+            "actions": {k: action_stats_norm[k] for k in ("mean", "std", "q01", "q99")},
         },
         "image_stats": image_stats_lerobot,
         "computed_on_split": "train" if train_results else "all",
@@ -2960,7 +2953,10 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
 
     state_dim = int(info["features"]["observation.state"]["shape"][0])
     for nk, dim in (("state", state_dim), ("state_full56", 56), ("actions", 16)):
-        for sk in ("mean", "std", "min", "max", "q01", "q99"):
+        assert set(norm[nk].keys()) == {"mean", "std", "q01", "q99"}, (
+            f"norm[{nk}] keys must match OpenPI NormStats, got {sorted(norm[nk])}"
+        )
+        for sk in ("mean", "std", "q01", "q99"):
             vec = np.asarray(norm[nk][sk], dtype=np.float64)
             assert vec.shape == (dim,), (
                 f"norm[{nk}][{sk}] shape {vec.shape} != ({dim},)"

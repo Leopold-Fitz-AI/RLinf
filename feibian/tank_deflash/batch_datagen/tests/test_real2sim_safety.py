@@ -1019,7 +1019,7 @@ def test_all_seventeen_real2sim_modules_import_cleanly_and_use_flexcomp_ft() -> 
         for p in real2sim_dir.glob("*.py")
         if p.name != "__init__.py"
     )
-    assert len(mod_names) == 18, f"Expected 18 real2sim modules, found {len(mod_names)}"
+    assert len(mod_names) == 21, f"Expected 21 real2sim modules, found {len(mod_names)}"
     loaded = {}
     for mod_name in mod_names:
         loaded[mod_name] = importlib.import_module(mod_name)
@@ -1380,3 +1380,171 @@ def test_0980_calibration_artifacts_pure_mcap_and_sysid_delay() -> None:
         arm_transport_delay_s=0.007,
     )
     assert p_u.arm_transport_delay_s == pytest.approx(0.007, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# 14. Phase 1: Policy server dual-contract, scene builders & OpenPI DataConfig
+# ---------------------------------------------------------------------------
+def test_phase1_policy_server_openpi_dataconfig_and_scene_builders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    import io
+    import types
+
+    from PIL import Image as PILImage
+
+    from feibian.tank_deflash import build_77cm_front_scene, build_95cm_front_scene
+    from feibian.tank_deflash.real2sim import policy_server
+
+    assert callable(build_95cm_front_scene.build_front_robot_xml)
+    assert callable(build_77cm_front_scene.build_77cm_front_scene)
+
+    c2b_script = (
+        REPO_ROOT / "feibian" / "夹爪" / "assembled" / "build_c2b_camera_brackets.py"
+    )
+    assert c2b_script.is_file()
+    ast.parse(c2b_script.read_text(encoding="utf-8"))
+
+    # 1. CruzrPolicyServer + DummyEchoPolicy supports both 2.0 (56D) and 2.1 (28D) contracts.
+    buf = io.BytesIO()
+    PILImage.fromarray(np.zeros((224, 224, 3), dtype=np.uint8)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    for version, state_dim, cams, grip_idx in (
+        (
+            policy_server.CONTRACT_VERSION_20,
+            56,
+            policy_server.CAMERAS_20,
+            slice(42, 44),
+        ),
+        (
+            policy_server.CONTRACT_VERSION_21,
+            28,
+            policy_server.CAMERAS_21,
+            slice(14, 16),
+        ),
+    ):
+        spec = policy_server.ServerContractSpec.for_contract(version, control_hz=25)
+        srv = policy_server.CruzrPolicyServer(
+            policy=policy_server.DummyEchoPolicy(chunk_len=25, mode="hold"),
+            spec=spec,
+        )
+        hs = srv.handle_request({"type": "handshake"})
+        assert hs["ok"] is True
+        assert hs["contract_version"] == version
+        assert hs["state_dim"] == state_dim
+        assert tuple(hs["cameras"]) == cams
+
+        rst = srv.handle_request(
+            {"type": "reset", "episode_id": "ep_test", "task_prompt": "peel flash"}
+        )
+        assert rst["ok"] is True
+
+        st = np.zeros(state_dim, dtype=np.float32)
+        st[:14] = np.linspace(-0.2, 0.2, 14, dtype=np.float32)
+        st[grip_idx] = np.array([0.25, 0.75], dtype=np.float32)
+        resp = srv.handle_request(
+            {
+                "type": "infer",
+                "step": 0,
+                "state": st.tobytes(),
+                "image_encoding": "jpeg",
+                "images": dict.fromkeys(cams, jpeg_bytes),
+                "task_prompt": "peel flash",
+            }
+        )
+        assert resp["ok"] is True, resp
+        chunk = np.asarray(resp["action_chunk"], dtype=np.float32)
+        assert chunk.shape == (25, 16)
+        assert np.all(np.isfinite(chunk))
+        np.testing.assert_allclose(chunk[0, :14], st[:14], atol=1e-6)
+        np.testing.assert_allclose(chunk[0, 14:16], [0.25, 0.75], atol=1e-6)
+
+    # 2. SFT YAML + registered OpenPI DataConfig names & transform shapes stay aligned.
+    sft_yaml = (
+        REPO_ROOT
+        / "examples"
+        / "sft"
+        / "config"
+        / "cruzr6214_deflash_sft_openpi_pi05.yaml"
+    )
+    yaml_text = sft_yaml.read_text(encoding="utf-8")
+    assert "config_name: pi05_cruzr6214_deflash" in yaml_text
+    assert "num_action_chunks: 25" in yaml_text
+    assert "action_dim: 16" in yaml_text
+
+    dataconfig_init = (
+        REPO_ROOT
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "openpi"
+        / "dataconfig"
+        / "__init__.py"
+    )
+    init_src = dataconfig_init.read_text(encoding="utf-8")
+    ast.parse(init_src)
+    assert 'name="pi05_cruzr6214_deflash"' in init_src
+    assert 'name="pi05_cruzr0980_deflash"' in init_src
+
+    dc_path = (
+        REPO_ROOT
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "openpi"
+        / "dataconfig"
+        / "cruzr_deflash_dataconfig.py"
+    )
+    ast.parse(dc_path.read_text(encoding="utf-8"))
+
+    # Execute CruzrDeflashInputs / CruzrDeflashOutputs directly (stubbing openpi/einops if absent).
+    if "openpi" not in sys.modules:
+        fake_openpi = types.ModuleType("openpi")
+        fake_transforms = types.ModuleType("openpi.transforms")
+        fake_transforms.DataTransformFn = object
+        fake_openpi.transforms = fake_transforms
+        monkeypatch.setitem(sys.modules, "openpi", fake_openpi)
+        monkeypatch.setitem(sys.modules, "openpi.transforms", fake_transforms)
+    if "einops" not in sys.modules:
+        fake_einops = types.ModuleType("einops")
+        fake_einops.rearrange = lambda arr, pattern: np.transpose(arr, (1, 2, 0))
+        monkeypatch.setitem(sys.modules, "einops", fake_einops)
+
+    spec_mod = importlib.util.spec_from_file_location(
+        "_test_cruzr_deflash_policy",
+        REPO_ROOT
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "openpi"
+        / "policies"
+        / "cruzr_deflash_policy.py",
+    )
+    assert spec_mod is not None and spec_mod.loader is not None
+    pol_mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(pol_mod)
+
+    inp_tf = pol_mod.CruzrDeflashInputs()
+    out_tf = pol_mod.CruzrDeflashOutputs()
+    img_chw = np.zeros((3, 224, 224), dtype=np.uint8)
+    st56 = np.arange(56, dtype=np.float32)
+    sample = inp_tf(
+        {
+            "observation/state": st56,
+            "observation/cam_high": img_chw,
+            "observation/wrist_left": img_chw,
+            "observation/wrist_right": img_chw,
+            "actions": np.ones((25, 16), dtype=np.float32),
+            "prompt": b"peel flash",
+        }
+    )
+    assert sample["state"].shape == (28,)
+    np.testing.assert_allclose(sample["state"][14:16], [42.0, 43.0])
+    assert sample["image"]["base_0_rgb"].shape == (224, 224, 3)
+    assert sample["actions"].shape == (25, 16)
+    assert sample["prompt"] == "peel flash"
+
+    decoded = out_tf({"actions": np.ones((25, 32), dtype=np.float32) * 0.5})
+    assert decoded["actions"].shape == (25, 16)

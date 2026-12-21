@@ -29,7 +29,7 @@ A joint Pareto sweep across `base_y ∈ [-1.41, -1.20]`, `tank_y ∈ [-0.30, -0.
 
 ### Four Production Skills (Robot-Base-Frame Equivariant)
 1. **Funnel 1 (`funnel_south_drop`) — `funnel_align.py` (`PlanarSE2Funnel`)**: Moves random South drops (`x ∈ [0.76, 1.04], y ∈ [-0.38, -0.10], yaw ∈ [-20°, +24°]`) into the tight South long-flash feasible basin (`±4 cm, ±5°`) with closed-jaw (`0.0`) silicone palm pads, 8 mm compressed clearance checks (`pos_x` at `-45° pitch, +0.26 lift`), 1-step predicted `_true_metal_nh_clearance` guard, coast-predicted stop, and zero-spring release (`0` torn seams).
-2. **Two-Stage Long Peel (`peel_long_fixed`) — `long_flash_two_stage.py` (`TwoStageLongFlashPeeler`)**: Left closed-jaw silicone crown brace (`tfn`-capped `<= 46 N` with off-crown guard) + Right `+X` ear straddle clamp -> brisk `+X` viscoelastic rate-hardening ear flip (`>= 0.38 m/s`, East PLC X-wall guard) -> continuous folded-sheet front-apron sweep (`7–15/33` seams, `clmp >= 0.93`, guarded Stage-2 handover hook).
+2. **Two-Stage Long Peel (`peel_long_fixed`) — `long_flash_two_stage.py` (`TwoStageLongFlashPeeler`)**: Left closed-jaw silicone crown brace (`tfn`-capped `<= 46 N` with off-crown guard) + Right `+X` ear straddle clamp -> brisk `+X` viscoelastic rate-hardening ear flip (`>= 0.38 m/s`, East PLC X-wall guard) -> continuous folded-sheet front-apron sweep + guarded Stage-2 `-X` handover (`enable_stage2=True` default, full `33/33` peel) under `<= 18.0 Nm` wrist torque and 6-channel contact safety gates.
 3. **Funnel 2 (`funnel_west_align`) — `funnel_align.py` (`PlanarSE2Funnel`)**: Exact base-frame dual of Funnel 1 aligning skewed West drops (`x ∈ [0.89, 1.00], y ∈ [-0.14, 0.14], yaw ∈ [72°, 108°]`) into the West short-flash feasible basin (`(0.96, 0.0, 90°) ± (3.5 cm, 4.0 cm, 4.5°)`) with `0` torn seams and `0` metal/non-hand contacts.
 4. **Two-Stage Short Peel (`peel_short_west` / `peel_short_fixed`) — `short_flash_two_stage.py` (`TwoStageShortFlashPeeler`)**: Alternating-hand `short_hold` sequence (Stage 1: L brace + R peel right end; handoff; Stage 2: R brace + L peel to `21/21` detachment + carry-out), base-frame equivariant across both South and West corridors and verified on both `POSITION_FF` and `MIT_PHASE4`.
 
@@ -37,7 +37,7 @@ A joint Pareto sweep across `base_y ∈ [-1.41, -1.20]`, `tank_y ∈ [-0.30, -0.
 - **`env_adapter.py` (`CalibratedDeflashEnv`)**: Post-`task.reset()` Probe-1..4 physics DR re-application, canonical gravity-free 6-axis wrist F/T (`0.0001 N` free-air error), real 14-D Nm `tau_arm`, 500 Hz MIT Phase-4 torque + `GripperDelayFilter`, and `< 2 ms` bit-exact numpy-only `snapshot_state()` / `restore_state()` (including `d.qacc_warmstart` and `d.efc_force`).
 - **`ik_solver.py` (`GuardedDiffIK`)**: Single persistent scratch `MjData`, vectorized sphere-broadphased clearance barriers, base-frame equivariant orientations (`< 1e-12` rotation error), and `< 4.2 ms` `check_pose_reachability()`.
 - **`autopsy.py`**: Reusable multi-process paired-CRN Sobol DR evaluator that records per-skill pass rates, rejection histograms, and exact first-violation `(step, phase, geom1, geom2, dist_mm, force_N, tilt_deg)`.
-- **`orchestrator.py` & `render_export.py`**: Dynamic `FIRST_COMPLETED` work-stealing Pass 1, dual-arm open-loop `TapeReplayVerifier` (`< 2 mm` RMSE), batched 3-camera `1152x288` atlas Filament PBR Pass 2 with temporally coherent visual DR, parent-grouped zero-leakage train/val splits, and O(1) RAM direct streaming to LeRobot v2.1 (`libx264` H.264 MP4 + HDF5/Parquet + real measured `norm_stats.json`).
+- **`orchestrator.py` & `render_export.py`**: Dynamic `FIRST_COMPLETED` work-stealing Pass 1, dual-arm open-loop `TapeReplayVerifier` (`< 2 mm` RMSE), batched 3-camera `1152x288` atlas Filament PBR Pass 2 with temporally coherent visual DR, parent-grouped zero-leakage train/val splits, and O(1) RAM direct streaming to LeRobot v2.1 (`libx264` H.264 MP4 + native Parquet via `pyarrow` with HDF5 fallback + OpenPI-compatible `norm_stats.json`, `ft_canonical_frame="real_sensor_env_on_tool"`, and `stereo_bottom_crop_frac`).
 
 ---
 
@@ -77,7 +77,7 @@ export PYTHONPATH=$(pwd):$(pwd)/feibian/tank_deflash
   --verify-export \
   --json
 
-# Run full unit + integration test suite (24 tests)
+# Run full unit, integration, and real2sim safety test suite
 .venv-sim/bin/python -m pytest -v feibian/tank_deflash/batch_datagen/tests/
 ```
 
@@ -108,12 +108,14 @@ export PYTHONPATH=$(pwd):$(pwd)/feibian/tank_deflash
 
 ### Known Limitations & Next Hardening Targets
 - **40 cm fixed-base stance**: Keeping the robot strictly 40 cm from the table edge without base stepping is kinematically out of arm reach (`0/12` funnel, `1/12` long peel). If real-world line policy forbids the 19 cm working stance, add a short mobile-base approach step before Funnel 1.
-- **`peel_long_fixed` Stage 2 (`enable_stage2=False` default)**: Stage 1 reliably unzips the `+X` ear + front apron (`7–15/33` seams, `clmp >= 0.93`) with 81.2% strict DR yield. Enabling guarded Stage 2 (`-X` clips 2–3 + spear to `33/33`) without regressing Stage-1 clearance is the next extension.
+- **0980 dynamics & metal teeth `solref` cutover (Phase 2)**: Round-2 0980 task MCAPs have been calibrated into `real2sim/calib/ft_gravity_0980.json`, `real2sim_0980_calibrated.json` (`7 ms` transport delay, `arm_mass_scale=1.0627`, unsaturated `armature_7`), and `round2_0980_priors.json`, with `ft_gravity_0980.json`, `publish_is_rectified=false`, and 0980 camera latencies already live in `0980_95cm_c2b`. Switching `0980_95cm_c2b` joint dynamics to `real2sim_0980_calibrated.json` and restoring metal jaw teeth `solref=[0.008, 1.0]` will be landed together with a full 4-skill solver re-verification sweep.
 - **Recovery injection under extreme DR**: When `recovery_prob=0.20` injects `-6 mm` Z `APPROACH_OFFSET` on `peel_short_west` or `cooled+heavy` `mid_peel_slip_rebite`, short-peel yield dips on small interleaved batches; clamping `approach_offset_xyz_m[2] >= 0.0` on low-table passes avoids forced table hits.
-- **`lpg300_77cm_front` station**: `CalibratedDeflashEnv` passes all 11 adapter/F/T/MIT/snapshot tests on `77cm_front`; full `SkillExecutor` rollouts are tuned and verified on `lpg300_95cm_front`.
+- **`lpg300_77cm_front` station**: `CalibratedDeflashEnv` passes all adapter/F/T/MIT/snapshot tests on `77cm_front`; full `SkillExecutor` rollouts are tuned and verified on `lpg300_95cm_front`.
 
 ---
 
-## 5. Downstream RLinf OpenPI SFT Note
+## 5. Downstream RLinf OpenPI SFT, Policy Serving & Scene Builders
 
-`examples/sft/config/cruzr6214_deflash_sft_openpi_pi05.yaml` references `openpi.config_name: pi05_cruzr6214_deflash`. Before launching RLinf SFT training on the exported LeRobot v2.1 dataset, register `pi05_cruzr6214_deflash` in `rlinf/models/embodiment/openpi/dataconfig/__init__.py` matching the exported `observation.state` (28-D OpenPI compat or 56-D full), `action` (16-D), `action_horizon=25`, and camera keys (`cam_high`, `wrist_left`, `wrist_right`).
+- **OpenPI DataConfig & SFT YAML**: `pi05_cruzr6214_deflash` and `pi05_cruzr0980_deflash` are registered in `rlinf/models/embodiment/openpi/dataconfig/__init__.py` (`LeRobotCruzrDeflashDataConfig` + `CruzrDeflashInputs` / `CruzrDeflashOutputs`, 28-D state / 56-D auto-compaction, 16-D absolute MIT action, `action_horizon=25`, cameras `cam_high` / `wrist_left` / `wrist_right`), matching `examples/sft/config/cruzr6214_deflash_sft_openpi_pi05.yaml`.
+- **Policy Server & Failure Replay**: `feibian/tank_deflash/real2sim/policy_server.py` serves WebSocket + MsgPack RPCs for both `2.0-real2sim2real` (56-D) and `2.1-batch-datagen` (28-D) contracts (with `--backend dummy` or `--backend openpi`). `failure_replay_dagger.py` and `run_post_calib_verification.py` support closed-loop failure triage and post-calibration verification.
+- **Scene & Bracket Builders**: `feibian/tank_deflash/build_95cm_front_scene.py`, `feibian/tank_deflash/build_77cm_front_scene.py`, and `feibian/夹爪/assembled/build_c2b_camera_brackets.py` reproduce the 95 cm / 77 cm MuJoCo scenes and C2b D405 wrist brackets.

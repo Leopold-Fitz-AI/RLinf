@@ -34,6 +34,9 @@ from rlinf.models.embodiment.openpi.dataconfig.behavior_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.calvin_dataconfig import (
     LeRobotCalvinDataConfig,
 )
+from rlinf.models.embodiment.openpi.dataconfig.cruzr_deflash_dataconfig import (
+    LeRobotCruzrDeflashDataConfig,
+)
 from rlinf.models.embodiment.openpi.dataconfig.dual_franka_tcp_rot6d_dataconfig import (
     DualFrankaTcpRot6dDataConfig,
 )
@@ -633,6 +636,36 @@ _CONFIGS = [
             repo_id="yam",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(asset_id="yam"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
+    TrainConfig(
+        name="pi05_cruzr6214_deflash",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=25, discrete_state_input=True
+        ),
+        data=LeRobotCruzrDeflashDataConfig(
+            repo_id="cruzr6214_deflash",
+            default_prompt=(
+                "stabilize the G426 fuel tank with silicone pad and peel off the HDPE flash"
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="cruzr6214_deflash"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
+    TrainConfig(
+        name="pi05_cruzr0980_deflash",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=25, discrete_state_input=True
+        ),
+        data=LeRobotCruzrDeflashDataConfig(
+            repo_id="cruzr0980_deflash",
+            default_prompt=(
+                "stabilize the SX12-2 fuel tank with the silicone pad and peel off the long HDPE flash"
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="cruzr0980_deflash"),
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
     ),
