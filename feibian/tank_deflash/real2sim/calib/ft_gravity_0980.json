@@ -1,0 +1,192 @@
+{
+  "source_mcap": "\u6495\u957f\u98de\u8fb9\u7b2c\u4e8c\u8f6e.zip",
+  "station": "0980_95cm_c2b",
+  "n_cal_episodes": 30,
+  "n_blind_episodes": 10,
+  "L": {
+    "side": "L",
+    "n_cal_candidates": 1413,
+    "n_poses": 1344,
+    "n_blind_free": 410,
+    "orientation_cond_number": 6.81,
+    "m_tool_kg": 2.1878,
+    "com_sensor_m": [
+      -0.0043,
+      -0.0057,
+      0.1101
+    ],
+    "f_bias_N": [
+      -16.055,
+      -1.499,
+      -24.51
+    ],
+    "t_bias_Nm": [
+      -0.1803,
+      0.4082,
+      -0.0912
+    ],
+    "R_sensor_from_mjsite": [
+      [
+        -0.99983,
+        0.00789,
+        -0.0169
+      ],
+      [
+        -0.00757,
+        -0.99979,
+        -0.01887
+      ],
+      [
+        -0.01704,
+        -0.01874,
+        0.99968
+      ]
+    ],
+    "M_grav_kg": [
+      [
+        -2.02207,
+        -0.05031,
+        0.01101
+      ],
+      [
+        0.01554,
+        -2.26446,
+        -0.06259
+      ],
+      [
+        -0.0923,
+        -0.00722,
+        2.17181
+      ]
+    ],
+    "M_grav_singular_values_kg": [
+      2.2728,
+      2.1833,
+      2.004
+    ],
+    "M_grav_anisotropy_pct": 12.5,
+    "f_bias_affine_N": [
+      -17.719,
+      -2.083,
+      -23.896
+    ],
+    "force_res_p50_N": 0.971,
+    "force_res_p95_N": 2.031,
+    "force_res_max_N": 2.548,
+    "affine_res_p50_N": 0.962,
+    "affine_res_max_N": 2.487,
+    "torque_res_p50_Nm": 0.0911,
+    "blind_force_res_p50_N": 1.07,
+    "blind_force_res_p95_N": 2.35,
+    "blind_affine_res_p50_N": 1.073,
+    "blind_affine_res_p95_N": 2.371,
+    "blind_torque_res_p50_Nm": 0.0976
+  },
+  "R": {
+    "side": "R",
+    "n_cal_candidates": 1716,
+    "n_poses": 1606,
+    "n_blind_free": 593,
+    "orientation_cond_number": 6.93,
+    "m_tool_kg": 2.0384,
+    "com_sensor_m": [
+      -0.0019,
+      0.0036,
+      0.1179
+    ],
+    "f_bias_N": [
+      -12.589,
+      -4.666,
+      118.224
+    ],
+    "t_bias_Nm": [
+      0.2324,
+      -1.9522,
+      -0.1178
+    ],
+    "R_sensor_from_mjsite": [
+      [
+        1.0,
+        -0.00154,
+        -0.00196
+      ],
+      [
+        0.00156,
+        0.99996,
+        0.0091
+      ],
+      [
+        0.00195,
+        -0.0091,
+        0.99996
+      ]
+    ],
+    "M_grav_kg": [
+      [
+        2.03758,
+        -0.03212,
+        0.1069
+      ],
+      [
+        0.07889,
+        2.09307,
+        0.03718
+      ],
+      [
+        0.20425,
+        0.24547,
+        2.02245
+      ]
+    ],
+    "M_grav_singular_values_kg": [
+      2.2722,
+      2.0451,
+      1.8438
+    ],
+    "M_grav_anisotropy_pct": 20.9,
+    "f_bias_affine_N": [
+      -13.09,
+      -4.036,
+      121.059
+    ],
+    "force_res_p50_N": 0.999,
+    "force_res_p95_N": 2.158,
+    "force_res_max_N": 3.007,
+    "affine_res_p50_N": 0.943,
+    "affine_res_max_N": 2.48,
+    "torque_res_p50_Nm": 0.0895,
+    "blind_force_res_p50_N": 1.068,
+    "blind_force_res_p95_N": 2.308,
+    "blind_affine_res_p50_N": 1.042,
+    "blind_affine_res_p95_N": 2.325,
+    "blind_torque_res_p50_Nm": 0.1022
+  },
+  "session_bias_stability": {
+    "L": {
+      "span_hours": 2.0,
+      "start_ft_std_N": [
+        0.55,
+        0.63,
+        0.86
+      ],
+      "start_ft_ptp_N": [
+        2.88,
+        3.08,
+        4.2
+      ]
+    },
+    "R": {
+      "span_hours": 2.0,
+      "start_ft_std_N": [
+        0.5,
+        0.63,
+        1.13
+      ],
+      "start_ft_ptp_N": [
+        2.69,
+        3.72,
+        4.43
+      ]
+    }
+  }
+}

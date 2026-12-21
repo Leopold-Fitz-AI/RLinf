@@ -725,11 +725,11 @@ def test_ros_image_step_stride_unpacks_without_skew(encoding: str) -> None:
 # 7. camR undistortion, stereo_params_0980.json metadata & non-double-undistortion, D405
 # ---------------------------------------------------------------------------
 def test_stereo_camR_0980_fov_and_d405_undistortion() -> None:
-    # 7a. stereo_params_0980.json explicit dimensions & non-double-undistortion metadata
+    # 7a. stereo_params_0980.json explicit dimensions & raw-fisheye undistortion metadata
     raw_0980 = json.loads(STEREO_0980_JSON.read_text(encoding="utf-8"))
     assert raw_0980["width"] == 1920
     assert raw_0980["height"] == 1536
-    assert raw_0980["publish_is_rectified"] is True
+    assert raw_0980["publish_is_rectified"] is False
     assert "fov_note" in raw_0980 and "90.06" in raw_0980["fov_note"]
     assert raw_0980["camL"]["width"] == 1920 and raw_0980["camL"]["height"] == 1536
     assert raw_0980["camR"]["width"] == 1920 and raw_0980["camR"]["height"] == 1536
@@ -786,20 +786,48 @@ def test_stereo_camR_0980_fov_and_d405_undistortion() -> None:
         > 1.0
     )
 
-    # 7c. 0980 rectified stream: 1920x1536, 90.06 deg FOV, ZERO double-undistortion!
-    u_0980_rect = mcap_loader.StereoLeftUndistorter.from_json(STEREO_0980_JSON)
-    assert u_0980_rect.raw_size == (1920, 1536)
-    assert u_0980_rect.input_is_rectified is True
-    assert u_0980_rect.full_fovy_deg == pytest.approx(90.06, abs=0.05)
+    # 7c. 0980 default raw fisheye stream: 1920x1536, camL -> 90.06 deg FOV, active undistortion;
+    # explicit input_is_rectified=True still bypasses undistortion (zero double-undistortion).
+    u_0980_def = mcap_loader.StereoLeftUndistorter.from_json(STEREO_0980_JSON)
+    assert u_0980_def.raw_size == (1920, 1536)
+    assert u_0980_def.cam_key == "camL"
+    assert u_0980_def.input_is_rectified is False
+    assert u_0980_def.full_fovy_deg == pytest.approx(90.06, abs=0.05)
     img_0980 = np.random.default_rng(7).integers(
         0, 255, size=(1536, 1920, 3), dtype=np.uint8
     )
+    out_0980_def = u_0980_def.undistort(img_0980)
+    assert (
+        float(
+            np.mean(
+                np.abs(out_0980_def.astype(np.float32) - img_0980.astype(np.float32))
+            )
+        )
+        > 5.0
+    )
+
+    u_0980_rect = mcap_loader.StereoLeftUndistorter.from_json(
+        STEREO_0980_JSON, input_is_rectified=True
+    )
+    assert u_0980_rect.input_is_rectified is True
+    assert u_0980_rect.full_fovy_deg == pytest.approx(90.06, abs=0.05)
     np.testing.assert_array_equal(u_0980_rect.undistort(img_0980), img_0980)
 
-    st_0980_rect = deploy.StereoLeftStationUndistorter(
-        STEREO_0980_JSON, top_crop_frac=0.0, side_crop_frac=0.0
+    st_0980_def = deploy.StereoLeftStationUndistorter(
+        STEREO_0980_JSON, top_crop_frac=0.0, bottom_crop_frac=0.0, side_crop_frac=0.0
     )
-    assert st_0980_rect.raw_size == (1920, 1536)
+    assert st_0980_def.raw_size == (1920, 1536)
+    assert st_0980_def.cam_key == "camL"
+    assert st_0980_def.input_is_rectified is False
+    assert st_0980_def.full_fovy_deg == pytest.approx(90.06, abs=0.05)
+
+    st_0980_rect = deploy.StereoLeftStationUndistorter(
+        STEREO_0980_JSON,
+        top_crop_frac=0.0,
+        bottom_crop_frac=0.0,
+        side_crop_frac=0.0,
+        input_is_rectified=True,
+    )
     assert st_0980_rect.input_is_rectified is True
     assert st_0980_rect.full_fovy_deg == pytest.approx(90.06, abs=0.05)
     np.testing.assert_array_equal(st_0980_rect.process(img_0980), img_0980)
@@ -991,7 +1019,7 @@ def test_all_seventeen_real2sim_modules_import_cleanly_and_use_flexcomp_ft() -> 
         for p in real2sim_dir.glob("*.py")
         if p.name != "__init__.py"
     )
-    assert len(mod_names) == 17, f"Expected 17 real2sim modules, found {len(mod_names)}"
+    assert len(mod_names) == 18, f"Expected 18 real2sim modules, found {len(mod_names)}"
     loaded = {}
     for mod_name in mod_names:
         loaded[mod_name] = importlib.import_module(mod_name)
@@ -1274,3 +1302,81 @@ def test_batch1_orchestrator_custom_gate_and_branch_merge() -> None:
     np.testing.assert_array_equal(merged["init_qpos"], np.array([1.0]))
     np.testing.assert_array_equal(merged["init_qvel"], np.array([2.0]))
     np.testing.assert_array_equal(merged["init_eq_active"], np.array([1]))
+
+
+def test_0980_calibration_artifacts_pure_mcap_and_sysid_delay() -> None:
+    """Verify 0980 calibration JSONs, pure-Python MCAP reader, and SysID delay handling."""
+    import struct
+
+    from feibian.tank_deflash.real2sim import mcap_loader, run_sysid, vla_contract
+
+    # 1. Pure-Python uncompressed MCAP reader round-trip on minimal synthetic MCAP bytes.
+    def _rec(op: int, body: bytes) -> bytes:
+        return struct.pack("<BQ", op, len(body)) + body
+
+    def _mstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<I", len(b)) + b
+
+    ch_body = (
+        struct.pack("<HH", 1, 0)
+        + _mstr("/test/topic")
+        + _mstr("cdr")
+        + struct.pack("<I", 0)
+    )
+    msg_body = struct.pack("<HIQQ", 1, 0, 123456789, 123456789) + b"hello"
+    inner = _rec(0x04, ch_body) + _rec(0x05, msg_body)
+    chunk_body = (
+        struct.pack("<QQQI", 0, 0, len(inner), 0)
+        + _mstr("")
+        + struct.pack("<Q", len(inner))
+        + inner
+    )
+    raw_mcap = (
+        b"\x89MCAP0\r\n"
+        + _rec(0x06, chunk_body)
+        + _rec(0x0F, struct.pack("<I", 0))
+        + b"\x89MCAP0\r\n"
+    )
+    msgs = list(mcap_loader._iter_uncompressed_mcap_messages(raw_mcap))
+    assert len(msgs) == 1
+    assert msgs[0][0] == "/test/topic"
+    assert msgs[0][1] == 123456789
+    assert bytes(msgs[0][2]) == b"hello"
+
+    # 2. Generated 0980 calibration JSONs satisfy physical & schema invariants.
+    calib_dir = REPO_ROOT / "feibian" / "tank_deflash" / "real2sim" / "calib"
+    ft_0980_path = calib_dir / "ft_gravity_0980.json"
+    sysid_0980_path = calib_dir / "real2sim_0980_calibrated.json"
+    priors_0980_path = calib_dir / "round2_0980_priors.json"
+    ft_0980 = json.loads(ft_0980_path.read_text(encoding="utf-8"))
+    sysid_0980 = json.loads(sysid_0980_path.read_text(encoding="utf-8"))
+    priors_0980 = json.loads(priors_0980_path.read_text(encoding="utf-8"))
+
+    for side in ("L", "R"):
+        entry = ft_0980[side]
+        r_mat = np.asarray(entry["R_sensor_from_mjsite"], dtype=np.float64)
+        assert float(np.linalg.det(r_mat)) == pytest.approx(1.0, abs=1e-3)
+        assert 1.5 <= float(entry["m_tool_kg"]) <= 3.0
+        assert float(entry["blind_force_res_p50_N"]) < 1.5
+
+    # Verify compensate_real_ft_gravity consumes ft_gravity_0980.json cleanly.
+    t_g = np.linspace(0.0, 0.2, 10)
+    q_g = np.zeros((10, 20), dtype=np.float64)
+    w_g = np.zeros((10, 6), dtype=np.float64)
+    net_l, ok_l = vla_contract.compensate_real_ft_gravity(t_g, q_g, w_g, "L", ft_0980)
+    assert ok_l is True and net_l.shape == (10, 6)
+
+    assert 0.002 <= float(sysid_0980["identified_transport_delay_s"]) <= 0.015
+    assert all(float(v) < 0.5 for v in sysid_0980["s3_params"]["armature_7"])
+    assert priors_0980["gravity_compensated"] is True
+    assert int(priors_0980["n_valid"]) == 40
+
+    # 3. unpack_sysid_vector preserves arm_transport_delay_s.
+    p_u, _ = run_sysid.unpack_sysid_vector(
+        np.array([1.0, 1.0, 0.5, 1.5, 1.0, 0.8, 0.12, 0.08, 0.03, 1.0, 1.0]),
+        1.06,
+        np.zeros(14),
+        arm_transport_delay_s=0.007,
+    )
+    assert p_u.arm_transport_delay_s == pytest.approx(0.007, abs=1e-9)

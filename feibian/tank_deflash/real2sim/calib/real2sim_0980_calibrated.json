@@ -1,0 +1,452 @@
+{
+  "station": "0980_95cm_c2b",
+  "robot_xml": "feibian/tank_deflash/assets/scene_95cm_front/cruzr_s2_95cm_front.xml",
+  "n_total_episodes": 40,
+  "n_cal_episodes": 30,
+  "n_blind_episodes": 10,
+  "mit_gains_verified": {
+    "kp_7": [
+      150.0,
+      150.0,
+      130.0,
+      150.0,
+      95.0,
+      130.0,
+      95.0
+    ],
+    "kd_7": [
+      24.0,
+      24.0,
+      18.0,
+      22.0,
+      14.0,
+      18.0,
+      14.0
+    ]
+  },
+  "torso_head_posture_median": {
+    "lifter_1_2_3": [
+      0.0077,
+      0.0081,
+      -0.1301
+    ],
+    "waist_yaw": 0.0003,
+    "head_yaw": 0.0004,
+    "head_pitch": -0.6539
+  },
+  "transport_delay_sweep_rmse_nm": {
+    "0": 1.1623,
+    "1": 1.1479,
+    "2": 1.1362,
+    "3": 1.125,
+    "4": 1.1156,
+    "5": 1.1095,
+    "6": 1.1066,
+    "7": 1.1064,
+    "8": 1.1094,
+    "9": 1.1156,
+    "10": 1.1248,
+    "11": 1.1348,
+    "12": 1.1467,
+    "13": 1.1616,
+    "14": 1.1789,
+    "15": 1.1954,
+    "16": 1.2129
+  },
+  "identified_transport_delay_s": 0.007,
+  "mass_scale_estimates": {
+    "from_mit_torque": 1.0627,
+    "from_meas_tau": 1.0579,
+    "from_cmd_tau": 1.0872,
+    "selected": 1.0627
+  },
+  "s3_params": {
+    "controller_mode": "mit_phase4",
+    "armature_7": [
+      0.12900641407744656,
+      0.12900641407744656,
+      0.09030448985421259,
+      0.08132028962342676,
+      0.04066014481171338,
+      0.030991706037103633,
+      0.021694194225972543
+    ],
+    "damping_7": [
+      0.1,
+      0.1,
+      0.08000000000000002,
+      0.1,
+      0.06,
+      0.1,
+      0.06999999999999999
+    ],
+    "frictionloss_7": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.39650835537203644,
+      0.23790501322322186
+    ],
+    "arm_mass_scale": 1.0626938686955956,
+    "scale_distal_gripper_mass": false,
+    "extra_gripper_mass_kg": 0.0,
+    "arm_transport_delay_s": 0.007,
+    "gripper_dynamics": {
+      "deadtime_s": 0.093,
+      "max_speed_mps": 0.162,
+      "stroke_m": 0.05,
+      "deadtime_dr_s": [
+        0.075,
+        0.13
+      ],
+      "speed_dr_mps": [
+        0.145,
+        0.185
+      ]
+    },
+    "gravity_ff_scale_7": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "vel_ff_scale": 1.0461225807253172,
+    "use_mcap_tau_ff": true,
+    "base_xy_yaw": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "table_z_m": null,
+    "table_friction": null,
+    "tank_xy_yaw": null,
+    "pad_solref": null,
+    "pad_friction": null,
+    "camera_extrinsics": null,
+    "head_cam_fovy": null,
+    "head_cam_pos_delta": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "head_cam_rpy_delta_deg": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "wrist_cam_fovy": null,
+    "disable_tank_collision": false,
+    "calib_station": null
+  },
+  "s3_tau_bias_14": [
+    1.7295,
+    0.679,
+    0.5725,
+    1.3496,
+    1.6545,
+    1.9543,
+    0.6715,
+    0.8557,
+    0.4975,
+    -0.3531,
+    0.6435,
+    -0.8837,
+    -1.9857,
+    0.2179
+  ],
+  "sysid_eval_table": {
+    "S_legacy_6214_no_delay": {
+      "cal_free_q_p50_rad": 0.01345,
+      "cal_free_q_p95_rad": 0.03435,
+      "cal_free_tau_p50_nm": 1.898,
+      "blind_free_q_p50_rad": 0.01373,
+      "blind_free_q_p95_rad": 0.03413,
+      "blind_free_tau_p50_nm": 1.936,
+      "blind_free_tau_p95_nm": 5.088
+    },
+    "S1_0980_uncalibrated_delay": {
+      "cal_free_q_p50_rad": 0.01591,
+      "cal_free_q_p95_rad": 0.04226,
+      "cal_free_tau_p50_nm": 2.548,
+      "blind_free_q_p50_rad": 0.01592,
+      "blind_free_q_p95_rad": 0.0382,
+      "blind_free_tau_p50_nm": 2.494,
+      "blind_free_tau_p95_nm": 29.88
+    },
+    "S3_0980_sysid_no_bias": {
+      "cal_free_q_p50_rad": 0.01427,
+      "cal_free_q_p95_rad": 0.03399,
+      "cal_free_tau_p50_nm": 1.991,
+      "blind_free_q_p50_rad": 0.01458,
+      "blind_free_q_p95_rad": 0.03378,
+      "blind_free_tau_p50_nm": 2.028,
+      "blind_free_tau_p95_nm": 5.053
+    },
+    "S3_0980_sysid_with_bias": {
+      "cal_free_q_p50_rad": 0.01184,
+      "cal_free_q_p95_rad": 0.035,
+      "cal_free_tau_p50_nm": 1.998,
+      "blind_free_q_p50_rad": 0.01227,
+      "blind_free_q_p95_rad": 0.03573,
+      "blind_free_tau_p50_nm": 2.035,
+      "blind_free_tau_p95_nm": 5.048
+    }
+  },
+  "camera_latencies_ms": {
+    "head_cam": {
+      "n_episodes": 40,
+      "p50_ms": 90.53,
+      "p95_ms": 98.64,
+      "range_p50_ms": [
+        44.3,
+        124.28
+      ]
+    },
+    "stereo_right": {
+      "n_episodes": 40,
+      "p50_ms": 83.21,
+      "p95_ms": 98.39,
+      "range_p50_ms": [
+        38.05,
+        115.37
+      ]
+    },
+    "L_wrist_cam": {
+      "n_episodes": 40,
+      "p50_ms": 17.49,
+      "p95_ms": 27.16,
+      "range_p50_ms": [
+        6.78,
+        26.04
+      ]
+    },
+    "R_wrist_cam": {
+      "n_episodes": 40,
+      "p50_ms": 13.64,
+      "p95_ms": 21.39,
+      "range_p50_ms": [
+        7.1,
+        27.01
+      ]
+    },
+    "waist_cam": {
+      "n_episodes": 40,
+      "p50_ms": 19.75,
+      "p95_ms": 33.02,
+      "range_p50_ms": [
+        16.35,
+        21.97
+      ]
+    }
+  },
+  "gripper_telemetry_summary": {
+    "L": {
+      "min_mm_p05": 2.58,
+      "max_mm_p95": 50.04,
+      "close_speed_p50_mmps": 215.8,
+      "open_speed_p50_mmps": 0.0,
+      "vel_msg_max_p50_mmps": 231.4,
+      "deadtime_identifiable": false
+    },
+    "R": {
+      "min_mm_p05": 1.02,
+      "max_mm_p95": 53.16,
+      "close_speed_p50_mmps": 218.4,
+      "open_speed_p50_mmps": 201.4,
+      "vel_msg_max_p50_mmps": 238.1,
+      "deadtime_identifiable": false
+    }
+  },
+  "workspace_table_z_estimate_m": {
+    "palm_min_z_p05_m": 0.8319,
+    "estimated_table_z_m": 0.8069,
+    "sim_95cm_table_z_m": 0.817
+  },
+  "unidentifiable_from_task_mcaps": [
+    "gripper_deadtime_ms (no /ecat/*_grip/cmd topic)",
+    "table_tank_friction_mu (no Probe 2 pure-slide segment)",
+    "silicone_pad_solref_and_mu (no Probe 3 vertical-press + bare-drag segment)",
+    "d405_wrist_intrinsics_and_submm_handeye (no ChArUco Probe 4 recording)"
+  ],
+  "visual_self_check": {
+    "n_episodes_inspected": 4,
+    "stereo_epipolar_audit_raw": [
+      {
+        "n_matches": 30,
+        "abs_dv_p50_px": 3.0,
+        "abs_dv_p90_px": 10.0,
+        "dv_median_px": 2.0,
+        "du_median_px": -94.0,
+        "du_p10_p90_px": [
+          -140.0,
+          -15.6
+        ],
+        "left_right_sign_consistent": true,
+        "episode": "001-ubt_1797673582163497247_0",
+        "raw_shape": [
+          1536,
+          1920,
+          3
+        ]
+      },
+      {
+        "n_matches": 32,
+        "abs_dv_p50_px": 4.0,
+        "abs_dv_p90_px": 14.0,
+        "dv_median_px": 2.0,
+        "du_median_px": -80.0,
+        "du_p10_p90_px": [
+          -135.2,
+          -16.0
+        ],
+        "left_right_sign_consistent": true,
+        "episode": "014-ubt_1797672327898092604_0",
+        "raw_shape": [
+          1536,
+          1920,
+          3
+        ]
+      }
+    ],
+    "stereo_epipolar_audit_undistorted": [
+      {
+        "n_matches": 39,
+        "abs_dv_p50_px": 2.0,
+        "abs_dv_p90_px": 8.4,
+        "dv_median_px": 0.0,
+        "du_median_px": -48.0,
+        "du_p10_p90_px": [
+          -137.6,
+          -11.2
+        ],
+        "left_right_sign_consistent": true,
+        "episode": "001-ubt_1797673582163497247_0"
+      },
+      {
+        "n_matches": 29,
+        "abs_dv_p50_px": 2.0,
+        "abs_dv_p90_px": 9.6,
+        "dv_median_px": 2.0,
+        "du_median_px": -92.0,
+        "du_p10_p90_px": [
+          -151.2,
+          -12.0
+        ],
+        "left_right_sign_consistent": true,
+        "episode": "014-ubt_1797672327898092604_0"
+      }
+    ],
+    "head_extrinsic_edge_corr": {
+      "A_xml_baked_90deg": 0.0236,
+      "B_xml_baked_74deg": -0.0078,
+      "C_yaml_opt_90deg": -0.0167,
+      "D_yaml_opt_74deg": 0.0363,
+      "E_yaml_direct_90deg": -0.0102
+    },
+    "best_head_candidate": "D_yaml_opt_74deg",
+    "photometry_gl_vs_real_0980": {
+      "head_cam": {
+        "real_mean_rgb": [
+          116.4,
+          117.0,
+          116.5
+        ],
+        "sim_mean_rgb": [
+          87.6,
+          92.3,
+          100.4
+        ],
+        "real_luma": 116.8,
+        "sim_luma": 91.8,
+        "real_over_sim_gain": 1.272
+      },
+      "L_wrist_cam": {
+        "real_mean_rgb": [
+          74.4,
+          77.6,
+          75.1
+        ],
+        "sim_mean_rgb": [
+          83.5,
+          87.7,
+          95.0
+        ],
+        "real_luma": 76.4,
+        "sim_luma": 87.3,
+        "real_over_sim_gain": 0.875
+      },
+      "R_wrist_cam": {
+        "real_mean_rgb": [
+          77.9,
+          85.1,
+          83.6
+        ],
+        "sim_mean_rgb": [
+          92.7,
+          97.2,
+          105.4
+        ],
+        "real_luma": 82.8,
+        "sim_luma": 96.8,
+        "real_over_sim_gain": 0.855
+      }
+    },
+    "photometry_filament_vs_real_0980": {
+      "head_cam": {
+        "real_mean_rgb": [
+          116.4,
+          117.0,
+          116.5
+        ],
+        "filament_mean_rgb": [
+          93.9,
+          97.2,
+          103.1
+        ],
+        "real_luma": 116.8,
+        "filament_luma": 96.9,
+        "real_over_filament_gain": 1.205
+      },
+      "L_wrist_cam": {
+        "real_mean_rgb": [
+          74.4,
+          77.6,
+          75.1
+        ],
+        "filament_mean_rgb": [
+          99.9,
+          103.0,
+          108.5
+        ],
+        "real_luma": 76.4,
+        "filament_luma": 102.7,
+        "real_over_filament_gain": 0.744
+      },
+      "R_wrist_cam": {
+        "real_mean_rgb": [
+          77.9,
+          85.1,
+          83.6
+        ],
+        "filament_mean_rgb": [
+          103.5,
+          106.8,
+          112.8
+        ],
+        "real_luma": 82.8,
+        "filament_luma": 106.5,
+        "real_over_filament_gain": 0.778
+      }
+    },
+    "artifacts": {
+      "head_arbitration_png": "/Users/leopoldfitz/.gemini/antigravity/brain/8ec67508-31e0-437e-b86c-dc79d6eaa7d4/visual_0980_head_arbitration.png",
+      "undistort_proof_png": "/Users/leopoldfitz/.gemini/antigravity/brain/8ec67508-31e0-437e-b86c-dc79d6eaa7d4/visual_0980_undistort_proof.png",
+      "wrist_overlay_png": "/Users/leopoldfitz/.gemini/antigravity/brain/8ec67508-31e0-437e-b86c-dc79d6eaa7d4/visual_0980_wrist_overlay.png"
+    }
+  }
+}

@@ -1188,12 +1188,19 @@ def test_real_sensor_ft_sign_rotation_and_tape_recording() -> None:
 
 def test_station_isolated_calibration_packs_and_head_cam_fov() -> None:
     """Verify FRONT_77CM/LATEST_MOBILE keep 6214 ~80.08 deg FOV while FRONT_95CM keeps 0980 ~90.06 deg."""
-    from feibian.tank_deflash.batch_datagen.config import load_calibration_bundle
+    from feibian.tank_deflash.batch_datagen.config import (
+        load_calibration_bundle,
+        load_vla_contract_config,
+    )
 
     b_77 = load_calibration_bundle(station=StationKind.FRONT_77CM)
     b_95 = load_calibration_bundle(station=StationKind.FRONT_95CM)
     assert b_77["calib_pack"] == "6214_77cm"
     assert b_95["calib_pack"] == "0980_95cm_c2b"
+    assert b_77["ft_gravity"]["source_mcap"] == "probe1_ft_static.mcap"
+    assert b_95["ft_gravity"]["station"] == "0980_95cm_c2b"
+    vla_95 = load_vla_contract_config(station=StationKind.FRONT_95CM)
+    assert vla_95.camera_latency_ms["head_cam"] == pytest.approx(90.53, abs=0.5)
     assert "stereo_params_6214" not in b_77
     assert "stereo_params_6214" not in b_95
     assert b_77["real2sim"]["head_cam_opt"]["fovy"] == pytest.approx(80.08, abs=0.05)

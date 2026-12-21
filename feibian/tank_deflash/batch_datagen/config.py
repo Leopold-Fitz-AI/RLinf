@@ -562,6 +562,7 @@ def load_calibration_bundle(
     )
     use_0980_pack = station_kind == StationKind.FRONT_95CM
     stereo_fname = "stereo_params_0980.json" if use_0980_pack else "stereo_params.json"
+    ft_fname = "ft_gravity_0980.json" if use_0980_pack else "ft_gravity_6214.json"
     calib_pack = "0980_95cm_c2b" if use_0980_pack else "6214_77cm"
 
     bundle: dict[str, Any] = {
@@ -569,13 +570,21 @@ def load_calibration_bundle(
         "station": station_kind.value,
         "calib_pack": calib_pack,
     }
-    for key, fname in (
+    files_to_load: list[tuple[str, str]] = [
         ("real2sim", "real2sim_6214_calibrated.json"),
-        ("ft_gravity", "ft_gravity_6214.json"),
+        ("ft_gravity", ft_fname),
         ("wrist_intrinsics", "wrist_intrinsics_6214.json"),
         ("stereo_params", stereo_fname),
         ("factory_priors", "line2_factory_priors.json"),
-    ):
+    ]
+    if use_0980_pack:
+        files_to_load.extend(
+            [
+                ("real2sim_0980", "real2sim_0980_calibrated.json"),
+                ("round2_0980_priors", "round2_0980_priors.json"),
+            ]
+        )
+    for key, fname in files_to_load:
         fpath = cdir / fname
         if fpath.exists():
             with open(fpath, "r", encoding="utf-8") as f:
@@ -592,7 +601,7 @@ def load_calibration_bundle(
         vla = dict(r2s.get("vla_contract") or {})
         if use_0980_pack:
             hopt["stereo_calib_source"] = (
-                "stereo_params_0980.json + stereo_transform_0980.yaml"
+                "stereo_params_0980.json (baked 95cm head_cam verified on round2 0980)"
             )
             hopt["native_wh"] = [1920, 1536]
             hopt["fovy"] = 90.06
@@ -652,6 +661,13 @@ def load_vla_contract_config(
         if isinstance(img_sz, (list, tuple)) and len(img_sz) == 2
         else base.image_size
     )
+    cam_lat = dict(base.camera_latency_ms)
+    if bundle.get("calib_pack") == "0980_95cm_c2b":
+        lat_0980 = (bundle.get("real2sim_0980") or {}).get("camera_latencies_ms") or {}
+        for cam_key in ("head_cam", "L_wrist_cam", "R_wrist_cam"):
+            entry = lat_0980.get(cam_key)
+            if isinstance(entry, dict) and "p50_ms" in entry:
+                cam_lat[cam_key] = float(entry["p50_ms"])
     return VlaContractConfig(
         contract_version=base.contract_version,
         policy_hz=float(vla.get("control_hz", base.policy_hz)),
@@ -673,7 +689,7 @@ def load_vla_contract_config(
         ),
         cameras=tuple(vla.get("cameras", base.cameras)),
         openpi_camera_map=dict(base.openpi_camera_map),
-        camera_latency_ms=dict(base.camera_latency_ms),
+        camera_latency_ms=cam_lat,
         camera_latency_jitter_ms=dict(base.camera_latency_jitter_ms),
         ft_canonical_frame=base.ft_canonical_frame,
         ft_gravity_compensated=base.ft_gravity_compensated,

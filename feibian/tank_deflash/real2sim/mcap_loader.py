@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
 import struct
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -51,6 +54,11 @@ CAM_TOPICS: dict[str, str] = {
     "head_cam": "/robot/topic/rdap/stereo_left_h264",
     "L_wrist_cam": "/robot/topic/rdap/wrist_left_color_h264",
     "R_wrist_cam": "/robot/topic/rdap/wrist_right_color_h264",
+}
+
+EXTRA_CAM_TOPICS: dict[str, str] = {
+    "stereo_right": "/robot/topic/rdap/stereo_right_h264",
+    "waist_cam": "/robot/topic/rdap/waist_color_h264",
 }
 
 DEFAULT_STEREO_CALIB_PATH = (
@@ -639,6 +647,71 @@ class RealEpisode:
     cam_t: dict[str, np.ndarray]  # "head_cam"/"L_wrist_cam"/"R_wrist_cam" -> (Nv,)
     cam_log_t: dict[str, np.ndarray]  # log_time - t0
     cam_h264: dict[str, list[bytes]] | None = None
+    grip_state_vel: dict[str, np.ndarray] | None = None
+    grip_state_cur: dict[str, np.ndarray] | None = None
+
+
+def _read_mcap_str(buf: bytes | memoryview, p: int) -> tuple[str, int]:
+    (n,) = struct.unpack_from("<I", buf, p)
+    return bytes(buf[p + 4 : p + 4 + n]).decode("utf-8", "replace"), p + 4 + n
+
+
+def _iter_uncompressed_mcap_messages(
+    raw: bytes | memoryview,
+) -> Iterator[tuple[str, int, memoryview]]:
+    """Pure-Python reader for uncompressed MCAP files (fallback when ``mcap`` is absent)."""
+    mv = memoryview(raw)
+    if len(mv) < 16 or bytes(mv[:8]) != b"\x89MCAP0\r\n":
+        raise ValueError("Invalid MCAP magic header")
+    channels: dict[int, str] = {}
+    p = 8
+    end = len(mv) - 8
+    while p + 9 <= end:
+        op, rlen = struct.unpack_from("<BQ", mv, p)
+        body = mv[p + 9 : p + 9 + rlen]
+        p += 9 + rlen
+        if op == 0x0F:  # DataEnd
+            break
+        if op == 0x04:  # Channel
+            cid, _ = struct.unpack_from("<HH", body, 0)
+            topic, _ = _read_mcap_str(body, 4)
+            channels[cid] = topic
+        elif op == 0x06:  # Chunk
+            comp, q = _read_mcap_str(body, 28)
+            if comp:
+                raise RuntimeError(
+                    f"Compressed MCAP chunk ({comp!r}) requires the 'mcap' package"
+                )
+            (rec_len,) = struct.unpack_from("<Q", body, q)
+            q += 8
+            cend = q + rec_len
+            while q + 9 <= cend:
+                cop, clen = struct.unpack_from("<BQ", body, q)
+                cbody = body[q + 9 : q + 9 + clen]
+                q += 9 + clen
+                if cop == 0x04:
+                    cid, _ = struct.unpack_from("<HH", cbody, 0)
+                    topic, _ = _read_mcap_str(cbody, 4)
+                    channels[cid] = topic
+                elif cop == 0x05:  # Message
+                    cid, _, log_time, _ = struct.unpack_from("<HIQQ", cbody, 0)
+                    topic = channels.get(cid, "")
+                    yield topic, log_time, cbody[22:]
+
+
+def _iter_mcap_stream(
+    stream: io.BufferedIOBase | io.RawIOBase | io.BytesIO,
+) -> Iterator[tuple[str, int, memoryview]]:
+    """Iterate ``(topic, log_time_ns, payload_mv)`` using ``mcap`` or pure-Python fallback."""
+    try:
+        from mcap.reader import make_reader
+
+        reader = make_reader(stream)
+        for _, channel, message in reader.iter_messages():
+            yield channel.topic, int(message.log_time), memoryview(message.data)
+    except ImportError:
+        raw = stream.read()
+        yield from _iter_uncompressed_mcap_messages(raw)
 
 
 def load_real_episode(
@@ -646,8 +719,10 @@ def load_real_episode(
     load_video_bytes: bool = False,
     *,
     expected_mit_gains: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+    zip_member: str | None = None,
+    extra_cam_topics: bool = False,
 ) -> RealEpisode:
-    """Load one 6214 MCAP episode cleanly with zero ROS 2 dependencies."""
+    """Load one MCAP episode (from file or ``.zip`` member) with zero ROS 2 dependencies."""
     p = Path(path)
     st_t, st_q, st_dq, st_tau = [], [], [], []
     cm_t, cm_q, cm_dq, cm_tau = [], [], [], []
@@ -656,25 +731,25 @@ def load_real_episode(
     got_gains = False
 
     ft_t_l, ft_w_l, ft_t_r, ft_w_r = [], [], [], []
-    gs_t_l, gs_p_l, gs_t_r, gs_p_r = [], [], [], []
+    gs_t_l, gs_p_l, gs_v_l, gs_c_l = [], [], [], []
+    gs_t_r, gs_p_r, gs_v_r, gs_c_r = [], [], [], []
     gc_t_l, gc_p_l, gc_t_r, gc_p_r = [], [], [], []
-    cam_t: dict[str, list[float]] = {k: [] for k in CAM_TOPICS}
-    cam_lt: dict[str, list[float]] = {k: [] for k in CAM_TOPICS}
+    active_cam_topics = dict(CAM_TOPICS)
+    if extra_cam_topics:
+        active_cam_topics.update(EXTRA_CAM_TOPICS)
+    cam_t: dict[str, list[float]] = {k: [] for k in active_cam_topics}
+    cam_lt: dict[str, list[float]] = {k: [] for k in active_cam_topics}
     cam_bytes: dict[str, list[bytes]] | None = (
-        {k: [] for k in CAM_TOPICS} if load_video_bytes else None
+        {k: [] for k in active_cam_topics} if load_video_bytes else None
     )
 
-    topic_to_cam = {v: k for k, v in CAM_TOPICS.items()}
+    topic_to_cam = {v: k for k, v in active_cam_topics.items()}
     arm_id_to_col = {jid: i for i, jid in enumerate(ARM_IDS)}
 
-    from mcap.reader import make_reader
-
-    with open(p, "rb") as f:
-        reader = make_reader(f)
-        for _, channel, message in reader.iter_messages():
-            t = channel.topic
-            pl = memoryview(message.data)
-            lt = message.log_time * 1e-9
+    def _consume(msg_iter: Iterator[tuple[str, int, memoryview]]) -> None:
+        nonlocal got_gains
+        for t, log_time_ns, pl in msg_iter:
+            lt = log_time_ns * 1e-9
 
             if t == "/robot/topic/rdap/mc/whole_body/state":
                 ht, items = decode_joints_state(pl)
@@ -737,14 +812,18 @@ def load_real_episode(
                 ft_w_r.append(w)
 
             elif t == "/ecat/left_grip/state":
-                ht, pos, _, _, _ = decode_grip_status(pl)
+                ht, pos, vel, cur, _ = decode_grip_status(pl)
                 gs_t_l.append(ht)
                 gs_p_l.append(pos)
+                gs_v_l.append(vel)
+                gs_c_l.append(cur)
 
             elif t == "/ecat/right_grip/state":
-                ht, pos, _, _, _ = decode_grip_status(pl)
+                ht, pos, vel, cur, _ = decode_grip_status(pl)
                 gs_t_r.append(ht)
                 gs_p_r.append(pos)
+                gs_v_r.append(vel)
+                gs_c_r.append(cur)
 
             elif t == "/ecat/left_grip/cmd":
                 ht, pos, _, _ = decode_grip_cmd(pl)
@@ -764,10 +843,20 @@ def load_real_episode(
                 if cam_bytes is not None:
                     cam_bytes[cname].append(vb)
 
+    if zip_member is not None:
+        with zipfile.ZipFile(p, "r") as zf:
+            with zf.open(zip_member, "r") as zstream:
+                _consume(_iter_mcap_stream(zstream))
+        ep_name = Path(zip_member).stem
+    else:
+        with open(p, "rb") as f:
+            _consume(_iter_mcap_stream(f))
+        ep_name = p.stem
+
     t0 = float(st_t[0])
     dur = float(st_t[-1] - t0)
     return RealEpisode(
-        name=p.stem,
+        name=ep_name,
         path=p,
         t0=t0,
         duration_s=dur,
@@ -808,4 +897,12 @@ def load_real_episode(
         cam_t={k: np.asarray(v, dtype=np.float64) - t0 for k, v in cam_t.items()},
         cam_log_t={k: np.asarray(v, dtype=np.float64) - t0 for k, v in cam_lt.items()},
         cam_h264=cam_bytes,
+        grip_state_vel={
+            "L": np.asarray(gs_v_l, dtype=np.float64),
+            "R": np.asarray(gs_v_r, dtype=np.float64),
+        },
+        grip_state_cur={
+            "L": np.asarray(gs_c_l, dtype=np.float64),
+            "R": np.asarray(gs_c_r, dtype=np.float64),
+        },
     )

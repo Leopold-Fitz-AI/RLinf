@@ -40,6 +40,7 @@ from feibian.tank_deflash.real2sim.replay_align import (
     DEFAULT_OUT_DIR,
     replay_episode_open_loop,
 )
+from feibian.tank_deflash.real2sim.vla_contract import compensate_real_ft_gravity
 
 FLEXCOMP_TOTAL_MASS_KG = 2.900
 SYSID_ARMATURE_BOUNDS: tuple[tuple[float, float], ...] = (
@@ -123,6 +124,9 @@ def unpack_sysid_vector(
     x: np.ndarray,
     arm_mass_scale: float,
     tau_bias_14: np.ndarray,
+    *,
+    arm_transport_delay_s: float = 0.006,
+    robot_only: bool = True,
 ) -> tuple[SysIdParams, np.ndarray]:
     """Map 11-D SysID vector ``(fl3, dp3, ar3, vel_ff_scale, tau_bias_scale)`` into SysIdParams."""
     fl_sh, fl_el, fl_wr = np.clip(x[0:3], 0.0, 8.0)
@@ -146,9 +150,10 @@ def unpack_sysid_vector(
             fl_wr * 0.6,
         ),
         arm_mass_scale=arm_mass_scale,
+        arm_transport_delay_s=float(arm_transport_delay_s),
         vel_ff_scale=vel_ff_scale,
         use_mcap_tau_ff=True,
-        robot_only=True,
+        robot_only=robot_only,
     )
     return p, tb_sc * tau_bias_14
 
@@ -176,6 +181,9 @@ def replay_mit_with_bias(
     kd_scale_7: np.ndarray | None = None,
     free_thresh_n: float = 8.0,
     stride: int = 1,
+    *,
+    ft_calib: dict[str, Any] | None = None,
+    ft_robot_xml: Path | None = None,
 ) -> dict[str, Any]:
     """Fast 500 Hz open-loop replay with per-joint residual bias & dynamics for SysID."""
     model, data = b.model, b.data
@@ -206,11 +214,30 @@ def replay_mit_with_bias(
     eval_tau_real = ep.state_tau[::stride][:, list(ARM_IDS)]
     n_eval = len(eval_t)
 
-    # Free-space mask from real F/T
+    # Free-space mask from real F/T (pose-dependent gravity compensated when ft_calib is given)
+    eval_q_full = ep.state_q[::stride]
     r_net_sides = {}
     for side in ("L", "R"):
         rt = ep.ft_t[side]
-        rw = ep.ft_wrench[side][:, :3]
+        rw6 = ep.ft_wrench[side]
+        if ft_calib is not None and len(rt) >= 5:
+            rw6_i = np.column_stack(
+                [np.interp(eval_t, rt, rw6[:, k]) for k in range(6)]
+            )
+            ft_net_6, did_comp = compensate_real_ft_gravity(
+                eval_t,
+                eval_q_full,
+                rw6_i,
+                side,
+                ft_calib,
+                tare_window_s=0.5,
+                apply_residual_tare=False,
+                robot_xml=ft_robot_xml,
+            )
+            if did_comp:
+                r_net_sides[side] = np.linalg.norm(ft_net_6[:, :3], axis=1)
+                continue
+        rw = rw6[:, :3]
         rwi = np.column_stack([np.interp(eval_t, rt, rw[:, k]) for k in range(3)])
         tm = (eval_t - eval_t[0]) <= 0.5
         if np.sum(tm) < 4:
@@ -245,11 +272,21 @@ def replay_mit_with_bias(
     arm_qadr = b.arm_qadr
     arm_vadr = b.arm_vadr
     arm_act = b.arm_act_id
+    cmd_delay_s = max(0.0, float(getattr(params, "arm_transport_delay_s", 0.0)))
+    grip_src_t = {
+        s: ep.grip_cmd_t[s] if len(ep.grip_cmd_t[s]) > 0 else ep.grip_state_t[s]
+        for s in ("L", "R")
+    }
+    grip_src_p = {
+        s: ep.grip_cmd_pos[s] if len(ep.grip_cmd_t[s]) > 0 else ep.grip_state_pos[s]
+        for s in ("L", "R")
+    }
 
     for i_ev in range(n_eval):
         target_t = float(eval_t[i_ev])
         while t_sim + 0.5 * dt < target_t:
-            while cmd_idx + 1 < n_cmd and ep.cmd_t[cmd_idx + 1] <= t_sim:
+            t_cmd = t_sim - cmd_delay_s
+            while cmd_idx + 1 < n_cmd and ep.cmd_t[cmd_idx + 1] <= t_cmd:
                 cmd_idx += 1
             # Replay non-arm joints (lifter, waist, head) smoothly instead of freezing at t=0
             if non_arm_items and n_st > 0:
@@ -271,11 +308,11 @@ def replay_mit_with_bias(
                     q_st_now = ep.state_q[st_idx]
                 for jid, aid in non_arm_items:
                     data.ctrl[aid] = float(q_st_now[jid])
-            # Replay gripper commands instead of freezing fingers at t=0
+            # Replay gripper commands (falling back to recorded gripper state if cmd topic absent)
             for side in ("L", "R"):
-                gct = ep.grip_cmd_t[side]
+                gct = grip_src_t[side]
                 while gc_idx[side] < len(gct) and gct[gc_idx[side]] <= t_sim:
-                    grip_target[side] = float(ep.grip_cmd_pos[side][gc_idx[side]])
+                    grip_target[side] = float(grip_src_p[side][gc_idx[side]])
                     gc_idx[side] += 1
                 qf = map_real_grip_to_finger_q(
                     grip_target[side], b.finger_open, b.finger_closed
