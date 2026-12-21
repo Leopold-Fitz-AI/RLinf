@@ -111,9 +111,10 @@ def _build_batch_config(args: argparse.Namespace) -> BatchGenConfig:
     )
     calib_dir = Path(getattr(args, "calib_dir", DEFAULT_CALIB_DIR))
     skills = _parse_skills(getattr(args, "skills", DEFAULT_PRODUCTION_SKILLS))
+    station = StationKind(args.station)
     return BatchGenConfig(
         out_dir=Path(args.out_dir),
-        station=StationKind(args.station),
+        station=station,
         skills=skills,
         control_mode=ControlMode(args.control_mode),
         num_episodes=int(getattr(args, "num_episodes", 32)),
@@ -128,7 +129,7 @@ def _build_batch_config(args: argparse.Namespace) -> BatchGenConfig:
         if getattr(args, "assets_root", None)
         else None,
         visual_dr=visual_dr,
-        vla_contract=load_vla_contract_config(calib_dir),
+        vla_contract=load_vla_contract_config(calib_dir, station=station),
         val_fraction=float(getattr(args, "val_fraction", 0.15)),
         openpi_compat=not bool(getattr(args, "full_state56", False)),
         verify_replay_fraction=float(getattr(args, "verify_replay_fraction", 0.25)),
@@ -258,8 +259,13 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     from .orchestrator import run_full_batch
 
     cfg = _build_batch_config(args)
-    report = run_full_batch(cfg)
-    if args.verify_export:
+    report = run_full_batch(
+        cfg,
+        block_export_on_replay_fail=bool(
+            getattr(args, "block_export_on_replay_fail", True)
+        ),
+    )
+    if args.verify_export and not report.get("stage2", {}).get("skipped", False):
         report["export_verification"] = verify_lerobot_v21_export(
             cfg.out_dir / "lerobot_v21"
         )
@@ -549,6 +555,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.25,
         help="Fraction of Pass-1 tapes audited with dual-arm open-loop physics replay.",
+    )
+    p_gen.add_argument(
+        "--no-block-on-replay-fail",
+        dest="block_export_on_replay_fail",
+        action="store_false",
+        default=True,
+        help="Continue Stage-2 export even if open-loop replay audit detects failures.",
     )
     p_gen.set_defaults(func=_cmd_generate)
 

@@ -1158,6 +1158,12 @@ class StationSafetyConfig:
     max_shoulder_torque_nm: float = 50.0  # j0, j1 MJCF/hardware limit (50 Nm)
     max_elbow_torque_nm: float = 45.0  # j2, j3 MJCF/hardware limit (45 Nm)
     max_wrist_torque_nm: float = 18.0
+    max_wrist_torque_hard_nm: float = (
+        20.5  # Immediate hard fault above 20 Nm hardware cap
+    )
+    wrist_torque_debounce_s: float = (
+        0.16  # 4 ticks @ 25 Hz; filters single-tick CLIP_POP spikes
+    )
     max_joint_step_live_rad: float = 0.12  # 3.0 rad/s @ 25 Hz
     max_joint_step_hover_rad: float = 0.04  # 1.0 rad/s @ 25 Hz conservative hover gate
     lowpass_alpha: float = (
@@ -1232,12 +1238,14 @@ class HardwareSafetyGuard:
         if ft_gravity_json is not None and ft_gravity_json.is_file():
             self.ft_calib = json.loads(ft_gravity_json.read_text(encoding="utf-8"))
         self._stall_impulse = {"L": 0.0, "R": 0.0}
+        self._wrist_over_s = 0.0
         self._timeout_streak = 0
         self._tripped = False
         self._trip_reason = ""
 
     def reset(self) -> None:
         self._stall_impulse = {"L": 0.0, "R": 0.0}
+        self._wrist_over_s = 0.0
         self._timeout_streak = 0
         self._tripped = False
         self._trip_reason = ""
@@ -1358,10 +1366,19 @@ class HardwareSafetyGuard:
             return _trip(
                 f"E_ELBOW_TORQUE_LIMIT({elbow_tau:.2f}Nm>{self.cfg.max_elbow_torque_nm:.1f}Nm)"
             )
-        if wrist_tau > self.cfg.max_wrist_torque_nm:
+        if wrist_tau > self.cfg.max_wrist_torque_hard_nm:
             return _trip(
-                f"E_WRIST_TORQUE({wrist_tau:.2f}Nm>{self.cfg.max_wrist_torque_nm:.1f}Nm)"
+                f"E_WRIST_TORQUE_HARD({wrist_tau:.2f}Nm>{self.cfg.max_wrist_torque_hard_nm:.1f}Nm)"
             )
+        if wrist_tau > self.cfg.max_wrist_torque_nm:
+            self._wrist_over_s += dt_eff
+            if self._wrist_over_s >= float(self.cfg.wrist_torque_debounce_s):
+                return _trip(
+                    f"E_WRIST_TORQUE({wrist_tau:.2f}Nm>{self.cfg.max_wrist_torque_nm:.1f}Nm"
+                    f" for {self._wrist_over_s:.2f}s)"
+                )
+        else:
+            self._wrist_over_s = 0.0
 
         if (
             timed_out

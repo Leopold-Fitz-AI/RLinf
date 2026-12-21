@@ -139,7 +139,8 @@ def _sample_approach_offset(
     """Sample a structured approach-offset perturbation (m) that reliably exercises recovery."""
     dx = _lerp(ux, -0.015, 0.015)
     dy = _lerp(uy, -0.015, 0.015)
-    dz = _lerp(uz, -0.008, 0.014)
+    # Keep Z offset non-negative so low-table recovery passes do not force tabletop strikes.
+    dz = _lerp(uz, 0.0, 0.014)
     norm = math.sqrt(dx * dx + dy * dy + dz * dz)
     min_norm = 0.006
     if norm < min_norm:

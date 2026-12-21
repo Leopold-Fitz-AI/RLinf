@@ -1624,3 +1624,181 @@ def test_phase2_0980_dynamics_cutover_and_metal_jaw_solref() -> None:
     for gname in silicone_names:
         gid = mujoco.mj_name2id(b95.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
         assert b95.model.geom_solref[gid, 0] == pytest.approx(0.018, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 16. Track A: OpenPI SFT YAMLs, CLI station crop isolation & 0980 closed-loop eval
+# ---------------------------------------------------------------------------
+def test_openpi_sft_yaml_configs_and_cli_station_propagation(tmp_path: Path) -> None:
+    import yaml
+
+    from feibian.tank_deflash.batch_datagen import cli
+
+    for fname, expected_cfg in (
+        ("cruzr6214_deflash_sft_openpi_pi05.yaml", "pi05_cruzr6214_deflash"),
+        ("cruzr0980_deflash_sft_openpi_pi05.yaml", "pi05_cruzr0980_deflash"),
+    ):
+        ypath = REPO_ROOT / "examples" / "sft" / "config" / fname
+        assert ypath.is_file(), f"Missing SFT config: {ypath}"
+        data = yaml.safe_load(ypath.read_text(encoding="utf-8"))
+        searchpath = data.get("hydra", {}).get("searchpath", [])
+        assert any("examples/embodiment/config" in str(p) for p in searchpath), (
+            f"{fname} missing embodiment config hydra.searchpath"
+        )
+        m = data["actor"]["model"]
+        assert m["num_action_chunks"] == 25
+        assert m["action_dim"] == 16
+        assert m["add_value_head"] is False
+        op = m["openpi"]
+        assert op["task"] == "sft"
+        assert op["config_name"] == expected_cfg
+        assert op["num_images_in_input"] == 3
+        assert op["action_horizon"] == 25
+        assert op["discrete_state_input"] is True
+
+    parser = cli.build_parser()
+    args_95 = parser.parse_args(
+        [
+            "generate",
+            "--out-dir",
+            str(tmp_path / "o95"),
+            "--station",
+            "lpg300_95cm_front",
+        ]
+    )
+    cfg_95 = cli._build_batch_config(args_95)
+    assert cfg_95.vla_contract.stereo_top_crop_frac == pytest.approx(0.15, abs=1e-4)
+    assert cfg_95.vla_contract.stereo_bottom_crop_frac == pytest.approx(0.10, abs=1e-4)
+    assert cfg_95.vla_contract.stereo_side_crop_frac == pytest.approx(0.0, abs=1e-4)
+
+    args_77 = parser.parse_args(
+        [
+            "generate",
+            "--out-dir",
+            str(tmp_path / "o77"),
+            "--station",
+            "lpg300_77cm_front",
+        ]
+    )
+    cfg_77 = cli._build_batch_config(args_77)
+    assert cfg_77.vla_contract.stereo_top_crop_frac == pytest.approx(0.28, abs=1e-4)
+    assert cfg_77.vla_contract.stereo_bottom_crop_frac == pytest.approx(0.0, abs=1e-4)
+    assert cfg_77.vla_contract.stereo_side_crop_frac == pytest.approx(0.298, abs=1e-4)
+
+
+def test_eval_policy_closed_loop_0980_station_21_contract_smoke(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import socket
+    import threading
+
+    import websockets
+
+    from feibian.tank_deflash.real2sim.eval_policy_closed_loop import (
+        evaluate_policy_closed_loop,
+    )
+    from feibian.tank_deflash.real2sim.policy_server import (
+        CONTRACT_VERSION_21,
+        CruzrPolicyServer,
+        DummyEchoPolicy,
+        ServerContractSpec,
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    server = CruzrPolicyServer(
+        DummyEchoPolicy(chunk_len=25, mode="hold"),
+        spec=ServerContractSpec.for_contract(CONTRACT_VERSION_21),
+    )
+    ready = threading.Event()
+    stop_box: dict[str, Any] = {}
+
+    def _run_srv() -> None:
+        async def _main() -> None:
+            async with websockets.serve(server.ws_handler, "127.0.0.1", port):
+                stop_ev = asyncio.Event()
+                stop_box["loop"] = asyncio.get_running_loop()
+                stop_box["stop"] = stop_ev
+                ready.set()
+                await stop_ev.wait()
+
+        asyncio.run(_main())
+
+    th = threading.Thread(target=_run_srv, daemon=True)
+    th.start()
+    assert ready.wait(timeout=5.0)
+    try:
+        summary = evaluate_policy_closed_loop(
+            server_url=f"ws://127.0.0.1:{port}",
+            out_dir=tmp_path / "eval_0980",
+            suites=["id"],
+            episodes_per_suite=1,
+            max_steps=3,
+            replan_interval=5,
+            render_backend="filament",
+            station="lpg300_95cm_front",
+            skill="peel_long_fixed",
+            contract_version=CONTRACT_VERSION_21,
+        )
+        assert summary["station"] == "lpg300_95cm_front"
+        assert summary["skill"] == "peel_long_fixed"
+        assert summary["contract_version"] == CONTRACT_VERSION_21
+        assert summary["state_dim"] == 28
+        assert summary["cameras"] == ["cam_high", "wrist_left", "wrist_right"]
+        assert len(summary["episodes"]) == 1
+        ep = summary["episodes"][0]
+        assert ep["steps_executed"] == 3
+        assert ep["safety_clean"] is True
+        assert (tmp_path / "eval_0980" / "eval.json").is_file()
+    finally:
+        if "loop" in stop_box and "stop" in stop_box:
+            stop_box["loop"].call_soon_threadsafe(stop_box["stop"].set)
+        th.join(timeout=3.0)
+
+
+def test_wrist_torque_duration_debounce_and_hard_limit() -> None:
+    guard = deploy.HardwareSafetyGuard(mode="live")
+    prev_cmd = np.zeros(deploy.EXPECTED_ACTION_DIM, dtype=np.float32)
+    raw_act = np.zeros(deploy.EXPECTED_ACTION_DIM, dtype=np.float32)
+
+    st_spike = np.zeros(deploy.EXPECTED_STATE_DIM, dtype=np.float32)
+    st_spike[32] = (
+        19.6  # Brief CLIP_POP spike between 18.0 Nm soft and 20.5 Nm hard cap
+    )
+    st_ok = np.zeros(deploy.EXPECTED_STATE_DIM, dtype=np.float32)
+    st_ok[32] = 8.0
+
+    # 3 brief ticks (0.12 s < 0.16 s debounce) must NOT trip, and dropping back resets timer
+    for _ in range(3):
+        r = guard.check_and_filter(
+            state_56=st_spike, raw_action_16=raw_act, prev_cmd_16=prev_cmd, dt_s=0.04
+        )
+        assert r.safe is True
+    r_ok = guard.check_and_filter(
+        state_56=st_ok, raw_action_16=raw_act, prev_cmd_16=prev_cmd, dt_s=0.04
+    )
+    assert r_ok.safe is True
+
+    # 4 consecutive ticks (0.16 s >= debounce) MUST trip E_WRIST_TORQUE
+    for i in range(4):
+        r = guard.check_and_filter(
+            state_56=st_spike, raw_action_16=raw_act, prev_cmd_16=prev_cmd, dt_s=0.04
+        )
+        if i < 3:
+            assert r.safe is True
+        else:
+            assert r.safe is False
+            assert r.reason.startswith("E_WRIST_TORQUE(")
+
+    # Hard cap (> 20.5 Nm) trips immediately on tick 1
+    guard.reset()
+    st_hard = np.zeros(deploy.EXPECTED_STATE_DIM, dtype=np.float32)
+    st_hard[39] = 21.0
+    r_hard = guard.check_and_filter(
+        state_56=st_hard, raw_action_16=raw_act, prev_cmd_16=prev_cmd, dt_s=0.04
+    )
+    assert r_hard.safe is False
+    assert r_hard.reason.startswith("E_WRIST_TORQUE_HARD(")

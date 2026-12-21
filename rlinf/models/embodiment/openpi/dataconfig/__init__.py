@@ -711,7 +711,7 @@ def _override_with_data_kwargs(config: TrainConfig, data_kwargs) -> TrainConfig:
     config = dataclasses.replace(config, data=data_config)
     if norm_stats_path is not None:
         norm_dir = pathlib.Path(norm_stats_path).expanduser()
-        if norm_dir.is_file():
+        if norm_dir.is_file() or norm_dir.suffix == ".json":
             norm_dir = norm_dir.parent
         new_data = dataclasses.replace(
             config.data,

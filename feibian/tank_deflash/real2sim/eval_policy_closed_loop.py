@@ -492,6 +492,268 @@ def run_single_closed_loop_episode(
     }
 
 
+def _extract_env_state_56(
+    env: Any,
+) -> tuple[np.ndarray, float, float]:
+    """Extract canonical 56-D state (with real_sensor_env_on_tool gravity-free F/T) from CalibratedDeflashEnv."""
+    q_l = np.asarray(env.get_arm_qpos("L"), dtype=np.float64)
+    q_r = np.asarray(env.get_arm_qpos("R"), dtype=np.float64)
+    dq_l = np.array(
+        [env.data.qvel[a] for a in env.task.arm_dofadr["L"]], dtype=np.float64
+    )
+    dq_r = np.array(
+        [env.data.qvel[a] for a in env.task.arm_dofadr["R"]], dtype=np.float64
+    )
+    tau_14 = np.asarray(env.read_arm_torques(), dtype=np.float64).reshape(14)
+    grip_2 = np.asarray(env.read_gripper_open_frac(), dtype=np.float64).reshape(2)
+    ft_l = np.asarray(env.read_real_sensor_ft_wrench("L"), dtype=np.float64).reshape(6)
+    ft_r = np.asarray(env.read_real_sensor_ft_wrench("R"), dtype=np.float64).reshape(6)
+    state_56 = np.concatenate(
+        [q_l, q_r, dq_l, dq_r, tau_14, grip_2, ft_l, ft_r], axis=0
+    ).astype(np.float32)
+    ft_max_n = float(max(np.linalg.norm(ft_l[:3]), np.linalg.norm(ft_r[:3])))
+    wrist_tau_max = float(
+        max(np.max(np.abs(tau_14[4:7])), np.max(np.abs(tau_14[11:14])))
+    )
+    return state_56, ft_max_n, wrist_tau_max
+
+
+def run_station_closed_loop_episode(
+    *,
+    env: Any,
+    renderer: Any,
+    visual_dr: Any,
+    vla_cfg: Any,
+    client: MsgPackPolicyClient,
+    spec: VlaContractSpec,
+    skill: str,
+    suite_name: str,
+    seed: int,
+    rich_dr: bool,
+    pose_ood: bool,
+    thermal_state: str,
+    max_steps: int,
+    replan_interval: int,
+    task_prompt: str,
+    contract_profile: ContractProfile,
+    use_vel_ff: bool = True,
+) -> dict[str, Any]:
+    """Run one 25 Hz closed-loop episode on CalibratedDeflashEnv (0980 95cm or 6214 77cm).
+
+    Uses the exact same station dynamics, metal jaw solref, camera crops, calibrated
+    Filament PBR lighting, CoherentVisualDR, and CausalCameraDelayBuffer as batch_datagen.
+    """
+    from feibian.tank_deflash.batch_datagen.config import (
+        BatchGenConfig,
+        SkillKind,
+        SkillPhase,
+    )
+    from feibian.tank_deflash.batch_datagen.render_export import (
+        CausalCameraDelayBuffer,
+    )
+    from feibian.tank_deflash.batch_datagen.sampler import FeasibleStratifiedSampler
+
+    t0 = time.perf_counter()
+    skill_kind = SkillKind(skill)
+    sampler_cfg = BatchGenConfig(
+        out_dir=Path("."),
+        station=env.station_spec.kind,
+        skills=(skill_kind,),
+        control_mode=env.control_mode,
+        num_episodes=1,
+        base_seed=int(seed),
+    )
+    sampler = FeasibleStratifiedSampler(sampler_cfg)
+    ep_spec = sampler.next_spec()
+    if ep_spec is None:
+        raise RuntimeError(
+            f"Failed to sample EpisodeSpec for skill={skill!r}, seed={seed}"
+        )
+    if thermal_state in ("hot", "warm", "cooled"):
+        ep_spec.thermal_state = thermal_state
+    if pose_ood:
+        rng_ood = np.random.default_rng(int(seed) * 97 + 13)
+        ep_spec.table_friction = float(rng_ood.uniform(0.11, 0.22))
+        ep_spec.pad_solref_time = float(rng_ood.uniform(0.014, 0.028))
+        ep_spec.pad_friction = float(rng_ood.uniform(0.38, 0.58))
+
+    env.reset_episode(ep_spec)
+    env.set_use_vel_ff(bool(use_vel_ff))
+
+    dr_sample = visual_dr.sample_episode(
+        dr_copy_idx=1 if rich_dr else 0,
+        seed=int(seed),
+        n_lights=env.model.nlight,
+    )
+    visual_dr.apply_to_model(env.model, dr_sample)
+    renderer.sync_model_changes()
+
+    delay_buf = CausalCameraDelayBuffer(
+        vla_contract=vla_cfg,
+        rng=np.random.default_rng(int(seed) * 7919 + 13),
+        randomize_jitter=bool(rich_dr),
+    )
+    noise_rng = np.random.default_rng(int(seed) * 31337 + 7)
+
+    dt = 1.0 / float(spec.control_hz)
+    substeps_per_step = max(1, int(round(dt / float(env.model.opt.timestep))))
+    ep_id = f"{suite_name}_{skill_kind.value}_seed{seed}"
+    client.reset(ep_id, task_prompt)
+
+    state_init, _, _ = _extract_env_state_56(env)
+    prev_q_cmd_14 = state_init[:14].astype(np.float64)
+
+    chunk: np.ndarray | None = None
+    chunk_cursor = 0
+    max_ft_n = 0.0
+    max_wrist_tau_nm = 0.0
+    force_violations = 0
+    wrist_torque_violations = 0
+    rtts_ms: list[float] = []
+    success = False
+    peel_frac = 0.0
+    step = -1
+
+    basin = env.station_spec.get_basin(skill_kind)
+    is_funnel = skill_kind in (
+        SkillKind.FUNNEL_SOUTH_DROP,
+        SkillKind.FUNNEL_WEST_ALIGN,
+        SkillKind.ALIGN_SOUTH_FIXED,
+    )
+    is_long = skill_kind in (
+        SkillKind.PEEL_LONG_FIXED,
+        SkillKind.CHAINED_SOUTH_CYCLE,
+    )
+    is_short = skill_kind in (
+        SkillKind.PEEL_SHORT_WEST,
+        SkillKind.PEEL_SHORT_FIXED,
+        SkillKind.CHAINED_WEST_CYCLE,
+    )
+
+    try:
+        for step in range(int(max_steps)):
+            t_s = float(step * dt)
+            raw_imgs = renderer.render_step(env.data)
+            delayed_imgs: dict[str, np.ndarray] = {}
+            for cam in CAMERAS_20:
+                aug = visual_dr.apply_to_image(
+                    cam_name=cam,
+                    rgb=raw_imgs[cam],
+                    sample=dr_sample,
+                    step_idx=step,
+                    time_s=t_s,
+                    frame_rng=noise_rng,
+                )
+                delay_buf.push(cam, t_s, aug)
+                delayed_imgs[cam] = delay_buf.get_latest(cam, t_s)
+
+            state_56, step_ft_n, step_wrist_nm = _extract_env_state_56(env)
+            max_ft_n = max(max_ft_n, step_ft_n)
+            max_wrist_tau_nm = max(max_wrist_tau_nm, step_wrist_nm)
+            if step_ft_n > spec.safety.max_contact_force_n:
+                force_violations += 1
+            if step_wrist_nm > spec.safety.max_wrist_torque_nm:
+                wrist_torque_violations += 1
+            if force_violations or wrist_torque_violations:
+                break
+
+            if chunk is None or chunk_cursor >= min(replan_interval, len(chunk)):
+                state_wire, imgs_wire = pack_obs_for_contract(
+                    state_56, delayed_imgs, contract_profile
+                )
+                chunk, rtt_ms, _ = client.infer(
+                    step=step,
+                    timestamp_s=t_s,
+                    state_56=state_wire,
+                    images_rgb=imgs_wire,
+                    task_prompt=task_prompt,
+                )
+                rtts_ms.append(rtt_ms)
+                chunk_cursor = 0
+
+            raw_act = chunk[chunk_cursor]
+            chunk_cursor += 1
+            safe_act = sanitize_and_clip_action(
+                raw_act, prev_q_cmd_14, safety=spec.safety
+            )
+            prev_q_cmd_14 = safe_act[:14].astype(np.float64)
+
+            env.command_arm("L", safe_act[:7])
+            env.command_arm("R", safe_act[7:14])
+            env.command_gripper("L", float(safe_act[14]))
+            env.command_gripper("R", float(safe_act[15]))
+            env.step_control(
+                n_substeps=substeps_per_step,
+                phase=SkillPhase.ALIGN_TANK if is_funnel else SkillPhase.IDLE,
+                use_vel_ff=bool(use_vel_ff),
+            )
+
+            sm = env.get_safety_metrics()
+            bn = int(sm["broken_neg_y"])
+            tn = max(1, int(sm["total_neg_y"]))
+            bp = int(sm["broken_pos_y"])
+            tp = max(1, int(sm["total_pos_y"]))
+
+            if is_funnel:
+                tx, ty, tyaw, _ = env.get_tank_pose_se2()
+                if (bn + bp) > 0:
+                    break
+                if basin.contains(tx, ty, tyaw):
+                    success = True
+                    break
+            elif is_long:
+                peel_frac = max(peel_frac, float(bn) / float(tn))
+                if bn >= tn:
+                    success = True
+                    break
+            elif is_short:
+                peel_frac = max(peel_frac, float(bp) / float(tp))
+                if bp >= tp:
+                    success = True
+                    break
+    finally:
+        visual_dr.restore(env.model)
+
+    sm_final = env.get_safety_metrics()
+    safety_clean = bool(
+        sm_final["safety_envelope_ok"]
+        and force_violations == 0
+        and wrist_torque_violations == 0
+    )
+    return {
+        "episode_id": ep_id,
+        "suite": suite_name,
+        "skill": skill_kind.value,
+        "station": env.station_spec.kind.value,
+        "seed": int(seed),
+        "success": bool(success and safety_clean),
+        "handoff_failure": "",
+        "peel_fraction": round(float(peel_frac), 4),
+        "steps_executed": int(step + 1) if max_steps > 0 else 0,
+        "max_contact_force_n": round(
+            float(max(max_ft_n, sm_final["peak_ext_force_max"])), 2
+        ),
+        "max_wrist_torque_nm": round(
+            float(max(max_wrist_tau_nm, sm_final["peak_wrist_j4_j6_torque_nm"])), 2
+        ),
+        "force_violations": int(force_violations),
+        "wrist_torque_violations": int(wrist_torque_violations),
+        "safety_clean": safety_clean,
+        "failures_s": {},
+        "safety_metrics": sm_final,
+        "rtt_ms_p50": round(float(np.median(rtts_ms)), 2) if rtts_ms else 0.0,
+        "wall_s": round(float(time.perf_counter() - t0), 2),
+        "visual_mode": "clean" if dr_sample.is_clean else "rich_dr",
+        "ood_physics": {
+            "table_friction": round(float(ep_spec.table_friction), 4),
+            "pad_solref_time": round(float(ep_spec.pad_solref_time), 4),
+            "pad_friction": round(float(ep_spec.pad_friction), 4),
+        }
+        if pose_ood
+        else {},
+    }
+
+
 def evaluate_policy_closed_loop(
     *,
     server_url: str,
@@ -508,6 +770,8 @@ def evaluate_policy_closed_loop(
     init_mode: str = "clamp_peel_station",
     contract_version: str | None = None,
     use_vel_ff: bool = True,
+    station: str = "lpg300_latest",
+    skill: str = "peel_long_fixed",
 ) -> dict[str, Any]:
     """Run resumable closed-loop OOD evaluation gate against live WP3 WebSocket+MsgPack policy server."""
     client = MsgPackPolicyClient(server_url, timeout_s=15.0)
@@ -521,13 +785,20 @@ def evaluate_policy_closed_loop(
         expected_control_hz=25,
         expected_contract_version=contract_version,
     )
-    resolved_prompt = (
-        task_prompt
-        if task_prompt is not None
-        else resolve_task_prompt(
+    use_batch_station = station in ("lpg300_95cm_front", "lpg300_77cm_front")
+    if task_prompt is not None:
+        resolved_prompt = task_prompt
+    elif use_batch_station:
+        from feibian.tank_deflash.batch_datagen.config import (
+            SKILL_TASK_PROMPTS,
+            SkillKind,
+        )
+
+        resolved_prompt = SKILL_TASK_PROMPTS[SkillKind(skill)]
+    else:
+        resolved_prompt = resolve_task_prompt(
             init_mode, contract_version=contract_profile.contract_version
         )
-    )
 
     eval_json_path = out_dir / "eval.json"
     completed: dict[str, dict[str, Any]] = {}
@@ -582,6 +853,8 @@ def evaluate_policy_closed_loop(
         )
         return {
             "contract_version": contract_profile.contract_version,
+            "station": station,
+            "skill": skill if use_batch_station else init_mode,
             "state_dim": contract_profile.state_dim,
             "cameras": list(contract_profile.cameras),
             "render_backend": render_backend,
@@ -604,44 +877,115 @@ def evaluate_policy_closed_loop(
 
     newly_executed = 0
     try:
-        with TankDeflashTask(
-            TaskConfig(
-                gripper_mode="lpg300_latest",
-                controller_mode="mit_phase4",
-                calibration_path=str(calib_json),
+        if use_batch_station:
+            from feibian.tank_deflash.batch_datagen.config import (
+                ControlMode,
+                StationKind,
+                VisualDRSpec,
+                load_vla_contract_config,
             )
-        ) as task:
-            for sname in suites:
-                if sname not in DEFAULT_FROZEN_SUITES:
-                    raise ValueError(f"Unknown eval suite: {sname!r}")
-                scfg = DEFAULT_FROZEN_SUITES[sname]
-                seeds = scfg["seeds"][: int(episodes_per_suite)]
-                for seed in seeds:
-                    ep_id = f"{sname}_seed{seed}"
-                    if ep_id in completed:
-                        continue
-                    res = run_single_closed_loop_episode(
-                        task=task,
-                        client=client,
-                        spec=spec,
-                        calib=calib,
-                        priors=priors,
-                        suite_name=sname,
-                        seed=seed,
-                        rich_dr=bool(scfg["rich_dr"]),
-                        pose_ood=bool(scfg["pose_ood"]),
-                        thermal_state=str(scfg["thermal_state"]),
-                        max_steps=max_steps,
-                        replan_interval=replan_interval,
-                        render_backend=render_backend,
-                        task_prompt=resolved_prompt,
-                        init_mode=init_mode,
-                        contract_profile=contract_profile,
-                        use_vel_ff=use_vel_ff,
-                    )
-                    completed[ep_id] = res
-                    newly_executed += 1
-                    _atomic_write_json(eval_json_path, _summarize(completed))
+            from feibian.tank_deflash.batch_datagen.env_adapter import (
+                CalibratedDeflashEnv,
+            )
+            from feibian.tank_deflash.batch_datagen.render_export import (
+                CoherentVisualDR,
+                SharedSceneRenderer,
+            )
+
+            station_kind = StationKind(station)
+            calib_dir = calib_json.parent if calib_json.is_file() else calib_json
+            vla_cfg = load_vla_contract_config(calib_dir, station=station_kind)
+            env = CalibratedDeflashEnv(
+                station=station_kind,
+                control_mode=ControlMode.MIT_PHASE4,
+                calib_dir=calib_dir,
+            )
+            renderer = SharedSceneRenderer(
+                env.model,
+                vla_contract=vla_cfg,
+                backend=render_backend,
+                allow_backend_fallback=False,
+                calib=env.calib,
+            )
+            visual_dr = CoherentVisualDR(
+                spec=VisualDRSpec(render_backend=render_backend),
+                cameras=vla_cfg.cameras,
+                factory_priors=env.calib.get("factory_priors"),
+            )
+            try:
+                for sname in suites:
+                    if sname not in DEFAULT_FROZEN_SUITES:
+                        raise ValueError(f"Unknown eval suite: {sname!r}")
+                    scfg = DEFAULT_FROZEN_SUITES[sname]
+                    seeds = scfg["seeds"][: int(episodes_per_suite)]
+                    for seed in seeds:
+                        ep_id = f"{sname}_{skill}_seed{seed}"
+                        if ep_id in completed:
+                            continue
+                        res = run_station_closed_loop_episode(
+                            env=env,
+                            renderer=renderer,
+                            visual_dr=visual_dr,
+                            vla_cfg=vla_cfg,
+                            client=client,
+                            spec=spec,
+                            skill=skill,
+                            suite_name=sname,
+                            seed=seed,
+                            rich_dr=bool(scfg["rich_dr"]),
+                            pose_ood=bool(scfg["pose_ood"]),
+                            thermal_state=str(scfg["thermal_state"]),
+                            max_steps=max_steps,
+                            replan_interval=replan_interval,
+                            task_prompt=resolved_prompt,
+                            contract_profile=contract_profile,
+                            use_vel_ff=use_vel_ff,
+                        )
+                        completed[ep_id] = res
+                        newly_executed += 1
+                        _atomic_write_json(eval_json_path, _summarize(completed))
+            finally:
+                renderer.close()
+                env.close()
+        else:
+            with TankDeflashTask(
+                TaskConfig(
+                    gripper_mode="lpg300_latest",
+                    controller_mode="mit_phase4",
+                    calibration_path=str(calib_json),
+                )
+            ) as task:
+                for sname in suites:
+                    if sname not in DEFAULT_FROZEN_SUITES:
+                        raise ValueError(f"Unknown eval suite: {sname!r}")
+                    scfg = DEFAULT_FROZEN_SUITES[sname]
+                    seeds = scfg["seeds"][: int(episodes_per_suite)]
+                    for seed in seeds:
+                        ep_id = f"{sname}_seed{seed}"
+                        if ep_id in completed:
+                            continue
+                        res = run_single_closed_loop_episode(
+                            task=task,
+                            client=client,
+                            spec=spec,
+                            calib=calib,
+                            priors=priors,
+                            suite_name=sname,
+                            seed=seed,
+                            rich_dr=bool(scfg["rich_dr"]),
+                            pose_ood=bool(scfg["pose_ood"]),
+                            thermal_state=str(scfg["thermal_state"]),
+                            max_steps=max_steps,
+                            replan_interval=replan_interval,
+                            render_backend=render_backend,
+                            task_prompt=resolved_prompt,
+                            init_mode=init_mode,
+                            contract_profile=contract_profile,
+                            use_vel_ff=use_vel_ff,
+                        )
+                        completed[ep_id] = res
+                        newly_executed += 1
+                        _atomic_write_json(eval_json_path, _summarize(completed))
     finally:
         client.close()
 
@@ -691,6 +1035,26 @@ def main() -> None:
         help="Disable smooth clamped velocity FF parity in closed-loop MIT eval.",
     )
     parser.add_argument(
+        "--station",
+        choices=["lpg300_latest", "lpg300_95cm_front", "lpg300_77cm_front"],
+        default="lpg300_latest",
+        help="Station geometry/dynamics profile (use lpg300_95cm_front for 0980 C2b batch_datagen parity).",
+    )
+    parser.add_argument(
+        "--skill",
+        choices=[
+            "peel_long_fixed",
+            "peel_short_west",
+            "peel_short_fixed",
+            "funnel_south_drop",
+            "funnel_west_align",
+            "chained_south_cycle",
+            "chained_west_cycle",
+        ],
+        default="peel_long_fixed",
+        help="Target skill when --station is lpg300_95cm_front or lpg300_77cm_front.",
+    )
+    parser.add_argument(
         "--init-mode",
         choices=[
             "clamp_peel_station",
@@ -719,6 +1083,8 @@ def main() -> None:
         if args.contract_version == "auto"
         else args.contract_version,
         use_vel_ff=args.use_vel_ff,
+        station=args.station,
+        skill=args.skill,
     )
     print(json.dumps({k: v for k, v in summary.items() if k != "episodes"}, indent=2))
 

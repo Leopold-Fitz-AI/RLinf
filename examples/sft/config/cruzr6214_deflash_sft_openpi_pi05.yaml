@@ -8,6 +8,9 @@ hydra:
   run:
     dir: .
   output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+    - file://${oc.env:REPO_PATH}/examples/embodiment/config/
 
 cluster:
   num_nodes: 1
@@ -45,9 +48,17 @@ actor:
     num_action_chunks: 25
     # q_cmd_arm_14 (Phase-4 MIT targets) + grip_cmd_2
     action_dim: 16
+    add_value_head: False
     openpi:
       embed_dtype: bf16
+      task: sft
       config_name: pi05_cruzr6214_deflash
+      num_images_in_input: 3
+      train_expert_only: False
+      action_horizon: 25
+      action_chunk: ${actor.model.num_action_chunks}
+      action_env_dim: ${actor.model.action_dim}
+      discrete_state_input: True
     openpi_data:
       norm_stats_path: /path/to/cruzr6214_deflash_lerobot_v21/norm_stats.json
       default_prompt: "stabilize the G426 fuel tank with silicone pad and peel off the HDPE flash"

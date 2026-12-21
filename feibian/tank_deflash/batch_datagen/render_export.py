@@ -2652,7 +2652,6 @@ def run_parallel_render_and_export(
     action_stats_exact = agg_action.finalize(std_floor=0.0)
 
     state_stats_norm = agg_state.finalize(std_floor=1e-6)
-    state56_stats_norm = agg_state56.finalize(std_floor=1e-6)
     action_stats_norm = agg_action.finalize(std_floor=1e-6)
 
     image_stats_lerobot: dict[str, dict[str, Any]] = {}
@@ -2709,21 +2708,14 @@ def run_parallel_render_and_export(
     meta_stats.update(image_stats_lerobot)
     _atomic_write_json(meta_dir / "stats.json", meta_stats)
 
-    # 4. Root norm_stats.json (OpenPI-compatible, train-only, safe std floor).
-    # Every value under "norm_stats" must match OpenPI NormStats (mean/std/q01/q99);
-    # image channel summaries live at top-level "image_stats" (and meta/stats.json).
+    # 4. Root norm_stats.json (strict OpenPI schema: only top-level "norm_stats"
+    # containing "state" and "actions" with mean/std/q01/q99). Full 56-D state and
+    # image summaries live in meta/stats.json; split counts live in manifest_pass2.json.
     norm_stats_payload = {
         "norm_stats": {
             "state": {k: state_stats_norm[k] for k in ("mean", "std", "q01", "q99")},
-            "state_full56": {
-                k: state56_stats_norm[k] for k in ("mean", "std", "q01", "q99")
-            },
             "actions": {k: action_stats_norm[k] for k in ("mean", "std", "q01", "q99")},
         },
-        "image_stats": image_stats_lerobot,
-        "computed_on_split": "train" if train_results else "all",
-        "num_train_episodes": len(train_results),
-        "num_train_frames": int(agg_state.count),
     }
     _atomic_write_json(lerobot_dir / "norm_stats.json", norm_stats_payload)
 
@@ -2885,9 +2877,11 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
     root = Path(lerobot_dir)
     info = json.loads((root / "meta" / "info.json").read_text(encoding="utf-8"))
     stats = json.loads((root / "meta" / "stats.json").read_text(encoding="utf-8"))
-    norm = json.loads((root / "norm_stats.json").read_text(encoding="utf-8"))[
-        "norm_stats"
-    ]
+    norm_payload = json.loads((root / "norm_stats.json").read_text(encoding="utf-8"))
+    assert set(norm_payload.keys()) == {"norm_stats"}, (
+        f"norm_stats.json must contain only top-level 'norm_stats', got {sorted(norm_payload)}"
+    )
+    norm = norm_payload["norm_stats"]
     episodes = [
         json.loads(line)
         for line in (root / "meta" / "episodes.jsonl")
@@ -2952,7 +2946,10 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
         )
 
     state_dim = int(info["features"]["observation.state"]["shape"][0])
-    for nk, dim in (("state", state_dim), ("state_full56", 56), ("actions", 16)):
+    assert set(norm.keys()) == {"state", "actions"}, (
+        f"norm_stats keys must match OpenPI ('state', 'actions'), got {sorted(norm)}"
+    )
+    for nk, dim in (("state", state_dim), ("actions", 16)):
         assert set(norm[nk].keys()) == {"mean", "std", "q01", "q99"}, (
             f"norm[{nk}] keys must match OpenPI NormStats, got {sorted(norm[nk])}"
         )

@@ -619,12 +619,11 @@ def test_lerobot_export_openpi_norm_stats_codec_and_hdf5_fallback(
     verify = verify_lerobot_v21_export(lerobot_dir)
     assert verify["verified"]
 
-    # OpenPI norm_stats.json compatibility: no nested "images" dict inside norm_stats
+    # OpenPI norm_stats.json compatibility: strict top-level {"norm_stats": {"state", "actions"}}
     payload = json.loads((lerobot_dir / "norm_stats.json").read_text(encoding="utf-8"))
+    assert set(payload.keys()) == {"norm_stats"}
     norm = payload["norm_stats"]
-    assert "images" not in norm
-    assert "image_stats" in payload
-    assert set(norm.keys()) == {"state", "state_full56", "actions"}
+    assert set(norm.keys()) == {"state", "actions"}
     for key, stats_dict in norm.items():
         for stat_k in ("mean", "std", "q01", "q99"):
             vec = np.asarray(stats_dict[stat_k], dtype=np.float64)
