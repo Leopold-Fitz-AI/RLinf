@@ -179,7 +179,9 @@ def _untuck_arms_equivariant(
                 if near_fl[s]:
                     d_fl_cur = 1.0
                     if fverts is not None:
-                        d_fl_cur = float(np.sqrt(np.min(np.sum((fverts - p_cur) ** 2, axis=1))))
+                        d_fl_cur = float(
+                            np.sqrt(np.min(np.sum((fverts - p_cur) ** 2, axis=1)))
+                        )
                     if k < 16 or d_fl_cur < 0.14:
                         grip_s = 1.0
                     if k < 16:
@@ -189,10 +191,17 @@ def _untuck_arms_equivariant(
                     else:
                         dz = (th + 0.50) - float(p_cur[2])
                         d_fwd_cur = float(np.dot(p_cur - p_base_xy, u_fwd))
-                        v_back = -0.20 * u_fwd if d_fwd_cur > 0.30 else np.zeros(3, dtype=np.float64)
+                        v_back = (
+                            -0.20 * u_fwd
+                            if d_fwd_cur > 0.30
+                            else np.zeros(3, dtype=np.float64)
+                        )
                         if dz > 0.02 or d_fwd_cur > 0.30:
                             done = False
-                            v = v_back + np.array([0.0, 0.0, min(0.55, max(0.0, 5.0 * dz))], dtype=np.float64)
+                            v = v_back + np.array(
+                                [0.0, 0.0, min(0.55, max(0.0, 5.0 * dz))],
+                                dtype=np.float64,
+                            )
                         else:
                             v = np.zeros(3, dtype=np.float64)
                 else:
@@ -298,9 +307,13 @@ def _untuck_arms_equivariant(
             env.command_arm(s, q_w[s])
             env.command_gripper(s, open_frac)
         step_cb(SkillPhase.APPROACH)
-        if k_set >= 4 and max(
-            float(np.max(np.abs(env.get_arm_qpos(s) - q_w[s]))) for s in ("L", "R")
-        ) < 0.018:
+        if (
+            k_set >= 4
+            and max(
+                float(np.max(np.abs(env.get_arm_qpos(s) - q_w[s]))) for s in ("L", "R")
+            )
+            < 0.018
+        ):
             break
     return q_w
 
@@ -368,7 +381,9 @@ def _move_cartesian_equivariant(
         if abs(float(tgt_p[2] - p_ref[2])) < 0.035:
             dz_err = float(tgt_p[2] - p_live[2])
             if dz_err > 0.0:
-                err_int[2] = float(np.clip(err_int[2] + 0.16 * min(dz_err, 0.020), 0.0, 0.026))
+                err_int[2] = float(
+                    np.clip(err_int[2] + 0.16 * min(dz_err, 0.020), 0.0, 0.026)
+                )
             else:
                 err_int[2] = max(0.0, err_int[2] + 0.10 * max(dz_err, -0.015))
         err_p = (tgt_p + err_int) - p_ref
@@ -380,9 +395,19 @@ def _move_cartesian_equivariant(
             rv = None
             d_r = 0.0
 
-        eff_speed = min(max_speed_mps, 0.14) if (not allow_tank_contact and d_p < 0.08) else max_speed_mps
-        v_cmd = (err_p / d_p) * min(eff_speed, 6.0 * d_p) if d_p > 0.002 else np.zeros(3)
-        w_cmd = (rv / d_r) * min(max_w_rps, 3.8 * d_r) if (rv is not None and d_r > 0.005) else None
+        eff_speed = (
+            min(max_speed_mps, 0.14)
+            if (not allow_tank_contact and d_p < 0.08)
+            else max_speed_mps
+        )
+        v_cmd = (
+            (err_p / d_p) * min(eff_speed, 6.0 * d_p) if d_p > 0.002 else np.zeros(3)
+        )
+        w_cmd = (
+            (rv / d_r) * min(max_w_rps, 3.8 * d_r)
+            if (rv is not None and d_r > 0.005)
+            else None
+        )
 
         tc_prev = 1.0
         if tclr_fn is not None and not allow_tank_contact:
@@ -400,11 +425,19 @@ def _move_cartesian_equivariant(
             if float(det_tbl_c.get("d_table", 1.0)) < 0.026 and float(v_cmd[2]) < 0.0:
                 v_cmd[2] = 0.06
 
-        if flash_verts is not None and len(flash_verts) > 0 and phase == SkillPhase.RETREAT:
+        if (
+            flash_verts is not None
+            and len(flash_verts) > 0
+            and phase == SkillPhase.RETREAT
+        ):
             p_t_now, _ = env.get_site_pose(tcp_sid)
             p_p_now, _ = env.get_site_pose(pad_sid)
-            d_fl_t = float(np.sqrt(np.min(np.sum((flash_verts - p_t_now) ** 2, axis=1))))
-            d_fl_p = float(np.sqrt(np.min(np.sum((flash_verts - p_p_now) ** 2, axis=1))))
+            d_fl_t = float(
+                np.sqrt(np.min(np.sum((flash_verts - p_t_now) ** 2, axis=1)))
+            )
+            d_fl_p = float(
+                np.sqrt(np.min(np.sum((flash_verts - p_p_now) ** 2, axis=1)))
+            )
             if min(d_fl_t, d_fl_p) < min_flash_m + 0.015:
                 v_cmd[2] = max(float(v_cmd[2]), 0.18)
 
@@ -503,9 +536,14 @@ def _safe_move_joint_equivariant(
     plc_geoms = tuple(
         gi
         for gi in range(int(m_env.ngeom))
-        if "plc" in (mujoco.mj_id2name(m_env, mujoco.mjtObj.mjOBJ_GEOM, gi) or "").lower()
+        if "plc"
+        in (mujoco.mj_id2name(m_env, mujoco.mjtObj.mjOBJ_GEOM, gi) or "").lower()
     )
-    arm_hand_geoms = tuple(sorted(getattr(task, "hand_geom_ids", {}).get(arm, ()))) if task is not None else ()
+    arm_hand_geoms = (
+        tuple(sorted(getattr(task, "hand_geom_ids", {}).get(arm, ())))
+        if task is not None
+        else ()
+    )
     ft_plc = np.zeros(6, dtype=np.float64)
 
     d0_fl = 1.0
@@ -541,12 +579,28 @@ def _safe_move_joint_equivariant(
                     if float(p_tcp_d[0]) > 1.35:
                         for g1 in arm_hand_geoms:
                             for g2 in plc_geoms:
-                                dp = float(mujoco.mj_geomDistance(m_env, d, g1, g2, 0.10, ft_plc))
+                                dp = float(
+                                    mujoco.mj_geomDistance(
+                                        m_env, d, g1, g2, 0.10, ft_plc
+                                    )
+                                )
                                 if dp - 0.035 < c:
                                     c = dp - 0.035
                 if flash_pts is not None:
-                    d_tcp = float(np.sqrt(np.min(np.sum((flash_pts - d.site_xpos[tcp_sid]) ** 2, axis=1))))
-                    d_pad = float(np.sqrt(np.min(np.sum((flash_pts - d.site_xpos[pad_sid]) ** 2, axis=1))))
+                    d_tcp = float(
+                        np.sqrt(
+                            np.min(
+                                np.sum((flash_pts - d.site_xpos[tcp_sid]) ** 2, axis=1)
+                            )
+                        )
+                    )
+                    d_pad = float(
+                        np.sqrt(
+                            np.min(
+                                np.sum((flash_pts - d.site_xpos[pad_sid]) ** 2, axis=1)
+                            )
+                        )
+                    )
                     d_cur_fl = min(d_tcp, d_pad)
                     # If arm starts close to flash (e.g. post near_flash untuck), allow initial separation
                     # on first two samples as long as flash distance is not decreasing; enforce >=8.5 cm after!
@@ -601,7 +655,11 @@ def _safe_move_joint_equivariant(
         q_mid_a[4:] = qh[4:]
         q_mid_b = q_mid_pos.copy()
         q_mid_b[4:] = q_tgt[4:]
-        for cand in ([q_mid_b, q_tgt], [q_mid_a, q_mid_b, q_tgt], [q_lift_cur, q_mid_b, q_tgt]):
+        for cand in (
+            [q_mid_b, q_tgt],
+            [q_mid_a, q_mid_b, q_tgt],
+            [q_lift_cur, q_mid_b, q_tgt],
+        ):
             c = _score_path(cand)
             if c > best_c:
                 best_c = c
@@ -687,9 +745,7 @@ def _safe_move_joint_equivariant(
             12,
             int(
                 math.ceil(
-                    peak_factor
-                    * float(np.max(np.abs(delta)))
-                    / max(eff_step, 1e-3)
+                    peak_factor * float(np.max(np.abs(delta))) / max(eff_step, 1e-3)
                 )
             ),
         )
@@ -752,7 +808,9 @@ class PlanarSE2Funnel:
         # + arm non-hand geoms like wrist_roll_link) that env.task counts as met/nh tank contacts.
         m = env.model
         task = getattr(env, "task", None)
-        self._tank_geom_ids: tuple[int, ...] = tuple(sorted(getattr(task, "tank_geom_ids", ())))
+        self._tank_geom_ids: tuple[int, ...] = tuple(
+            sorted(getattr(task, "tank_geom_ids", ()))
+        )
         self._arm_bad_tank_geoms: dict[str, tuple[int, ...]] = {"L": (), "R": ()}
         if task is not None:
             met_g = set(getattr(task, "metal_hand_geom_ids", ()))
@@ -762,7 +820,12 @@ class PlanarSE2Funnel:
                 arm_nh = {
                     g
                     for g in nh_g
-                    if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, int(m.geom_bodyid[g])) or "").startswith(f"{s}_")
+                    if (
+                        mujoco.mj_id2name(
+                            m, mujoco.mjtObj.mjOBJ_BODY, int(m.geom_bodyid[g])
+                        )
+                        or ""
+                    ).startswith(f"{s}_")
                 }
                 self._arm_bad_tank_geoms[s] = tuple(sorted((met_g & hand_s) | arm_nh))
 
@@ -884,7 +947,11 @@ class PlanarSE2Funnel:
             return q_back
         q_back_pred = np.clip(q_live + 1.5 * (q_back - q_prev), lo, hi)
         tclr_back, _ = self._true_metal_nh_clearance(arm, q_back_pred)
-        best_q = q_back if tclr_back >= max(tclr_pred, tclr_live) else (q_cand if tclr_pred > tclr_live else q_prev)
+        best_q = (
+            q_back
+            if tclr_back >= max(tclr_pred, tclr_live)
+            else (q_cand if tclr_pred > tclr_live else q_prev)
+        )
         if tclr_live < 0.0064:
             # Smoothly bleed 45% of inward PD spring preload to arrest coast before contact.
             best_q = best_q + 0.45 * (q_live - best_q)
@@ -923,28 +990,36 @@ class PlanarSE2Funnel:
             z_loc = z_mm * 1e-3
             arr_nx = np.full(len(self._neg_x_y), np.nan, dtype=np.float64)
             for i, y_loc in enumerate(self._neg_x_y):
-                dist = _ray_scalar(p0 + np.array([-0.6, y_loc, z_loc]), np.array([1.0, 0.0, 0.0]))
+                dist = _ray_scalar(
+                    p0 + np.array([-0.6, y_loc, z_loc]), np.array([1.0, 0.0, 0.0])
+                )
                 if math.isfinite(dist):
                     arr_nx[i] = -0.6 + dist
             self._wall_tables[("neg_x", z_mm)] = arr_nx
 
             arr_px = np.full(len(self._pos_x_y), np.nan, dtype=np.float64)
             for i, y_loc in enumerate(self._pos_x_y):
-                dist = _ray_scalar(p0 + np.array([0.6, y_loc, z_loc]), np.array([-1.0, 0.0, 0.0]))
+                dist = _ray_scalar(
+                    p0 + np.array([0.6, y_loc, z_loc]), np.array([-1.0, 0.0, 0.0])
+                )
                 if math.isfinite(dist):
                     arr_px[i] = 0.6 - dist
             self._wall_tables[("pos_x", z_mm)] = arr_px
 
             arr_ny = np.full(len(self._neg_y_x), np.nan, dtype=np.float64)
             for i, x_loc in enumerate(self._neg_y_x):
-                dist = _ray_scalar(p0 + np.array([x_loc, -0.8, z_loc]), np.array([0.0, 1.0, 0.0]))
+                dist = _ray_scalar(
+                    p0 + np.array([x_loc, -0.8, z_loc]), np.array([0.0, 1.0, 0.0])
+                )
                 if math.isfinite(dist):
                     arr_ny[i] = -0.8 + dist
             self._wall_tables[("neg_y", z_mm)] = arr_ny
 
             arr_py = np.full(len(self._pos_y_x), np.nan, dtype=np.float64)
             for i, x_loc in enumerate(self._pos_y_x):
-                dist = _ray_scalar(p0 + np.array([x_loc, 0.8, z_loc]), np.array([0.0, -1.0, 0.0]))
+                dist = _ray_scalar(
+                    p0 + np.array([x_loc, 0.8, z_loc]), np.array([0.0, -1.0, 0.0])
+                )
                 if math.isfinite(dist):
                     arr_py[i] = 0.8 - dist
             self._wall_tables[("pos_y", z_mm)] = arr_py
@@ -966,10 +1041,14 @@ class PlanarSE2Funnel:
         chunks = []
         for side in ("neg_y", "pos_y"):
             if side in getattr(task, "flex_sides", {}):
-                chunks.append(np.asarray(task.flex_vertices_world(side), dtype=np.float64))
+                chunks.append(
+                    np.asarray(task.flex_vertices_world(side), dtype=np.float64)
+                )
         return np.vstack(chunks) if chunks else None
 
-    def _flash_min_dist(self, p_world: np.ndarray, flash_verts: np.ndarray | None = None) -> float:
+    def _flash_min_dist(
+        self, p_world: np.ndarray, flash_verts: np.ndarray | None = None
+    ) -> float:
         verts = self._all_flash_vertices_world() if flash_verts is None else flash_verts
         if verts is None or len(verts) == 0:
             return 1.0
@@ -996,7 +1075,9 @@ class PlanarSE2Funnel:
                 return None
             t = (c_clamped - float(grid[i0])) / max(float(grid[i1] - grid[i0]), 1e-9)
             x_hit = v0 + t * (v1 - v0)
-            n_loc = np.array([-1.0 if face == "neg_x" else 1.0, 0.0, 0.0], dtype=np.float64)
+            n_loc = np.array(
+                [-1.0 if face == "neg_x" else 1.0, 0.0, 0.0], dtype=np.float64
+            )
             return np.array([x_hit, c_clamped, z_loc], dtype=np.float64), n_loc
 
         grid = self._neg_y_x if face == "neg_y" else self._pos_y_x
@@ -1046,7 +1127,12 @@ class PlanarSE2Funnel:
             return _normalize(0.7071 * u_fwd - 0.7071 * u_up), 0.26
         # On neg_x, R arm's proximal wrist_pitch_link sits closer to the upper shoulder at +0.18 lift;
         # +0.12 lift boosts worst-case 8 mm compressed clearance on R from +0.2 mm to +6.3 mm.
-        return _normalize(0.866 * u_fwd - 0.500 * u_up), (0.12 if arm == "R" else 0.18)
+        # On neg_x for L arm (South station), pitching down to -60 deg with z=240 mm preference
+        # lifts L_base_cam_bracket_col clear of the -X skirt of the neg_y flash while preserving
+        # full workspace reach and cycle speed on far-left/skewed South tank poses.
+        if arm == "L":
+            return _normalize(0.5 * u_fwd - (math.sqrt(3.0) * 0.5) * u_up), 0.18
+        return _normalize(0.866 * u_fwd - 0.500 * u_up), 0.12
 
     def _pick_flank_contact(
         self,
@@ -1065,7 +1151,11 @@ class PlanarSE2Funnel:
         # neg_x is vertical all the way up to z=250 (use z=225..240 above flash).
         y_com = float(_TANK_COM_LOCAL_XY[1])
         y_des = y_com + t_fwd_sign * target_r_fwd
-        grid = np.linspace(-0.36, 0.32, 18) if face == "neg_x" else np.linspace(-0.34, 0.27, 26)
+        grid = (
+            np.linspace(-0.36, 0.32, 18)
+            if face == "neg_x"
+            else np.linspace(-0.34, 0.27, 26)
+        )
         max_ang = _max_normal_ang_deg(arm, is_front_wall=False)
 
         geo_cands: list[tuple[float, float, int, np.ndarray, np.ndarray]] = []
@@ -1073,7 +1163,7 @@ class PlanarSE2Funnel:
             if face == "neg_x":
                 if float(y_loc) > 0.28:
                     z_levels = (250, 240)
-                elif float(y_loc) > 0.15:
+                elif float(y_loc) > 0.15 or arm == "L":
                     z_levels = (240, 225, 250, 215)
                 else:
                     z_levels = (225, 215, 240, 195)
@@ -1090,7 +1180,11 @@ class PlanarSE2Funnel:
                 if d_fwd > _MAX_PAD_REACH_FWD_M or d_fwd < 0.42:
                     continue
                 d_fl = self._flash_min_dist(p_w, flash_verts)
-                min_fl = _MIN_FLASH_CLEARANCE_M if (face == "neg_x" or float(y_loc) <= 0.215) else 0.039
+                min_fl = (
+                    _MIN_FLASH_CLEARANCE_M
+                    if (face == "neg_x" or float(y_loc) <= 0.215)
+                    else 0.039
+                )
                 if d_fl < min_fl:
                     continue
                 reach_pen = max(0.0, d_fwd - 0.81) * 2.5
@@ -1101,7 +1195,9 @@ class PlanarSE2Funnel:
                 )
                 fl_pen = max(0.0, _MIN_FLASH_CLEARANCE_M - d_fl) * 4.0
                 z_pen = 0.0 if (face == "neg_x" or z_mm == 185) else 0.025
-                cost = abs(float(y_loc) - y_des) + reach_pen + taper_pen + fl_pen + z_pen
+                cost = (
+                    abs(float(y_loc) - y_des) + reach_pen + taper_pen + fl_pen + z_pen
+                )
                 geo_cands.append((cost, float(y_loc), z_mm, p_w, n_w))
                 break
 
@@ -1112,7 +1208,9 @@ class PlanarSE2Funnel:
         best: tuple[float, str, float, int] | None = None
         fwd_h, jlift = hint_pair
         for _, y_loc, z_mm, p_w, n_w in geo_cands[:14]:
-            rot = pad_brace_orientation(n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift)
+            rot = pad_brace_orientation(
+                n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift
+            )
             seed = self.ik._best_wrist_seed(arm, rot, "pad", use_scratch_qpos=False)
             rw = self.ik.solve_arm_ik(
                 arm,
@@ -1129,7 +1227,9 @@ class PlanarSE2Funnel:
             )
             p_pre_c = p_w + 0.120 * n_w
             if float(np.dot(p_pre_c - p_base, u_fwd)) > 0.895:
-                p_pre_c = p_pre_c - (float(np.dot(p_pre_c - p_base, u_fwd)) - 0.895) * u_fwd
+                p_pre_c = (
+                    p_pre_c - (float(np.dot(p_pre_c - p_base, u_fwd)) - 0.895) * u_fwd
+                )
             rp = self.ik.solve_arm_ik(
                 arm,
                 p_pre_c,
@@ -1147,7 +1247,10 @@ class PlanarSE2Funnel:
                 continue
             if rw.min_clearance_m < 0.004 or rp.min_clearance_m < 0.008:
                 continue
-            if float(rw.details.get("d_conveyor", 1.0)) < 0.030 or float(rp.details.get("d_conveyor", 1.0)) < 0.025:
+            if (
+                float(rw.details.get("d_conveyor", 1.0)) < 0.030
+                or float(rp.details.get("d_conveyor", 1.0)) < 0.025
+            ):
                 continue
             # Verify TRUE closed-jaw metal + non-hand (jaw silicone + cam_bracket + wrist) clearance
             # at wall, pre-contact, AND 6 mm compressed pad offset under 30 N squeeze.
@@ -1171,7 +1274,9 @@ class PlanarSE2Funnel:
             if tclr_c < 0.0040:
                 continue
             strict_bonus = 0.020 if (tclr_w >= 0.012 and tclr_c >= 0.0065) else 0.0
-            eff_clr = min(tclr_w, tclr_c + 0.0045, tclr_p, rw.min_clearance_m, rp.min_clearance_m)
+            eff_clr = min(
+                tclr_w, tclr_c + 0.0045, tclr_p, rw.min_clearance_m, rp.min_clearance_m
+            )
             score = (
                 eff_clr
                 + strict_bonus
@@ -1181,7 +1286,12 @@ class PlanarSE2Funnel:
             )
             if best is None or score > best[0]:
                 best = (score, face, y_loc, z_mm)
-            if tclr_w >= 0.014 and tclr_c >= 0.0085 and tclr_p >= 0.020 and rw.pos_err_m <= 0.008:
+            if (
+                tclr_w >= 0.014
+                and tclr_c >= 0.0085
+                and tclr_p >= 0.020
+                and rw.pos_err_m <= 0.008
+            ):
                 break
 
         if best is None:
@@ -1222,11 +1332,15 @@ class PlanarSE2Funnel:
                     continue
                 r_left = float(np.dot(p_w - p_t, u_left))
                 # Prefer R arm (proven 0-contact cam-bracket-UP pose) unless far left.
-                for arm in (("R", "L") if r_left <= 0.05 else ("L", "R")):
+                for arm in ("R", "L") if r_left <= 0.05 else ("L", "R"):
                     hint_pair = self._canonical_hint(arm, is_front_wall=True)
                     fwd_h, jlift = hint_pair
-                    rot = pad_brace_orientation(n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift)
-                    seed = self.ik._best_wrist_seed(arm, rot, "pad", use_scratch_qpos=False)
+                    rot = pad_brace_orientation(
+                        n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift
+                    )
+                    seed = self.ik._best_wrist_seed(
+                        arm, rot, "pad", use_scratch_qpos=False
+                    )
                     rw = self.ik.solve_arm_ik(
                         arm,
                         p_w,
@@ -1292,13 +1406,25 @@ class PlanarSE2Funnel:
         if sample is None:
             z_loc = z_mm * 1e-3
             if face == "neg_x":
-                p_loc, n_loc = np.array([-0.225, coord, z_loc]), np.array([-1.0, 0.0, 0.0])
+                p_loc, n_loc = (
+                    np.array([-0.225, coord, z_loc]),
+                    np.array([-1.0, 0.0, 0.0]),
+                )
             elif face == "pos_x":
-                p_loc, n_loc = np.array([0.200, coord, z_loc]), np.array([1.0, 0.0, 0.0])
+                p_loc, n_loc = (
+                    np.array([0.200, coord, z_loc]),
+                    np.array([1.0, 0.0, 0.0]),
+                )
             elif face == "neg_y":
-                p_loc, n_loc = np.array([coord, -0.445, z_loc]), np.array([0.0, -1.0, 0.0])
+                p_loc, n_loc = (
+                    np.array([coord, -0.445, z_loc]),
+                    np.array([0.0, -1.0, 0.0]),
+                )
             else:
-                p_loc, n_loc = np.array([coord, 0.465, z_loc]), np.array([0.0, 1.0, 0.0])
+                p_loc, n_loc = (
+                    np.array([coord, 0.465, z_loc]),
+                    np.array([0.0, 1.0, 0.0]),
+                )
         else:
             p_loc, n_loc = sample
         p_w = p_t + R_t @ p_loc
@@ -1306,7 +1432,9 @@ class PlanarSE2Funnel:
         is_front = face in ("neg_y", "pos_y")
         n_ref = -u_fwd if is_front else (u_left if arm == "L" else -u_left)
         n_w = _clamp_normal_to_ref(
-            R_t @ n_loc, n_ref, max_ang_deg=_max_normal_ang_deg(arm, is_front_wall=is_front)
+            R_t @ n_loc,
+            n_ref,
+            max_ang_deg=_max_normal_ang_deg(arm, is_front_wall=is_front),
         )
         fwd_h, jlift = hint_pair
         rot = pad_brace_orientation(n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift)
@@ -1324,7 +1452,9 @@ class PlanarSE2Funnel:
         py_pred = ty + vy * coast_scale
         yaw_pred = _wrap_angle(tyaw + wz * abs(wz) / (2.0 * _COAST_A_YAW_RPS2))
 
-        dp_live = np.array([basin.center_x - tx, basin.center_y - ty, 0.0], dtype=np.float64)
+        dp_live = np.array(
+            [basin.center_x - tx, basin.center_y - ty, 0.0], dtype=np.float64
+        )
         dp_pred = np.array(
             [basin.center_x - px_pred, basin.center_y - py_pred, 0.0], dtype=np.float64
         )
@@ -1344,9 +1474,19 @@ class PlanarSE2Funnel:
 
     def _basin_half_in_base_frame(self, basin: Any) -> tuple[float, float, float]:
         _, u_fwd, u_left, _ = _get_base_frame(self.env)
-        half_fwd = abs(float(u_fwd[0])) * basin.half_x_m + abs(float(u_fwd[1])) * basin.half_y_m
-        half_left = abs(float(u_left[0])) * basin.half_x_m + abs(float(u_left[1])) * basin.half_y_m
-        return float(half_fwd), float(half_left), math.radians(float(basin.half_yaw_deg))
+        half_fwd = (
+            abs(float(u_fwd[0])) * basin.half_x_m
+            + abs(float(u_fwd[1])) * basin.half_y_m
+        )
+        half_left = (
+            abs(float(u_left[0])) * basin.half_x_m
+            + abs(float(u_left[1])) * basin.half_y_m
+        )
+        return (
+            float(half_fwd),
+            float(half_left),
+            math.radians(float(basin.half_yaw_deg)),
+        )
 
     def _is_tightly_in_basin(self, basin: Any, scale: float = 0.85) -> bool:
         tx, ty, tyaw, _ = self.env.get_tank_pose_se2()
@@ -1394,7 +1534,7 @@ class PlanarSE2Funnel:
         # Step 1: Solve pre-contact IK FIRST so hover IK stays on the exact same joint branch.
         seed_pre = self.ik._best_wrist_seed(arm, rot_w, "pad", use_scratch_qpos=False)
         ik_pre = None
-        for shrink in ((0.0, 0.025, 0.050) if n_out is not None else (0.0,)):
+        for shrink in (0.0, 0.025, 0.050) if n_out is not None else (0.0,):
             cand_pre = p_pre_adj if shrink == 0.0 else (p_pre_adj - shrink * n_out)
             sol = self.ik.solve_arm_ik(
                 arm,
@@ -1421,12 +1561,23 @@ class PlanarSE2Funnel:
         ik_hov = None
         p_hov = p_pre_adj.copy()
         hov_specs = (
-            ((0.070, 0.46), (0.045, 0.44), (0.020, 0.42), (0.0, 0.40), (0.0, 0.36), (-0.025, 0.46))
+            (
+                (0.070, 0.46),
+                (0.045, 0.44),
+                (0.020, 0.42),
+                (0.0, 0.40),
+                (0.0, 0.36),
+                (-0.025, 0.46),
+            )
             if n_out is not None
             else ((0.0, 0.46), (0.0, 0.42), (0.0, 0.36))
         )
         for out_extra, dz_hov in hov_specs:
-            cand_hov = p_pre_adj.copy() if (n_out is None or out_extra == 0.0) else (p_pre_adj + out_extra * n_out)
+            cand_hov = (
+                p_pre_adj.copy()
+                if (n_out is None or out_extra == 0.0)
+                else (p_pre_adj + out_extra * n_out)
+            )
             cand_hov[2] = max(float(p_pre_adj[2]) + 0.16, th + dz_hov)
             d_hf = float(np.dot(cand_hov - p_base, u_fwd))
             if d_hf > 0.895:
@@ -1519,7 +1670,9 @@ class PlanarSE2Funnel:
             0.0,
             SkillPhase.APPROACH,
             step_cb,
-            max_step_rad=0.042 if bool(getattr(self.env, "use_vel_ff", False)) else 0.062,
+            max_step_rad=0.042
+            if bool(getattr(self.env, "use_vel_ff", False))
+            else 0.062,
             allow_tank_contact=False,
             hold_other_arm_q=q_hold_other,
             extra_clr_fn=_extra_clr_fn,
@@ -1649,7 +1802,9 @@ class PlanarSE2Funnel:
         for _ in range(95):
             if done_fn():
                 break
-            tfn = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(push_arm, 0.0))
+            tfn = float(
+                getattr(self.env.task, "_filtered_tank_fn", {}).get(push_arm, 0.0)
+            )
             f_w, _ = _ext_wrench_world(self.env, push_arm)
             if tfn >= 7.5 or float(np.linalg.norm(f_w)) >= 20.0:
                 break
@@ -1664,7 +1819,9 @@ class PlanarSE2Funnel:
                 self.env.data, push_arm, allow_tank_contact=True
             )
             live_clr = min(live_clr_ik, tclr_live)
-            tbl_d_p = next((v for k, v in bd_p.items() if "tab" in k or "tbl" in k), 1.0)
+            tbl_d_p = next(
+                (v for k, v in bd_p.items() if "tab" in k or "tbl" in k), 1.0
+            )
             if tbl_d_p < 0.038:
                 v_cmd[2] = max(float(v_cmd[2]), 0.16)
             if tclr_live < 0.0068 and tbl_d_p >= 0.038:
@@ -1716,7 +1873,9 @@ class PlanarSE2Funnel:
             p_pad, r_pad = self.env.get_site_pose(self.env.pad_site_id[push_arm])
             f_w, _ = _ext_wrench_world(self.env, push_arm)
             f_mag = float(np.linalg.norm(f_w))
-            tfn = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(push_arm, 0.0))
+            tfn = float(
+                getattr(self.env.task, "_filtered_tank_fn", {}).get(push_arm, 0.0)
+            )
             f_eff = max(f_mag, tfn)
             _, _, _, tilt_deg = self.env.get_tank_pose_se2()
             rem = abs(rem_fn())
@@ -1743,7 +1902,9 @@ class PlanarSE2Funnel:
                 self.env.data, push_arm, allow_tank_contact=True
             )
             live_clr = min(live_clr_ik, tclr_live)
-            tbl_d_p = next((v for k, v in bd_p.items() if "tab" in k or "tbl" in k), 1.0)
+            tbl_d_p = next(
+                (v for k, v in bd_p.items() if "tab" in k or "tbl" in k), 1.0
+            )
             if tbl_d_p < 0.038:
                 v_cmd[2] = max(float(v_cmd[2]), 0.16)
             if tclr_live < 0.0068 and tbl_d_p >= 0.038:
@@ -1918,7 +2079,9 @@ class PlanarSE2Funnel:
                 rot_err = float(np.linalg.norm(rv_pad))
                 d_n = float(np.dot(p_pad - p_w, n_w))
                 f_mag_s = float(np.linalg.norm(f_vec))
-                tfn_s_sq = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(s, 0.0))
+                tfn_s_sq = float(
+                    getattr(self.env.task, "_filtered_tank_fn", {}).get(s, 0.0)
+                )
                 f_eff_sq = max(f_mag_s, tfn_s_sq)
                 if f_eff_sq > f_hard_n:
                     v_n = 0.045
@@ -1940,7 +2103,9 @@ class PlanarSE2Funnel:
                 tclr_live, tesc = self._true_metal_nh_clearance(s)
                 sm_s = 0.0072
                 v_esc = np.zeros(3, dtype=np.float64)
-                tbl_d = next((v for k, v in bd_s.items() if "tab" in k or "tbl" in k), 1.0)
+                tbl_d = next(
+                    (v for k, v in bd_s.items() if "tab" in k or "tbl" in k), 1.0
+                )
                 if tbl_d < 0.038:
                     v_esc[2] = 0.16
                 if tclr_live < 0.0068 and tbl_d >= 0.038:
@@ -2013,10 +2178,16 @@ class PlanarSE2Funnel:
                 stick_ticks = 0
             if tick > 0 and tick % 10 == 0:
                 cur_pose = (err["tx"], err["ty"], err["tyaw"])
-                moved_xy = math.hypot(cur_pose[0] - last_pose[0], cur_pose[1] - last_pose[1])
+                moved_xy = math.hypot(
+                    cur_pose[0] - last_pose[0], cur_pose[1] - last_pose[1]
+                )
                 moved_yaw = abs(_wrap_angle(cur_pose[2] - last_pose[2]))
                 last_pose = cur_pose
-                if moved_xy < 0.002 and moved_yaw < math.radians(0.35) and max(fn_l_live, fn_r_live) >= 18.0:
+                if (
+                    moved_xy < 0.002
+                    and moved_yaw < math.radians(0.35)
+                    and max(fn_l_live, fn_r_live) >= 18.0
+                ):
                     stall_ticks += 10
                 elif moved_xy >= 0.002 or moved_yaw >= math.radians(0.35):
                     stall_ticks = 0
@@ -2037,20 +2208,27 @@ class PlanarSE2Funnel:
             else:
                 # Gate ONLY tangential forward/pull shear (v_fwd) on bilateral squeeze so normal
                 # lateral pushing (v_left) and rotation (w_des) never stall when the trailing arm unloads!
-                shear_scale = float(np.clip(min(fn_l_live, fn_r_live) / 12.0, 0.25, 1.0))
+                shear_scale = float(
+                    np.clip(min(fn_l_live, fn_r_live) / 12.0, 0.25, 1.0)
+                )
                 # Prioritize lateral centering when |e_left| > 4.5 cm so normal push clears first
                 # without being fought by trailing-arm bilateral pinch.
                 fwd_scale = 0.35 if abs(err["e_left_pred"]) > 0.045 else 1.0
-                v_fwd = float(np.clip(2.2 * err["e_fwd_pred"], -0.105, 0.105)) * shear_scale * fwd_scale
+                v_fwd = (
+                    float(np.clip(2.2 * err["e_fwd_pred"], -0.105, 0.105))
+                    * shear_scale
+                    * fwd_scale
+                )
                 # When lateral push behind CoM (r_fwd < 0) would create yaw torque opposing a large
                 # yaw error (e_left * e_yaw > 0), prioritize yaw alignment first so the tank never
                 # spins further off-angle or gets shoved away!
-                yaw_conflict = (
-                    abs(err["e_yaw_pred"]) > math.radians(5.5)
-                    and (err["e_left_pred"] * err["e_yaw_pred"] > 0.0)
+                yaw_conflict = abs(err["e_yaw_pred"]) > math.radians(5.5) and (
+                    err["e_left_pred"] * err["e_yaw_pred"] > 0.0
                 )
                 lat_scale = 0.20 if yaw_conflict else 1.0
-                v_left = float(np.clip(2.0 * err["e_left_pred"], -0.095, 0.095)) * lat_scale
+                v_left = (
+                    float(np.clip(2.0 * err["e_left_pred"], -0.095, 0.095)) * lat_scale
+                )
                 v_des = v_fwd * u_fwd + v_left * u_left
                 w_des = float(np.clip(2.9 * err["e_yaw_pred"], -0.42, 0.42))
 
@@ -2069,7 +2247,9 @@ class PlanarSE2Funnel:
 
                 fn_s = abs(float(np.dot(f_vec, n_w)))
                 f_mag_s = float(np.linalg.norm(f_vec))
-                tfn_s = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(s, 0.0))
+                tfn_s = float(
+                    getattr(self.env.task, "_filtered_tank_fn", {}).get(s, 0.0)
+                )
                 f_eff_s = max(f_mag_s, tfn_s)
                 live_clr, bd_s, _, _, _ = self.ik.clearance_breakdown(
                     self.env.data, s, allow_tank_contact=True
@@ -2083,10 +2263,14 @@ class PlanarSE2Funnel:
                     and abs(err["e_left_pred"]) <= 0.025
                     and abs(err["e_yaw_pred"]) <= math.radians(5.0)
                 )
-                is_trailing = (not pure_pull) and vn_rig > 0.012 and (
-                    abs(err["e_left_pred"]) > 0.025
-                    or abs(err["e_yaw_pred"]) > math.radians(3.2)
-                    or abs(v_fwd) < 0.040
+                is_trailing = (
+                    (not pure_pull)
+                    and vn_rig > 0.012
+                    and (
+                        abs(err["e_left_pred"]) > 0.025
+                        or abs(err["e_yaw_pred"]) > math.radians(3.2)
+                        or abs(v_fwd) < 0.040
+                    )
                 )
                 if is_trailing:
                     eff_sq = 8.0
@@ -2095,27 +2279,41 @@ class PlanarSE2Funnel:
                 else:
                     eff_sq = squeeze_target_n
                 if fn_s > eff_sq + 5.0 or f_eff_s > f_hard_n:
-                    vn_adm = min(0.055, 0.005 * max(fn_s - eff_sq, f_eff_s - f_hard_n + 2.0))
+                    vn_adm = min(
+                        0.055, 0.005 * max(fn_s - eff_sq, f_eff_s - f_hard_n + 2.0)
+                    )
                 else:
                     vn_adm = -float(np.clip(0.0038 * (eff_sq - fn_s), -0.026, 0.044))
                 # Keep trailing arm lightly in contact (never fly away into open air at fn_s = 0 N),
                 # while still yielding freely whenever fn_s >= 9 N.
                 if vn_rig > 0.0:
                     vn_rig = vn_rig * float(np.clip((fn_s - 2.0) / 8.0, 0.0, 1.0))
-                vn_tot = float(np.clip(vn_rig + vn_adm, -0.068 if fn_s >= 15.0 else -0.095, 0.075))
+                vn_tot = float(
+                    np.clip(vn_rig + vn_adm, -0.068 if fn_s >= 15.0 else -0.095, 0.075)
+                )
                 v_z = float(np.clip(2.5 * (p_w[2] - p_pad[2]), -0.025, 0.025))
                 # Only guard against tangential creep TOWARD the robot-facing flash lip (never fight pull!).
                 err_tan = (p_w - p_pad) - float(np.dot(p_w - p_pad, n_w)) * n_w
                 err_tan[2] = 0.0
                 v_drift = (
                     np.clip(1.0 * err_tan, -0.015, 0.015)
-                    if (float(np.linalg.norm(err_tan)) > 0.030 and float(np.dot(err_tan, u_fwd)) > 0.0)
+                    if (
+                        float(np.linalg.norm(err_tan)) > 0.030
+                        and float(np.dot(err_tan, u_fwd)) > 0.0
+                    )
                     else np.zeros(3, dtype=np.float64)
                 )
-                v_cmd = vn_tot * n_w + vt_rig + v_drift + np.array([0.0, 0.0, v_z], dtype=np.float64)
+                v_cmd = (
+                    vn_tot * n_w
+                    + vt_rig
+                    + v_drift
+                    + np.array([0.0, 0.0, v_z], dtype=np.float64)
+                )
 
                 sm_s = 0.0072
-                tbl_d = next((v for k, v in bd_s.items() if "tab" in k or "tbl" in k), 1.0)
+                tbl_d = next(
+                    (v for k, v in bd_s.items() if "tab" in k or "tbl" in k), 1.0
+                )
                 if tbl_d < 0.042:
                     v_cmd[2] = max(float(v_cmd[2]), 0.18)
                 if tclr_live < 0.0068 and tbl_d >= 0.042:
@@ -2184,8 +2382,14 @@ class PlanarSE2Funnel:
             p_tr, _ = self.env.get_site_pose(self.env.tcp_site_id["R"])
             clr_l = float(np.dot(p_pl - p_wl_rel, n_wl))
             clr_r = float(np.dot(p_pr - p_wr_rel, n_wr))
-            d_fl_l = min(self._flash_min_dist(p_pl, flash_verts), self._flash_min_dist(p_tl, flash_verts))
-            d_fl_r = min(self._flash_min_dist(p_pr, flash_verts), self._flash_min_dist(p_tr, flash_verts))
+            d_fl_l = min(
+                self._flash_min_dist(p_pl, flash_verts),
+                self._flash_min_dist(p_tl, flash_verts),
+            )
+            d_fl_r = min(
+                self._flash_min_dist(p_pr, flash_verts),
+                self._flash_min_dist(p_tr, flash_verts),
+            )
             lat_l = abs(float(np.dot(p_pl - p_base, u_left)))
             lat_r = abs(float(np.dot(p_pr - p_base, u_left)))
             done_l = (clr_l >= 0.125 and d_fl_l >= 0.065) or lat_l > 0.66
@@ -2240,6 +2444,47 @@ class PlanarSE2Funnel:
         self._settle_tank(q_park, step_cb)
         return True
 
+    def _quantize_commands_f32(self) -> None:
+        """Snap queued arm/gripper commands to CompactPhysicsTape float32 precision.
+
+        Preserves ``_vel_ff_hold_arms`` and explicit ``_qd_explicit`` / ``_qd_cmd`` in
+        both ``MIT_PHASE4`` and ``POSITION_FF`` so open-loop replay matches rollout.
+        """
+        for side in ("L", "R"):
+            q_f32 = np.asarray(self.env._q_cmd[side], dtype=np.float32).astype(
+                np.float64
+            )
+            qd_explicit = bool(self.env._qd_explicit.get(side, False))
+            qd_saved = self.env._qd_cmd[side].copy() if qd_explicit else None
+            hold_saved = side in self.env._vel_ff_hold_arms
+            self.env.command_arm(
+                side,
+                q_f32,
+                qd_des=qd_saved,
+                hold_contact=hold_saved,
+            )
+            self.env.command_gripper(
+                side, float(np.float32(self.env._grip_cmd_frac[side]))
+            )
+
+    def _wrap_f32_step_cb(
+        self,
+        step_cb: Callable[[SkillPhase], None],
+    ) -> Callable[[SkillPhase], None]:
+        """Wrap ``step_cb`` so every rollout tick executes exact float32 VLA tape commands."""
+        if getattr(step_cb, "_f32_quantized", False) or getattr(
+            step_cb, "_f32_wrapped", False
+        ):
+            return step_cb
+
+        def _wrapped(phase: SkillPhase) -> None:
+            self._quantize_commands_f32()
+            step_cb(phase)
+
+        _wrapped._f32_quantized = True  # type: ignore[attr-defined]
+        _wrapped._f32_wrapped = True  # type: ignore[attr-defined]
+        return _wrapped
+
     def align_to_basin(
         self,
         basin: Any,
@@ -2248,6 +2493,7 @@ class PlanarSE2Funnel:
         max_cycles: int = 4,
     ) -> dict[str, Any]:
         """Center and orient the SX12-2 tank strictly inside ``basin`` with zero metal/flash contact."""
+        step_cb = self._wrap_f32_step_cb(step_cb)
         self._ensure_wall_cache()
         q_ready = {s: self.env.get_arm_qpos(s).copy() for s in ("L", "R")}
 
@@ -2283,10 +2529,12 @@ class PlanarSE2Funnel:
                     f_arm, f_face, f_x, f_z, f_hint = pick_f
                     if self._single_arm_push(
                         f_arm,
-                        lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: self._eval_wall_frame(
-                            fa, ff, fx, fz, fh
+                        lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: (
+                            self._eval_wall_frame(fa, ff, fx, fz, fh)
                         ),
-                        done_fn=lambda: self._pose_and_pred_errors(basin)["e_fwd_pred"] <= 0.008,
+                        done_fn=lambda: (
+                            self._pose_and_pred_errors(basin)["e_fwd_pred"] <= 0.008
+                        ),
                         rem_fn=lambda: self._pose_and_pred_errors(basin)["e_fwd_pred"],
                         q_ready=q_ready,
                         step_cb=step_cb,
@@ -2335,7 +2583,9 @@ class PlanarSE2Funnel:
                         break
 
                 if picked_single is not None and (
-                    abs(e_left) > left_tol or e_fwd < -fwd_tol or abs(e_yaw) > yaw_tol_rad
+                    abs(e_left) > left_tol
+                    or e_fwd < -fwd_tol
+                    or abs(e_yaw) > yaw_tol_rad
                 ):
                     push_arm, s_push, (lat_face, lat_y, lat_z, lat_hint) = picked_single
                     # Pure normal lateral pre-center push brings extreme off-center drops directly
@@ -2353,17 +2603,24 @@ class PlanarSE2Funnel:
                         if (el_p >= -0.020) if want_neg else (el_p <= 0.020):
                             return True
                         # Stop before overshooting yaw across 0 deg or growing yaw beyond 14 deg!
-                        if abs(e_yaw_start) >= math.radians(4.0) and (e_yaw_start * ey_p <= 0.0):
+                        if abs(e_yaw_start) >= math.radians(4.0) and (
+                            e_yaw_start * ey_p <= 0.0
+                        ):
                             return True
-                        return abs(ey_p) > math.radians(14.0) and abs(el_p) < e_left_start - 0.020
+                        return (
+                            abs(ey_p) > math.radians(14.0)
+                            and abs(el_p) < e_left_start - 0.020
+                        )
 
                     if self._single_arm_push(
                         push_arm,
-                        lambda pa=push_arm, lf=lat_face, ly=lat_y, lz=lat_z, lh=lat_hint: self._eval_wall_frame(
-                            pa, lf, ly, lz, lh
+                        lambda pa=push_arm, lf=lat_face, ly=lat_y, lz=lat_z, lh=lat_hint: (
+                            self._eval_wall_frame(pa, lf, ly, lz, lh)
                         ),
                         done_fn=_lat_done,
-                        rem_fn=lambda: abs(self._pose_and_pred_errors(basin)["e_left_pred"]),
+                        rem_fn=lambda: abs(
+                            self._pose_and_pred_errors(basin)["e_left_pred"]
+                        ),
                         q_ready=q_ready,
                         step_cb=step_cb,
                         max_push_ticks=160,
@@ -2376,11 +2633,15 @@ class PlanarSE2Funnel:
                         f_arm, f_face, f_x, f_z, f_hint = pick_f
                         if self._single_arm_push(
                             f_arm,
-                            lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: self._eval_wall_frame(
-                                fa, ff, fx, fz, fh
+                            lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: (
+                                self._eval_wall_frame(fa, ff, fx, fz, fh)
                             ),
-                            done_fn=lambda: self._pose_and_pred_errors(basin)["e_fwd_pred"] <= 0.008,
-                            rem_fn=lambda: self._pose_and_pred_errors(basin)["e_fwd_pred"],
+                            done_fn=lambda: (
+                                self._pose_and_pred_errors(basin)["e_fwd_pred"] <= 0.008
+                            ),
+                            rem_fn=lambda: self._pose_and_pred_errors(basin)[
+                                "e_fwd_pred"
+                            ],
                             q_ready=q_ready,
                             step_cb=step_cb,
                             max_push_ticks=180,
@@ -2392,7 +2653,9 @@ class PlanarSE2Funnel:
                 break
 
         final_err = self._pose_and_pred_errors(basin)
-        in_basin = bool(basin.contains(final_err["tx"], final_err["ty"], final_err["tyaw"]))
+        in_basin = bool(
+            basin.contains(final_err["tx"], final_err["ty"], final_err["tyaw"])
+        )
         err_xy_final = float(final_err["err_xy"])
         err_yaw_final_deg = abs(math.degrees(final_err["e_yaw"]))
 
@@ -2426,8 +2689,10 @@ class PlanarSE2Funnel:
             init_eq_active = self.env.data.eq_active.astype(np.uint8).copy()
             steps: list[dict[str, Any]] = []
 
-            def _step_cb(phase: SkillPhase) -> None:
+            def _raw_step_cb(phase: SkillPhase) -> None:
                 steps.append(self.env.step_control(n_substeps=10, phase=phase))
+
+            _step_cb = self._wrap_f32_step_cb(_raw_step_cb)
 
             _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
 
@@ -2456,7 +2721,7 @@ class PlanarSE2Funnel:
             failure_reason = ""
             if not info["in_basin"]:
                 failure_reason = (
-                    f"funnel_out_of_basin(xy={info['err_xy_final_m']*1000:.1f}mm,"
+                    f"funnel_out_of_basin(xy={info['err_xy_final_m'] * 1000:.1f}mm,"
                     f"yaw={info['err_yaw_final_deg']:.1f}deg)"
                 )
             elif not no_broken:

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,9 @@ import numpy as np
 from feibian.tank_deflash.real2sim.mcap_loader import (
     ARM_IDS,
     DEFAULT_STEREO_CALIB_PATH,
+    DEFAULT_WRIST_INTRINSICS_PATH,
     REAL_JOINT_NAMES,
+    D405WristUndistorter,
     StereoLeftUndistorter,
     decode_h264_rgb,
     load_real_episode,
@@ -28,7 +31,169 @@ from feibian.tank_deflash.real2sim.mit_controller import (
     PHASE4_ARM_KP,
 )
 
+try:
+    from rlinf.utils.logging import get_logger as _get_rlinf_logger
+
+    _LOGGER = _get_rlinf_logger()
+except Exception:
+    _LOGGER = logging.getLogger("real2sim.vla_contract")
+
 CONTRACT_VERSION = "2.0-real2sim2real"
+CONTRACT_VERSION_20 = "2.0-real2sim2real"
+CONTRACT_VERSION_21 = "2.1-batch-datagen"
+SUPPORTED_CONTRACT_VERSIONS: tuple[str, ...] = (
+    CONTRACT_VERSION_20,
+    CONTRACT_VERSION_21,
+)
+
+STATE_28_INDICES: tuple[int, ...] = (
+    tuple(range(0, 14)) + (42, 43) + tuple(range(44, 56))
+)
+CAMERAS_20: tuple[str, ...] = ("head_cam", "L_wrist_cam", "R_wrist_cam")
+CAMERAS_21: tuple[str, ...] = ("cam_high", "wrist_left", "wrist_right")
+CAMERA_MAP_20_TO_21: dict[str, str] = {
+    "head_cam": "cam_high",
+    "L_wrist_cam": "wrist_left",
+    "R_wrist_cam": "wrist_right",
+}
+CAMERA_MAP_21_TO_20: dict[str, str] = {v: k for k, v in CAMERA_MAP_20_TO_21.items()}
+STATION_CROP_PRESETS: dict[str, tuple[float, float, float]] = {
+    "6214": (0.28, 0.0, 0.298),
+    "0980": (0.15, 0.10, 0.0),
+}
+DEFAULT_PROMPT_20 = (
+    "stabilize the G426 fuel tank with silicone pad and peel off the HDPE flash"
+)
+SKILL_PROMPTS_21: dict[str, str] = {
+    "peel_long_fixed": (
+        "stabilize the SX12-2 fuel tank with the silicone pad and peel off the long HDPE flash"
+    ),
+    "peel_short_fixed": (
+        "stabilize the SX12-2 fuel tank with the silicone pad and peel off the short HDPE flash"
+    ),
+    "align_south_fixed": (
+        "align the SX12-2 fuel tank into the south deflashing workspace using bimanual silicone pads"
+    ),
+    "full_station_cycle": (
+        "align the SX12-2 fuel tank, stabilize with the silicone pad, and peel off both long and short HDPE flash"
+    ),
+    "recovery_peel": (
+        "recover grasp alignment, stabilize the SX12-2 fuel tank, and cleanly peel off the HDPE flash"
+    ),
+    "funnel_south_drop": (
+        "funnel the dropped SX12-2 fuel tank into the south long-flash feasible basin using bimanual silicone pads"
+    ),
+    "funnel_west_align": (
+        "funnel the skewed SX12-2 fuel tank into the west short-flash feasible basin using bimanual silicone pads"
+    ),
+    "peel_short_west": (
+        "stabilize the SX12-2 fuel tank from the west corridor with the silicone pad and peel off the short HDPE flash in two stages"
+    ),
+    "chained_south_cycle": (
+        "funnel the dropped SX12-2 fuel tank into the south basin, stabilize with the silicone pad, and peel off the long HDPE flash"
+    ),
+    "chained_west_cycle": (
+        "funnel the skewed SX12-2 fuel tank into the west basin, stabilize with the silicone pad, and peel off the short HDPE flash"
+    ),
+}
+DEFAULT_PROMPT_21 = SKILL_PROMPTS_21["peel_long_fixed"]
+
+
+@dataclass(frozen=True)
+class ContractProfile:
+    """Canonical VLA observation/action wire contract shared across datagen, eval, and deploy."""
+
+    contract_version: str
+    state_dim: int
+    action_dim: int
+    cameras: tuple[str, ...]
+    image_size: tuple[int, int] = (224, 224)
+    control_hz: int = 25
+    default_task_prompt: str = DEFAULT_PROMPT_20
+    default_station: str = "6214"
+
+
+CONTRACT_PROFILES: dict[str, ContractProfile] = {
+    CONTRACT_VERSION_20: ContractProfile(
+        contract_version=CONTRACT_VERSION_20,
+        state_dim=56,
+        action_dim=16,
+        cameras=CAMERAS_20,
+        default_task_prompt=DEFAULT_PROMPT_20,
+        default_station="6214",
+    ),
+    CONTRACT_VERSION_21: ContractProfile(
+        contract_version=CONTRACT_VERSION_21,
+        state_dim=28,
+        action_dim=16,
+        cameras=CAMERAS_21,
+        default_task_prompt=DEFAULT_PROMPT_21,
+        default_station="0980",
+    ),
+}
+
+
+def get_contract_profile(contract_version: str) -> ContractProfile:
+    """Return the canonical ContractProfile for a supported contract version."""
+    if contract_version not in CONTRACT_PROFILES:
+        raise ValueError(
+            f"Unsupported contract_version {contract_version!r} "
+            f"(expected one of {sorted(CONTRACT_PROFILES)})"
+        )
+    return CONTRACT_PROFILES[contract_version]
+
+
+def pack_state_for_contract(
+    state_56: np.ndarray,
+    contract_version: str = CONTRACT_VERSION_20,
+) -> np.ndarray:
+    """Pack a 56D proprioceptive state (1D or 2D batch) for the target contract."""
+    profile = get_contract_profile(contract_version)
+    arr = np.asarray(state_56, dtype=np.float32)
+    if arr.shape[-1] == profile.state_dim:
+        return arr
+    if arr.shape[-1] == 56 and profile.state_dim == 28:
+        return arr[..., list(STATE_28_INDICES)].astype(np.float32, copy=False)
+    raise ValueError(
+        f"Cannot pack state with shape {arr.shape} for {profile.contract_version} "
+        f"(expected last dim 56 or {profile.state_dim})"
+    )
+
+
+def map_images_for_contract(
+    images: dict[str, np.ndarray],
+    contract_version: str = CONTRACT_VERSION_20,
+) -> dict[str, np.ndarray]:
+    """Map camera keys between 2.0 (head_cam/L_wrist_cam/R_wrist_cam) and 2.1 (cam_high/wrist_left/wrist_right)."""
+    profile = get_contract_profile(contract_version)
+    if set(profile.cameras).issubset(images.keys()):
+        return {cam: images[cam] for cam in profile.cameras}
+    if profile.cameras == CAMERAS_21:
+        mapped = {CAMERA_MAP_20_TO_21.get(k, k): v for k, v in images.items()}
+    else:
+        mapped = {CAMERA_MAP_21_TO_20.get(k, k): v for k, v in images.items()}
+    missing = [c for c in profile.cameras if c not in mapped]
+    if missing:
+        raise KeyError(
+            f"Missing required cameras {missing} for {profile.contract_version} "
+            f"(provided: {sorted(images.keys())})"
+        )
+    return {cam: mapped[cam] for cam in profile.cameras}
+
+
+def resolve_task_prompt(
+    skill_or_mode: str | None = None,
+    *,
+    contract_version: str = CONTRACT_VERSION_21,
+) -> str:
+    """Resolve canonical task prompt for a skill/init_mode and contract version."""
+    if skill_or_mode is not None:
+        key = str(skill_or_mode).strip()
+        if key in SKILL_PROMPTS_21:
+            return SKILL_PROMPTS_21[key]
+    return get_contract_profile(contract_version).default_task_prompt
+
+
 _FK_MODEL_CACHE: dict[Path, tuple[Any, Any, list[int], dict[str, int]]] = {}
 
 
@@ -61,21 +226,53 @@ class VlaContractSpec:
 
     control_hz: int = 25  # 20 or 25 Hz (divides 50 Hz state & 250 Hz cmd cleanly)
     image_size: tuple[int, int] = (224, 224)  # (W, H) RGB uint8
-    cameras: tuple[str, ...] = ("head_cam", "L_wrist_cam", "R_wrist_cam")
+    cameras: tuple[str, ...] = CAMERAS_20
     stereo_top_crop_frac: float = 0.28
     stereo_side_crop_frac: float = 0.298
     ft_tare_window_s: float = 0.50
-    causal_camera_alignment: bool = True  # True: sample latest frame arrived by t (matches real deploy!)
+    causal_camera_alignment: bool = (
+        True  # True: sample latest frame arrived by t (matches real deploy!)
+    )
     latency: CameraLatencySpec = CameraLatencySpec()
     safety: SafetyEnvelope = SafetyEnvelope()
     # Frozen Phase-4 MIT gains (must be identical in DAQ, Sim, and Real Deploy)
     mit_kp_14: tuple[float, ...] = tuple(float(x) for x in PHASE4_ARM_KP)
     mit_kd_14: tuple[float, ...] = tuple(float(x) for x in PHASE4_ARM_KD)
+    stereo_bottom_crop_frac: float = 0.0
+    contract_version: str = CONTRACT_VERSION
+    compact_state: bool = False
+
+    @classmethod
+    def for_contract(
+        cls,
+        contract_version: str = CONTRACT_VERSION_20,
+        *,
+        station: str | None = None,
+    ) -> "VlaContractSpec":
+        """Build a canonical VlaContractSpec preset for 2.0-real2sim2real or 2.1-batch-datagen."""
+        profile = get_contract_profile(contract_version)
+        st_key = station if station is not None else profile.default_station
+        if st_key not in STATION_CROP_PRESETS:
+            raise ValueError(
+                f"Unknown station preset {st_key!r} (expected one of {sorted(STATION_CROP_PRESETS)})"
+            )
+        top_f, bot_f, side_f = STATION_CROP_PRESETS[st_key]
+        return cls(
+            control_hz=profile.control_hz,
+            image_size=profile.image_size,
+            cameras=profile.cameras,
+            stereo_top_crop_frac=top_f,
+            stereo_bottom_crop_frac=bot_f,
+            stereo_side_crop_frac=side_f,
+            contract_version=profile.contract_version,
+            compact_state=(profile.state_dim == 28),
+        )
 
     @property
     def state_dim(self) -> int:
-        # q_arm(14) + dq_arm(14) + tau_arm(14) + grip_pos(2) + ft_L(6) + ft_R(6) = 56
-        return 56
+        # 2.1 compact: q_arm(14) + grip_pos(2) + ft_L(6) + ft_R(6) = 28
+        # 2.0 full:    q_arm(14) + dq_arm(14) + tau_arm(14) + grip_pos(2) + ft_L(6) + ft_R(6) = 56
+        return 28 if self.compact_state else 56
 
     @property
     def action_dim(self) -> int:
@@ -83,24 +280,48 @@ class VlaContractSpec:
         return 16
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "contract_version": CONTRACT_VERSION,
-            "control_hz": self.control_hz,
-            "image_size": list(self.image_size),
-            "cameras": list(self.cameras),
-            "stereo_top_crop_frac": self.stereo_top_crop_frac,
-            "stereo_side_crop_frac": self.stereo_side_crop_frac,
-            "ft_tare_window_s": self.ft_tare_window_s,
-            "causal_camera_alignment": self.causal_camera_alignment,
-            "state_dim": self.state_dim,
-            "state_layout": [
+        if self.compact_state:
+            state_layout = [
+                "q_arm_14 (rad, L[4..10]+R[11..17])",
+                "grip_pos_2 ([0 closed..1 open])",
+                "ft_net_L_6 (N, Nm, 0.5s tared)",
+                "ft_net_R_6 (N, Nm, 0.5s tared)",
+            ]
+        else:
+            state_layout = [
                 "q_arm_14 (rad, L[4..10]+R[11..17])",
                 "dq_arm_14 (rad/s)",
                 "tau_arm_14 (Nm)",
                 "grip_pos_2 ([0 closed..1 open])",
                 "ft_net_L_6 (N, Nm, 0.5s tared)",
                 "ft_net_R_6 (N, Nm, 0.5s tared)",
+            ]
+        lat_by_20 = {
+            "head_cam": [self.latency.head_cam_ms, self.latency.head_cam_jitter_ms],
+            "L_wrist_cam": [
+                self.latency.l_wrist_cam_ms,
+                self.latency.l_wrist_cam_jitter_ms,
             ],
+            "R_wrist_cam": [
+                self.latency.r_wrist_cam_ms,
+                self.latency.r_wrist_cam_jitter_ms,
+            ],
+        }
+        latency_ms = {
+            cam: lat_by_20[CAMERA_MAP_21_TO_20.get(cam, cam)] for cam in self.cameras
+        }
+        return {
+            "contract_version": self.contract_version,
+            "control_hz": self.control_hz,
+            "image_size": list(self.image_size),
+            "cameras": list(self.cameras),
+            "stereo_top_crop_frac": self.stereo_top_crop_frac,
+            "stereo_bottom_crop_frac": self.stereo_bottom_crop_frac,
+            "stereo_side_crop_frac": self.stereo_side_crop_frac,
+            "ft_tare_window_s": self.ft_tare_window_s,
+            "causal_camera_alignment": self.causal_camera_alignment,
+            "state_dim": self.state_dim,
+            "state_layout": state_layout,
             "action_dim": self.action_dim,
             "action_layout": [
                 "q_cmd_arm_14 (MIT target rad, L[4..10]+R[11..17])",
@@ -108,11 +329,7 @@ class VlaContractSpec:
             ],
             "mit_kp_14": list(self.mit_kp_14),
             "mit_kd_14": list(self.mit_kd_14),
-            "latency_ms": {
-                "head_cam": [self.latency.head_cam_ms, self.latency.head_cam_jitter_ms],
-                "L_wrist_cam": [self.latency.l_wrist_cam_ms, self.latency.l_wrist_cam_jitter_ms],
-                "R_wrist_cam": [self.latency.r_wrist_cam_ms, self.latency.r_wrist_cam_jitter_ms],
-            },
+            "latency_ms": latency_ms,
             "safety": {
                 "max_joint_step_rad": self.safety.max_joint_step_rad,
                 "max_wrist_torque_nm": self.safety.max_wrist_torque_nm,
@@ -151,16 +368,24 @@ class CameraDelayBuffer:
             q.clear()
 
     def push(self, cam: str, capture_time_s: float, rgb: np.ndarray) -> None:
-        delay = self.nominal_s[cam]
+        key = CAMERA_MAP_21_TO_20.get(cam, cam)
+        delay = self.nominal_s[key]
         if self.randomize:
-            delay = max(0.0, delay + float(self.rng.uniform(-self.jitter_s[cam], self.jitter_s[cam])))
+            delay = max(
+                0.0,
+                delay
+                + float(self.rng.uniform(-self.jitter_s[key], self.jitter_s[key])),
+            )
         arrive_time_s = capture_time_s + delay
-        self._buf[cam].append((arrive_time_s, rgb))
+        self._buf[key].append((arrive_time_s, rgb))
 
     def get_latest(self, cam: str, query_time_s: float) -> np.ndarray:
-        q = self._buf[cam]
+        key = CAMERA_MAP_21_TO_20.get(cam, cam)
+        q = self._buf[key]
         if not q:
-            raise RuntimeError(f"CameraDelayBuffer[{cam}] is empty at t={query_time_s:.3f}s")
+            raise RuntimeError(
+                f"CameraDelayBuffer[{cam}] is empty at t={query_time_s:.3f}s"
+            )
         chosen = q[0][1]
         for arrive_t, img in q:
             if arrive_t <= query_time_s + 1e-9:
@@ -179,13 +404,17 @@ def sanitize_and_clip_action(
     act = np.asarray(raw_action_16, dtype=np.float64).reshape(16).copy()
     if not np.all(np.isfinite(act)):
         raise ValueError("Non-finite policy action detected")
-    dq = np.clip(act[:14] - prev_q_cmd_14, -safety.max_joint_step_rad, safety.max_joint_step_rad)
+    dq = np.clip(
+        act[:14] - prev_q_cmd_14, -safety.max_joint_step_rad, safety.max_joint_step_rad
+    )
     act[:14] = prev_q_cmd_14 + dq
     act[14:16] = np.clip(act[14:16], 0.0, 1.0)
     return act.astype(np.float32)
 
 
-def _resample_piecewise_const(t_grid: np.ndarray, src_t: np.ndarray, src_v: np.ndarray, default_val: float) -> np.ndarray:
+def _resample_piecewise_const(
+    t_grid: np.ndarray, src_t: np.ndarray, src_v: np.ndarray, default_val: float
+) -> np.ndarray:
     out = np.full(len(t_grid), default_val, dtype=np.float64)
     if len(src_t) == 0:
         return out
@@ -210,7 +439,11 @@ def _get_fk_context(
         model = mujoco.MjModel.from_xml_path(str(xml_path))
         data = mujoco.MjData(model)
         qadr = [
-            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+            int(
+                model.jnt_qposadr[
+                    mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
+                ]
+            )
             for jn in REAL_JOINT_NAMES
         ]
         ft_sid = {
@@ -322,6 +555,28 @@ def compensate_real_ft_gravity(
     return ft_net, True
 
 
+def load_wrist_undistorters(
+    wrist_intrinsics_json: Path | str | None = DEFAULT_WRIST_INTRINSICS_PATH,
+) -> dict[str, D405WristUndistorter]:
+    """Load L/R D405 wrist undistorters when JSON exists; log an explicit warning if absent."""
+    if wrist_intrinsics_json is None:
+        _LOGGER.warning(
+            "wrist_intrinsics_json is None; wrist camera frames will NOT be undistorted."
+        )
+        return {}
+    wpath = Path(wrist_intrinsics_json)
+    if not wpath.is_file():
+        _LOGGER.warning(
+            "D405 wrist intrinsics JSON missing at %s; wrist camera frames will NOT be undistorted.",
+            wpath,
+        )
+        return {}
+    return {
+        wcam: D405WristUndistorter.from_json(wpath, cam_name=wcam)
+        for wcam in ("L_wrist_cam", "R_wrist_cam")
+    }
+
+
 def export_real_mcap_to_vla_h5(
     mcap_path: Path | str,
     out_h5_path: Path | str,
@@ -330,13 +585,18 @@ def export_real_mcap_to_vla_h5(
     decode_images: bool = True,
     ft_gravity_calib_path: Path | str | None = FT_CALIBRATION,
     ft_calib: dict[str, Any] | None = None,
+    wrist_intrinsics_json: Path | str | None = DEFAULT_WRIST_INTRINSICS_PATH,
 ) -> dict[str, Any]:
     """Convert one raw 6214 MCAP episode into the unified 4-end VLA HDF5 contract."""
     ep = load_real_episode(mcap_path, load_video_bytes=decode_images)
     undist = StereoLeftUndistorter.from_json(
         calib_path,
         top_crop_frac=spec.stereo_top_crop_frac,
+        bottom_crop_frac=spec.stereo_bottom_crop_frac,
         side_crop_frac=spec.stereo_side_crop_frac,
+    )
+    wrist_undist = (
+        load_wrist_undistorters(wrist_intrinsics_json) if decode_images else {}
     )
 
     if ft_calib is None and ft_gravity_calib_path is not None:
@@ -353,21 +613,41 @@ def export_real_mcap_to_vla_h5(
 
     # Interpolate proprioception onto header.stamp grid
     q_all = np.column_stack(
-        [np.interp(t_grid, ep.state_t, ep.state_q[:, j]) for j in range(ep.state_q.shape[1])]
+        [
+            np.interp(t_grid, ep.state_t, ep.state_q[:, j])
+            for j in range(ep.state_q.shape[1])
+        ]
     )
     arm_cols = list(ARM_IDS)
     q_arm = q_all[:, arm_cols]
-    dq_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_dq[:, j]) for j in arm_cols])
-    tau_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_tau[:, j]) for j in arm_cols])
+    dq_arm = np.column_stack(
+        [np.interp(t_grid, ep.state_t, ep.state_dq[:, j]) for j in arm_cols]
+    )
+    tau_arm = np.column_stack(
+        [np.interp(t_grid, ep.state_t, ep.state_tau[:, j]) for j in arm_cols]
+    )
 
-    grip_l = np.clip(np.interp(t_grid, ep.grip_state_t["L"], ep.grip_state_pos["L"]) / 0.050, 0.0, 1.0)
-    grip_r = np.clip(np.interp(t_grid, ep.grip_state_t["R"], ep.grip_state_pos["R"]) / 0.050, 0.0, 1.0)
+    grip_l = np.clip(
+        np.interp(t_grid, ep.grip_state_t["L"], ep.grip_state_pos["L"]) / 0.050,
+        0.0,
+        1.0,
+    )
+    grip_r = np.clip(
+        np.interp(t_grid, ep.grip_state_t["R"], ep.grip_state_pos["R"]) / 0.050,
+        0.0,
+        1.0,
+    )
 
     # Dynamic pose-dependent 6-axis F/T gravity compensation via FK + Probe-1 calib (clean fallback if unavailable)
     ft_net: dict[str, np.ndarray] = {}
     ft_comp_flags: list[bool] = []
     for side in ("L", "R"):
-        ft_raw = np.column_stack([np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k]) for k in range(6)])
+        ft_raw = np.column_stack(
+            [
+                np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k])
+                for k in range(6)
+            ]
+        )
         ft_side, did_comp = compensate_real_ft_gravity(
             t_grid,
             q_all,
@@ -381,25 +661,52 @@ def export_real_mcap_to_vla_h5(
         ft_comp_flags.append(did_comp)
     ft_gravity_compensated = all(ft_comp_flags)
 
-    obs_state = np.concatenate(
-        [q_arm, dq_arm, tau_arm, grip_l[:, None], grip_r[:, None], ft_net["L"], ft_net["R"]],
+    obs_state_56 = np.concatenate(
+        [
+            q_arm,
+            dq_arm,
+            tau_arm,
+            grip_l[:, None],
+            grip_r[:, None],
+            ft_net["L"],
+            ft_net["R"],
+        ],
         axis=1,
     ).astype(np.float32)
+    obs_state = (
+        obs_state_56[:, list(STATE_28_INDICES)] if spec.compact_state else obs_state_56
+    )
 
     # Actions: MIT target q_cmd_arm(14) + gripper cmd(2)
     # Sample nearest cmd_t >= t_grid (the command active for the step starting at t_grid)
-    q_cmd = np.column_stack([np.interp(t_grid, ep.cmd_t, ep.cmd_q[:, k]) for k in range(14)])
+    q_cmd = np.column_stack(
+        [np.interp(t_grid, ep.cmd_t, ep.cmd_q[:, k]) for k in range(14)]
+    )
     gc_l = np.clip(
-        _resample_piecewise_const(t_grid, ep.grip_cmd_t["L"], ep.grip_cmd_pos["L"], float(ep.grip_state_pos["L"][0])) / 0.050,
+        _resample_piecewise_const(
+            t_grid,
+            ep.grip_cmd_t["L"],
+            ep.grip_cmd_pos["L"],
+            float(ep.grip_state_pos["L"][0]),
+        )
+        / 0.050,
         0.0,
         1.0,
     )
     gc_r = np.clip(
-        _resample_piecewise_const(t_grid, ep.grip_cmd_t["R"], ep.grip_cmd_pos["R"], float(ep.grip_state_pos["R"][0])) / 0.050,
+        _resample_piecewise_const(
+            t_grid,
+            ep.grip_cmd_t["R"],
+            ep.grip_cmd_pos["R"],
+            float(ep.grip_state_pos["R"][0]),
+        )
+        / 0.050,
         0.0,
         1.0,
     )
-    action = np.concatenate([q_cmd, gc_l[:, None], gc_r[:, None]], axis=1).astype(np.float32)
+    action = np.concatenate([q_cmd, gc_l[:, None], gc_r[:, None]], axis=1).astype(
+        np.float32
+    )
 
     # Images: decode unique needed frames (with causal log_time or zero-lag header.stamp alignment)
     out_w, out_h = spec.image_size
@@ -407,34 +714,48 @@ def export_real_mcap_to_vla_h5(
     cam_align_lags_ms: dict[str, float] = {}
     if decode_images and ep.cam_h264 is not None:
         for cam in spec.cameras:
+            src_cam = CAMERA_MAP_21_TO_20.get(cam, cam)
             # Causal: use arrival time (cam_log_t); non-causal: use capture time (cam_t)
-            ref_t = ep.cam_log_t[cam] if spec.causal_camera_alignment else ep.cam_t[cam]
-            idxs = np.clip(np.searchsorted(ref_t, t_grid, side="right") - 1, 0, len(ref_t) - 1)
-            cam_align_lags_ms[cam] = float(np.median((t_grid - ep.cam_t[cam][idxs]) * 1e3))
+            ref_t = (
+                ep.cam_log_t[src_cam]
+                if spec.causal_camera_alignment
+                else ep.cam_t[src_cam]
+            )
+            idxs = np.clip(
+                np.searchsorted(ref_t, t_grid, side="right") - 1, 0, len(ref_t) - 1
+            )
+            cam_align_lags_ms[cam] = float(
+                np.median((t_grid - ep.cam_t[src_cam][idxs]) * 1e3)
+            )
             cache: dict[int, np.ndarray] = {}
             arr_out = np.zeros((n_steps, out_h, out_w, 3), dtype=np.uint8)
             for step_i, fidx in enumerate(idxs):
                 fi = int(fidx)
                 if fi not in cache:
-                    rgb = decode_h264_rgb(ep.cam_h264[cam][fi])
-                    if cam == "head_cam":
+                    rgb = decode_h264_rgb(ep.cam_h264[src_cam][fi])
+                    if src_cam == "head_cam":
                         rgb = undist.undistort_and_crop(rgb)
+                    elif src_cam in wrist_undist:
+                        rgb = wrist_undist[src_cam].undistort(rgb)
                     import cv2
 
-                    cache[fi] = cv2.resize(rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                    cache[fi] = cv2.resize(
+                        rgb, (out_w, out_h), interpolation=cv2.INTER_AREA
+                    )
                 arr_out[step_i] = cache[fi]
             obs_imgs[cam] = arr_out
 
     out_p = Path(out_h5_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(out_p, "w") as h5f:
-        h5f.attrs["contract_version"] = CONTRACT_VERSION
+        h5f.attrs["contract_version"] = spec.contract_version
         h5f.attrs["source"] = "real_6214_mcap"
         h5f.attrs["episode_name"] = ep.name
         h5f.attrs["control_hz"] = spec.control_hz
         h5f.attrs["num_steps"] = n_steps
         h5f.attrs["spec_json"] = json.dumps(spec.to_dict(), sort_keys=True)
         h5f.attrs["ft_gravity_compensated"] = bool(ft_gravity_compensated)
+        h5f.attrs["wrist_undistorted"] = bool(wrist_undist)
         h5f.attrs["complete"] = True
 
         g_obs = h5f.create_group("obs")
@@ -445,8 +766,12 @@ def export_real_mcap_to_vla_h5(
 
         g_act = h5f.create_group("action")
         g_act.create_dataset("mit_cmd", data=action, compression="lzf")
-        g_act.create_dataset("mit_kp", data=np.asarray(spec.mit_kp_14, dtype=np.float32))
-        g_act.create_dataset("mit_kd", data=np.asarray(spec.mit_kd_14, dtype=np.float32))
+        g_act.create_dataset(
+            "mit_kp", data=np.asarray(spec.mit_kp_14, dtype=np.float32)
+        )
+        g_act.create_dataset(
+            "mit_kd", data=np.asarray(spec.mit_kd_14, dtype=np.float32)
+        )
 
     return {
         "out_path": str(out_p),
@@ -455,7 +780,12 @@ def export_real_mcap_to_vla_h5(
         "state_shape": list(obs_state.shape),
         "action_shape": list(action.shape),
         "image_shapes": {k: list(v.shape) for k, v in obs_imgs.items()},
-        "effective_cam_age_p50_ms": {k: round(v, 1) for k, v in cam_align_lags_ms.items()},
+        "effective_cam_age_p50_ms": {
+            k: round(v, 1) for k, v in cam_align_lags_ms.items()
+        },
         "ft_gravity_compensated": bool(ft_gravity_compensated),
-        "finite_ok": bool(np.all(np.isfinite(obs_state)) and np.all(np.isfinite(action))),
+        "wrist_undistorted": bool(wrist_undist),
+        "finite_ok": bool(
+            np.all(np.isfinite(obs_state)) and np.all(np.isfinite(action))
+        ),
     }

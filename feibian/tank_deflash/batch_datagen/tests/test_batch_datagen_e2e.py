@@ -92,7 +92,9 @@ def test_sampler_determinism_yaw_convention_and_branching(tmp_path: Path) -> Non
         if sp.skill in (SkillKind.PEEL_LONG_FIXED, SkillKind.FUNNEL_SOUTH_DROP):
             assert abs(sp.tank_yaw_rad) < 0.6
         elif sp.skill in (SkillKind.PEEL_SHORT_WEST, SkillKind.FUNNEL_WEST_ALIGN):
-            delta = abs(((sp.tank_yaw_rad - 0.5 * math.pi + math.pi) % (2 * math.pi)) - math.pi)
+            delta = abs(
+                ((sp.tank_yaw_rad - 0.5 * math.pi + math.pi) % (2 * math.pi)) - math.pi
+            )
             assert delta < 0.6
 
     assert specs1[0] is not None
@@ -147,10 +149,18 @@ def test_ik_reachability_and_real_peel_rollout_replay(tmp_path: Path) -> None:
         ik = GuardedDiffIK(env)
         executor = SkillExecutor(env, ik)
 
-        ok_nom, _ = ik.check_pose_reachability(0.90, -0.24, 0.0, SkillKind.PEEL_LONG_FIXED)
-        ok_short, _ = ik.check_pose_reachability(0.90, -0.24, math.pi, SkillKind.PEEL_SHORT_FIXED)
-        ok_west, _ = ik.check_pose_reachability(0.96, 0.0, 0.5 * math.pi, SkillKind.PEEL_SHORT_WEST)
-        ok_oob, _ = ik.check_pose_reachability(2.50, 2.50, 0.0, SkillKind.PEEL_LONG_FIXED)
+        ok_nom, _ = ik.check_pose_reachability(
+            0.90, -0.24, 0.0, SkillKind.PEEL_LONG_FIXED
+        )
+        ok_short, _ = ik.check_pose_reachability(
+            0.90, -0.24, math.pi, SkillKind.PEEL_SHORT_FIXED
+        )
+        ok_west, _ = ik.check_pose_reachability(
+            0.96, 0.0, 0.5 * math.pi, SkillKind.PEEL_SHORT_WEST
+        )
+        ok_oob, _ = ik.check_pose_reachability(
+            2.50, 2.50, 0.0, SkillKind.PEEL_LONG_FIXED
+        )
         assert ok_nom is True
         assert ok_short is True
         assert ok_west is True
@@ -176,9 +186,10 @@ def test_ik_reachability_and_real_peel_rollout_replay(tmp_path: Path) -> None:
         gate_ok, reasons = evaluate_quality_gate(tape, QualityGateSpec())
         assert gate_ok, f"Quality gate failed: {reasons}"
         assert float(np.std(tape.tau_arm)) > 0.1
-        assert float(np.max(np.linalg.norm(tape.ft_ext_L[:, :3], axis=-1))) > 5.0 or float(
-            np.max(np.linalg.norm(tape.ft_ext_R[:, :3], axis=-1))
-        ) > 5.0
+        assert (
+            float(np.max(np.linalg.norm(tape.ft_ext_L[:, :3], axis=-1))) > 5.0
+            or float(np.max(np.linalg.norm(tape.ft_ext_R[:, :3], axis=-1))) > 5.0
+        )
 
         tape_path = tmp_path / "ep_000001.h5"
         write_tape_h5(tape, tape_path)
@@ -284,7 +295,10 @@ def test_filament_camera_alignment_and_zero_ssr_crosstalk() -> None:
             vcam.fixedcamid = cid
             mujoco.mjv_updateCamera(env.model, env.data, vcam, scn)
             avg_cam = mujoco.mjv_averageCamera(scn.camera[0], scn.camera[1])
-            err_mm = float(np.linalg.norm(np.asarray(avg_cam.pos) - env.data.cam_xpos[cid])) * 1000.0
+            err_mm = (
+                float(np.linalg.norm(np.asarray(avg_cam.pos) - env.data.cam_xpos[cid]))
+                * 1000.0
+            )
             assert err_mm < 0.001, f"{cam} origin offset {err_mm:.6f} mm >= 0.001 mm"
 
         with SharedSceneRenderer(env.model, backend="filament", calib=calib_95) as r_fl:
@@ -294,7 +308,9 @@ def test_filament_camera_alignment_and_zero_ssr_crosstalk() -> None:
 
         for cam in ("head_cam", "L_wrist_cam", "R_wrist_cam"):
             corr = _sobel_grad_corr(fl_imgs[cam], cl_imgs[cam])
-            assert corr >= 0.70, f"{cam} Filament-vs-Classic gradient corr {corr:.4f} < 0.70"
+            assert corr >= 0.70, (
+                f"{cam} Filament-vs-Classic gradient corr {corr:.4f} < 0.70"
+            )
 
         # Shared multi-camera atlas must have 0.0 pixel SSR crosstalk vs standalone single-camera render
         single_contract = VlaContractConfig(cameras=("head_cam",))
@@ -303,9 +319,13 @@ def test_filament_camera_alignment_and_zero_ssr_crosstalk() -> None:
         ) as r_single:
             single_head = r_single.render_step(env.data)["head_cam"]
         max_crosstalk = float(
-            np.abs(fl_imgs["head_cam"].astype(np.float32) - single_head.astype(np.float32)).max()
+            np.abs(
+                fl_imgs["head_cam"].astype(np.float32) - single_head.astype(np.float32)
+            ).max()
         )
-        assert max_crosstalk == 0.0, f"Expected 0.0 SSR atlas crosstalk, got max diff {max_crosstalk}"
+        assert max_crosstalk == 0.0, (
+            f"Expected 0.0 SSR atlas crosstalk, got max diff {max_crosstalk}"
+        )
     finally:
         env.close()
 
@@ -354,37 +374,86 @@ def test_filament_visual_dr_flexcomp_lights_roughness_and_bright_albedo() -> Non
 
         # 2. Live <flexcomp> albedo DR (darkening & non-clamped brightening, ROI mean_abs_diff > 5.0)
         dr.apply_to_model(
-            m, VisualDRSample(dr_copy_idx=1, is_clean=False, seed=0, flash_albedo_scale=(1.0, 1.0, 1.0))
+            m,
+            VisualDRSample(
+                dr_copy_idx=1,
+                is_clean=False,
+                seed=0,
+                flash_albedo_scale=(1.0, 1.0, 1.0),
+            ),
         )
         im_base = _render_head_fl()
 
         dr.apply_to_model(
-            m, VisualDRSample(dr_copy_idx=1, is_clean=False, seed=1, flash_albedo_scale=(1.0, 0.0, 1.0))
+            m,
+            VisualDRSample(
+                dr_copy_idx=1,
+                is_clean=False,
+                seed=1,
+                flash_albedo_scale=(1.0, 0.0, 1.0),
+            ),
         )
         assert not np.allclose(m.flex_rgba[:, :3], orig_flex_rgba[:, :3])
         im_mag = _render_head_fl()
-        flash_roi = np.abs(im_mag.astype(np.float32) - im_base.astype(np.float32)).max(axis=2) > 2.0
+        flash_roi = (
+            np.abs(im_mag.astype(np.float32) - im_base.astype(np.float32)).max(axis=2)
+            > 2.0
+        )
         assert int(flash_roi.sum()) > 500
 
         dr.apply_to_model(
-            m, VisualDRSample(dr_copy_idx=1, is_clean=False, seed=2, flash_albedo_scale=(0.4, 0.4, 0.4))
+            m,
+            VisualDRSample(
+                dr_copy_idx=1,
+                is_clean=False,
+                seed=2,
+                flash_albedo_scale=(0.4, 0.4, 0.4),
+            ),
         )
         im_dark = _render_head_fl()
         dr.apply_to_model(
-            m, VisualDRSample(dr_copy_idx=1, is_clean=False, seed=3, flash_albedo_scale=(1.8, 1.8, 1.8))
+            m,
+            VisualDRSample(
+                dr_copy_idx=1,
+                is_clean=False,
+                seed=3,
+                flash_albedo_scale=(1.8, 1.8, 1.8),
+            ),
         )
-        assert float(m.flex_rgba[0, 0]) > 1.0, "Bright flash flex_rgba was clamped to 1.0"
+        assert float(m.flex_rgba[0, 0]) > 1.0, (
+            "Bright flash flex_rgba was clamped to 1.0"
+        )
         im_bright = _render_head_fl()
 
-        dark_signed = float((im_dark.astype(np.float32) - im_base.astype(np.float32))[flash_roi].mean())
-        bright_signed = float((im_bright.astype(np.float32) - im_base.astype(np.float32))[flash_roi].mean())
-        assert dark_signed < -5.0, f"Expected flash darkening < -5.0, got {dark_signed:.2f}"
-        assert bright_signed > 5.0, f"Expected flash brightening > +5.0, got {bright_signed:.2f}"
+        dark_signed = float(
+            (im_dark.astype(np.float32) - im_base.astype(np.float32))[flash_roi].mean()
+        )
+        bright_signed = float(
+            (im_bright.astype(np.float32) - im_base.astype(np.float32))[
+                flash_roi
+            ].mean()
+        )
+        assert dark_signed < -5.0, (
+            f"Expected flash darkening < -5.0, got {dark_signed:.2f}"
+        )
+        assert bright_signed > 5.0, (
+            f"Expected flash brightening > +5.0, got {bright_signed:.2f}"
+        )
 
         # 3. Live scene lights DR: intensity, position/direction, and color temperature
-        dr.apply_to_model(m, VisualDRSample(dr_copy_idx=1, is_clean=False, seed=10, ibl_intensity_scale=1.45))
+        dr.apply_to_model(
+            m,
+            VisualDRSample(
+                dr_copy_idx=1, is_clean=False, seed=10, ibl_intensity_scale=1.45
+            ),
+        )
         im_lint = _render_head_fl()
-        assert float(np.abs(im_lint.astype(np.float32) - im_base.astype(np.float32)).mean()) > 1.0
+        assert (
+            float(
+                np.abs(im_lint.astype(np.float32) - im_base.astype(np.float32)).mean()
+            )
+            > 1.0
+        )
 
         dr.apply_to_model(
             m,
@@ -392,20 +461,43 @@ def test_filament_visual_dr_flexcomp_lights_roughness_and_bright_albedo() -> Non
                 dr_copy_idx=1,
                 is_clean=False,
                 seed=11,
-                light_pos_jitter_m=[[0.0, 0.0, 0.0], [0.45, -0.45, 0.0], [0.45, -0.45, -0.2], [-0.45, 0.45, 0.0]],
+                light_pos_jitter_m=[
+                    [0.0, 0.0, 0.0],
+                    [0.45, -0.45, 0.0],
+                    [0.45, -0.45, -0.2],
+                    [-0.45, 0.45, 0.0],
+                ],
             ),
         )
         im_lpos = _render_head_fl()
-        assert float(np.abs(im_lpos.astype(np.float32) - im_base.astype(np.float32)).mean()) > 0.5
+        assert (
+            float(
+                np.abs(im_lpos.astype(np.float32) - im_base.astype(np.float32)).mean()
+            )
+            > 0.5
+        )
 
         dr.apply_to_model(
-            m, VisualDRSample(dr_copy_idx=1, is_clean=False, seed=12, light_diffuse_scale=(1.25, 1.0, 0.75))
+            m,
+            VisualDRSample(
+                dr_copy_idx=1,
+                is_clean=False,
+                seed=12,
+                light_diffuse_scale=(1.25, 1.0, 0.75),
+            ),
         )
         im_lcol = _render_head_fl()
-        assert float(np.abs(im_lcol.astype(np.float32) - im_base.astype(np.float32)).mean()) > 0.3
+        assert (
+            float(
+                np.abs(im_lcol.astype(np.float32) - im_base.astype(np.float32)).mean()
+            )
+            > 0.3
+        )
 
         # 4. Roughness texture compensation (no double-multiplication) & non-clamped table bright albedo
-        mid_tbl = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, "stainless_steel_mat")
+        mid_tbl = mujoco.mj_name2id(
+            m, mujoco.mjtObj.mjOBJ_MATERIAL, "stainless_steel_mat"
+        )
         mid_tank = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, "tank_hdpe_mat")
         dr.apply_to_model(
             m,
@@ -423,7 +515,9 @@ def test_filament_visual_dr_flexcomp_lights_roughness_and_bright_albedo() -> Non
         assert tbl_tmean is not None and tank_tmean is not None
         assert abs(float(m.mat_roughness[mid_tbl]) * tbl_tmean - 0.18) < 1e-3
         assert abs(float(m.mat_roughness[mid_tank]) * tank_tmean - 0.25) < 1e-3
-        assert float(m.mat_rgba[mid_tbl, 0]) > 1.2, "Bright table mat_rgba was clamped to 1.0"
+        assert float(m.mat_rgba[mid_tbl, 0]) > 1.2, (
+            "Bright table mat_rgba was clamped to 1.0"
+        )
         im_rlow = _render_head_fl()
 
         dr.apply_to_model(
@@ -440,7 +534,10 @@ def test_filament_visual_dr_flexcomp_lights_roughness_and_bright_albedo() -> Non
         assert abs(float(m.mat_roughness[mid_tbl]) * tbl_tmean - 0.65) < 1e-3
         assert abs(float(m.mat_roughness[mid_tank]) * tank_tmean - 0.72) < 1e-3
         im_rhi = _render_head_fl()
-        assert float(np.abs(im_rhi.astype(np.float32) - im_rlow.astype(np.float32)).mean()) > 1.0
+        assert (
+            float(np.abs(im_rhi.astype(np.float32) - im_rlow.astype(np.float32)).mean())
+            > 1.0
+        )
 
         # 5. Exact restore
         dr.restore(m)
@@ -453,7 +550,9 @@ def test_filament_visual_dr_flexcomp_lights_roughness_and_bright_albedo() -> Non
         env.close()
 
 
-def test_lerobot_export_openpi_norm_stats_codec_and_hdf5_fallback(tmp_path: Path) -> None:
+def test_lerobot_export_openpi_norm_stats_codec_and_hdf5_fallback(
+    tmp_path: Path,
+) -> None:
     from feibian.tank_deflash.real2sim.export_lerobot_v21 import (
         _count_mp4_frames,
         _probe_mp4_codec,
@@ -487,10 +586,14 @@ def test_lerobot_export_openpi_norm_stats_codec_and_hdf5_fallback(tmp_path: Path
             sim_time=np.arange(n_50hz, dtype=np.float64) * 0.02,
             qpos=qpos_seq,
             qvel=qvel_seq,
-            q_arm=(np.linspace(0.0, 0.1 + 0.05 * ep_i, n_50hz)[:, None] * np.ones((1, 14))).astype(np.float32),
+            q_arm=(
+                np.linspace(0.0, 0.1 + 0.05 * ep_i, n_50hz)[:, None] * np.ones((1, 14))
+            ).astype(np.float32),
             qd_arm=np.full((n_50hz, 14), 0.02, dtype=np.float32),
             tau_arm=np.full((n_50hz, 14), 1.5, dtype=np.float32),
-            q_cmd=(np.linspace(0.0, 0.12 + 0.05 * ep_i, n_50hz)[:, None] * np.ones((1, 14))).astype(np.float32),
+            q_cmd=(
+                np.linspace(0.0, 0.12 + 0.05 * ep_i, n_50hz)[:, None] * np.ones((1, 14))
+            ).astype(np.float32),
             grip_state=np.ones((n_50hz, 2), dtype=np.float32),
             grip_cmd=np.ones((n_50hz, 2), dtype=np.float32),
             ft_ext_L=np.full((n_50hz, 6), 0.5, dtype=np.float32),
@@ -560,8 +663,12 @@ def test_sim_collector_bridge_station_fov_aspect_glare_and_prompts() -> None:
     )
 
     calib = load_real2sim_profile()["calib"]
-    m95 = mujoco.MjModel.from_xml_path(str(resolve_station_spec(StationKind.FRONT_95CM).scene_xml))
-    m77 = mujoco.MjModel.from_xml_path(str(resolve_station_spec(StationKind.FRONT_77CM).scene_xml))
+    m95 = mujoco.MjModel.from_xml_path(
+        str(resolve_station_spec(StationKind.FRONT_95CM).scene_xml)
+    )
+    m77 = mujoco.MjModel.from_xml_path(
+        str(resolve_station_spec(StationKind.FRONT_77CM).scene_xml)
+    )
 
     b95 = apply_calibrated_cameras_to_model(m95, calib)
     b77 = apply_calibrated_cameras_to_model(m77, calib)
@@ -582,9 +689,15 @@ def test_sim_collector_bridge_station_fov_aspect_glare_and_prompts() -> None:
     restore_cameras_on_model(m77, b77)
 
     # Episode-consistent specular glare: 0.0 frame-to-frame flicker
-    dr_meta, dr_bk = apply_rich_visual_dr_to_model(m95, seed=7, dr_idx=1, rich_dr_ratio=1.0)
+    dr_meta, dr_bk = apply_rich_visual_dr_to_model(
+        m95, seed=7, dr_idx=1, rich_dr_ratio=1.0
+    )
     dr_meta["strong_glare"] = True
-    dr_meta["glare_params"] = {"center_uv": [0.42, 0.51], "radius_frac": 0.16, "strength": 75.0}
+    dr_meta["glare_params"] = {
+        "center_uv": [0.42, 0.51],
+        "radius_frac": 0.16,
+        "strength": 75.0,
+    }
     dr_meta["sensor_noise_std"] = 0.0
     dr_meta["jpeg_quality"] = 100
     dr_meta["motion_blur"] = False
@@ -597,5 +710,9 @@ def test_sim_collector_bridge_station_fov_aspect_glare_and_prompts() -> None:
     restore_rich_visual_dr_on_model(m95, dr_bk)
 
     # Canonical task prompts from batch_datagen/config.py
-    for sk in (SkillKind.PEEL_LONG_FIXED, SkillKind.PEEL_SHORT_FIXED, SkillKind.ALIGN_SOUTH_FIXED):
+    for sk in (
+        SkillKind.PEEL_LONG_FIXED,
+        SkillKind.PEEL_SHORT_FIXED,
+        SkillKind.ALIGN_SOUTH_FIXED,
+    ):
         assert resolve_canonical_task_prompt(sk.value) == SKILL_TASK_PROMPTS[sk]

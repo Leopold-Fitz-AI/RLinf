@@ -74,7 +74,9 @@ def _parse_skills(raw: str | Sequence[str]) -> tuple[SkillKind, ...]:
     return tuple(SkillKind(tok) for tok in tokens)
 
 
-def _discover_tapes(tapes_dir: Path | None, explicit_tapes: Sequence[Path]) -> list[Path]:
+def _discover_tapes(
+    tapes_dir: Path | None, explicit_tapes: Sequence[Path]
+) -> list[Path]:
     paths: list[Path] = [Path(p) for p in explicit_tapes]
     if tapes_dir is not None:
         tdir = Path(tapes_dir)
@@ -122,7 +124,9 @@ def _build_batch_config(args: argparse.Namespace) -> BatchGenConfig:
         target_peel_seams=int(getattr(args, "target_peel_seams", 10)),
         max_oversample_factor=float(getattr(args, "max_oversample_factor", 3.0)),
         calib_dir=calib_dir,
-        assets_root=Path(args.assets_root) if getattr(args, "assets_root", None) else None,
+        assets_root=Path(args.assets_root)
+        if getattr(args, "assets_root", None)
+        else None,
         visual_dr=visual_dr,
         vla_contract=load_vla_contract_config(calib_dir),
         val_fraction=float(getattr(args, "val_fraction", 0.15)),
@@ -170,16 +174,30 @@ def _add_pass1_args(parser: argparse.ArgumentParser) -> None:
             f"(available: {', '.join(s.value for s in SkillKind)})."
         ),
     )
-    parser.add_argument("--num-episodes", type=int, default=32, help="Target number of accepted Pass-1 tapes.")
-    parser.add_argument("--base-seed", type=int, default=20261216, help="Base deterministic RNG seed.")
-    parser.add_argument("--pass1-workers", type=int, default=6, help="Parallel Pass-1 physics workers.")
+    parser.add_argument(
+        "--num-episodes",
+        type=int,
+        default=32,
+        help="Target number of accepted Pass-1 tapes.",
+    )
+    parser.add_argument(
+        "--base-seed", type=int, default=20261216, help="Base deterministic RNG seed."
+    )
+    parser.add_argument(
+        "--pass1-workers", type=int, default=6, help="Parallel Pass-1 physics workers."
+    )
     parser.add_argument(
         "--branches-per-prefix",
         type=int,
         default=1,
         help="Post-grasp prefix continuations per episode (>1 enables prefix branching).",
     )
-    parser.add_argument("--target-peel-seams", type=int, default=10, help="Target seam breaks per peel episode.")
+    parser.add_argument(
+        "--target-peel-seams",
+        type=int,
+        default=10,
+        help="Target seam breaks per peel episode.",
+    )
     parser.add_argument(
         "--max-oversample-factor",
         type=float,
@@ -189,8 +207,18 @@ def _add_pass1_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_pass2_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--pass2-workers", type=int, default=4, help="Parallel Pass-2 render/export workers.")
-    parser.add_argument("--num-dr-copies", type=int, default=2, help="Visual DR copies rendered per physics tape.")
+    parser.add_argument(
+        "--pass2-workers",
+        type=int,
+        default=4,
+        help="Parallel Pass-2 render/export workers.",
+    )
+    parser.add_argument(
+        "--num-dr-copies",
+        type=int,
+        default=2,
+        help="Visual DR copies rendered per physics tape.",
+    )
     parser.add_argument(
         "--no-clean-first-copy",
         action="store_true",
@@ -208,7 +236,12 @@ def _add_pass2_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Allow falling back from filament to classic OpenGL with a loud warning.",
     )
-    parser.add_argument("--val-fraction", type=float, default=0.15, help="Parent-grouped validation fraction.")
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.15,
+        help="Parent-grouped validation fraction.",
+    )
     parser.add_argument(
         "--full-state56",
         action="store_true",
@@ -227,7 +260,9 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     cfg = _build_batch_config(args)
     report = run_full_batch(cfg)
     if args.verify_export:
-        report["export_verification"] = verify_lerobot_v21_export(cfg.out_dir / "lerobot_v21")
+        report["export_verification"] = verify_lerobot_v21_export(
+            cfg.out_dir / "lerobot_v21"
+        )
     _write_stdout(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
@@ -243,10 +278,16 @@ def _cmd_pass1(args: argparse.Namespace) -> int:
 
 def _cmd_pass2(args: argparse.Namespace) -> int:
     cfg = _build_batch_config(args)
-    tapes_dir = args.tapes_dir if args.tapes_dir is not None else (cfg.out_dir / "tapes")
-    tape_paths = _discover_tapes(tapes_dir if not args.tape else args.tapes_dir, args.tape)
+    tapes_dir = (
+        args.tapes_dir if args.tapes_dir is not None else (cfg.out_dir / "tapes")
+    )
+    tape_paths = _discover_tapes(
+        tapes_dir if not args.tape else args.tapes_dir, args.tape
+    )
     if not tape_paths:
-        raise FileNotFoundError(f"No .h5 physics tapes found (checked tapes_dir={tapes_dir}, explicit={args.tape})")
+        raise FileNotFoundError(
+            f"No .h5 physics tapes found (checked tapes_dir={tapes_dir}, explicit={args.tape})"
+        )
 
     try:
         from .orchestrator import run_stage2_render_export
@@ -256,7 +297,9 @@ def _cmd_pass2(args: argparse.Namespace) -> int:
         manifest = run_parallel_render_and_export(cfg, tape_paths=tape_paths)
 
     if args.verify_export:
-        manifest["export_verification"] = verify_lerobot_v21_export(cfg.out_dir / "lerobot_v21")
+        manifest["export_verification"] = verify_lerobot_v21_export(
+            cfg.out_dir / "lerobot_v21"
+        )
     _write_stdout(json.dumps(manifest, indent=2, ensure_ascii=False))
     return 0
 
@@ -266,7 +309,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
     tape_paths = _discover_tapes(args.tapes_dir, args.tape)
     if not tape_paths and args.lerobot_dir is None:
-        raise FileNotFoundError("Provide --tapes-dir / --tape and/or --lerobot-dir to audit.")
+        raise FileNotFoundError(
+            "Provide --tapes-dir / --tape and/or --lerobot-dir to audit."
+        )
 
     gate = QualityGateSpec(max_replay_tcp_rmse_mm=float(args.max_replay_rmse_mm))
     report: dict[str, Any] = {
@@ -280,55 +325,76 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         "tapes": [],
     }
 
-    env = None
     replay_indices: set[int] = set()
     if tape_paths and not args.skip_replay and float(args.replay_fraction) > 0.0:
-        n_replay = max(1, int(round(len(tape_paths) * min(1.0, float(args.replay_fraction)))))
+        n_replay = max(
+            1, int(round(len(tape_paths) * min(1.0, float(args.replay_fraction))))
+        )
         step = max(1, len(tape_paths) // n_replay)
         replay_indices = set(range(0, len(tape_paths), step)[:n_replay])
-        from .env_adapter import CalibratedDeflashEnv
 
-        env = CalibratedDeflashEnv(
-            station=StationKind(args.station),
-            control_mode=ControlMode(args.control_mode),
-            calib_dir=Path(args.calib_dir),
-            assets_root=Path(args.assets_root) if args.assets_root else None,
-        )
-
-    for idx, tp in enumerate(tape_paths):
-        tape = read_tape_h5(tp)
-        qg_ok, reasons = evaluate_quality_gate(tape, gate)
-        if qg_ok:
-            report["quality_gate_passed"] += 1
-        else:
-            report["quality_gate_failed"] += 1
-
-        entry: dict[str, Any] = {
-            "tape_path": str(tp),
-            "quality_gate_ok": bool(qg_ok),
-            "failure_reasons": list(reasons),
-        }
-
-        if idx in replay_indices and env is not None:
-            rres = verify_tape_replay(tape, env, max_rmse_mm=float(args.max_replay_rmse_mm))
-            report["replay_checked"] += 1
-            if rres.get("passed", False):
-                report["replay_passed"] += 1
+    envs_by_station: dict[StationKind, Any] = {}
+    try:
+        for idx, tp in enumerate(tape_paths):
+            tape = read_tape_h5(tp)
+            qg_ok, reasons = evaluate_quality_gate(tape, gate)
+            if qg_ok:
+                report["quality_gate_passed"] += 1
             else:
-                report["replay_failed"] += 1
-            rmse = float(rres.get("max_tcp_rmse_mm", 0.0))
-            report["max_tcp_rmse_mm"] = max(float(report["max_tcp_rmse_mm"]), rmse)
-            entry["replay"] = rres
+                report["quality_gate_failed"] += 1
 
-        report["tapes"].append(entry)
+            entry: dict[str, Any] = {
+                "tape_path": str(tp),
+                "quality_gate_ok": bool(qg_ok),
+                "failure_reasons": list(reasons),
+            }
+
+            if idx in replay_indices:
+                tape_spec = tape.spec
+                env = envs_by_station.get(tape_spec.station)
+                if env is None:
+                    from .env_adapter import CalibratedDeflashEnv
+
+                    env = CalibratedDeflashEnv(
+                        station=tape_spec.station,
+                        control_mode=tape_spec.control_mode,
+                        calib_dir=Path(args.calib_dir),
+                        assets_root=Path(args.assets_root)
+                        if args.assets_root
+                        else None,
+                    )
+                    envs_by_station[tape_spec.station] = env
+                rres = verify_tape_replay(
+                    tape, env, max_rmse_mm=float(args.max_replay_rmse_mm)
+                )
+                report["replay_checked"] += 1
+                if rres.get("passed", False):
+                    report["replay_passed"] += 1
+                else:
+                    report["replay_failed"] += 1
+                rmse = float(rres.get("max_tcp_rmse_mm", 0.0))
+                report["max_tcp_rmse_mm"] = max(float(report["max_tcp_rmse_mm"]), rmse)
+                entry["replay"] = rres
+
+            report["tapes"].append(entry)
+    finally:
+        for env in envs_by_station.values():
+            close_fn = getattr(env, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     if args.lerobot_dir is not None:
-        report["lerobot_verification"] = verify_lerobot_v21_export(Path(args.lerobot_dir))
+        report["lerobot_verification"] = verify_lerobot_v21_export(
+            Path(args.lerobot_dir)
+        )
 
     report["all_passed"] = (
         report["quality_gate_failed"] == 0
         and report["replay_failed"] == 0
-        and (args.lerobot_dir is None or bool(report["lerobot_verification"].get("verified", False)))
+        and (
+            args.lerobot_dir is None
+            or bool(report["lerobot_verification"].get("verified", False))
+        )
     )
 
     if args.out_json is not None:
@@ -346,15 +412,30 @@ def _format_benchmark_table(summary: dict[str, Any]) -> str:
         ("Render Backend", str(summary["render_backend_used"])),
         ("Data Format / Codec", f"{summary['data_format']} / {summary['video_codec']}"),
         ("Total Wall Time (s)", f"{summary['total_wall_s']:.2f}"),
-        ("Pass-1 Accepted / Attempted", f"{summary['pass1_accepted']} / {summary['pass1_attempted']}"),
+        (
+            "Pass-1 Accepted / Attempted",
+            f"{summary['pass1_accepted']} / {summary['pass1_attempted']}",
+        ),
         ("Pass-1 Yield (%)", f"{summary['pass1_yield_pct']:.1f}%"),
         ("Pass-1 Throughput (ep/min)", f"{summary['pass1_episodes_per_min']:.2f}"),
-        ("Pass-2 Episodes (Train/Val)", f"{summary['pass2_total_episodes']} ({summary['pass2_train_episodes']}/{summary['pass2_val_episodes']})"),
+        (
+            "Pass-2 Episodes (Train/Val)",
+            f"{summary['pass2_total_episodes']} ({summary['pass2_train_episodes']}/{summary['pass2_val_episodes']})",
+        ),
         ("Pass-2 Policy FPS", f"{summary['pass2_policy_fps']:.2f} fps"),
         ("Pass-2 Camera Renders/s", f"{summary['pass2_cam_renders_per_s']:.2f} cam/s"),
-        ("Peak Ext Force Max (N)", f"{summary['peak_ext_force_max_n']:.2f} N (limit <= 75.0)"),
-        ("Max Tank Tilt (deg)", f"{summary['max_tank_tilt_deg']:.2f} deg (limit <= 3.0)"),
-        ("Total Storage (MB)", f"{summary['total_disk_mb']:.2f} MB (video {summary['video_disk_mb']:.2f} / data {summary['data_disk_mb']:.2f})"),
+        (
+            "Peak Ext Force Max (N)",
+            f"{summary['peak_ext_force_max_n']:.2f} N (limit <= 75.0)",
+        ),
+        (
+            "Max Tank Tilt (deg)",
+            f"{summary['max_tank_tilt_deg']:.2f} deg (limit <= 3.0)",
+        ),
+        (
+            "Total Storage (MB)",
+            f"{summary['total_disk_mb']:.2f} MB (video {summary['video_disk_mb']:.2f} / data {summary['data_disk_mb']:.2f})",
+        ),
         ("Peak RAM (MB)", f"{summary['peak_ram_mb']:.1f} MB"),
         ("Parent Split Leakage", str(summary["parent_leakage_count"])),
     ]
@@ -395,20 +476,26 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
     accepted = int(p1.get("accepted_episodes", p2.get("accepted_tapes", 0)))
     attempted = int(p1.get("attempted_episodes", accepted))
-    yield_pct = float(p1.get("yield_pct", (100.0 * accepted / attempted) if attempted > 0 else 0.0))
+    yield_pct = float(
+        p1.get("yield_pct", (100.0 * accepted / attempted) if attempted > 0 else 0.0)
+    )
     p1_wall_s = max(1e-6, float(p1.get("wall_time_s", total_wall_s)))
     ep_per_min = float(p1.get("episodes_per_min", (accepted / p1_wall_s) * 60.0))
 
     # Extract peak force / tilt across accepted tapes from manifest or telemetry summary
     phys = p1.get("physics_summary", p1.get("telemetry", {}))
-    peak_force = float(phys.get("peak_ext_force_max_n", phys.get("peak_ext_force_max", 0.0)))
+    peak_force = float(
+        phys.get("peak_ext_force_max_n", phys.get("peak_ext_force_max", 0.0))
+    )
     max_tilt = float(phys.get("max_tank_tilt_deg", 0.0))
 
     summary = {
         "station": cfg.station.value,
         "control_mode": cfg.control_mode.value,
         "skills": [s.value for s in cfg.skills],
-        "render_backend_used": p2.get("render_backend_used", cfg.visual_dr.render_backend),
+        "render_backend_used": p2.get(
+            "render_backend_used", cfg.visual_dr.render_backend
+        ),
         "data_format": p2.get("data_format", "unknown"),
         "video_codec": p2.get("video_codec", "h264"),
         "total_wall_s": round(total_wall_s, 3),
@@ -447,8 +534,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # 1. generate
-    p_gen = sub.add_parser("generate", help="Run full Pass-1 -> replay audit -> Pass-2 streaming export pipeline.")
-    p_gen.add_argument("--out-dir", type=Path, required=True, help="Output batch root directory.")
+    p_gen = sub.add_parser(
+        "generate",
+        help="Run full Pass-1 -> replay audit -> Pass-2 streaming export pipeline.",
+    )
+    p_gen.add_argument(
+        "--out-dir", type=Path, required=True, help="Output batch root directory."
+    )
     _add_common_env_args(p_gen)
     _add_pass1_args(p_gen)
     _add_pass2_args(p_gen)
@@ -461,42 +553,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.set_defaults(func=_cmd_generate)
 
     # 2. pass1
-    p_p1 = sub.add_parser("pass1", help="Run Stage-1 parallel physics tape collection only.")
-    p_p1.add_argument("--out-dir", type=Path, required=True, help="Output batch root directory.")
+    p_p1 = sub.add_parser(
+        "pass1", help="Run Stage-1 parallel physics tape collection only."
+    )
+    p_p1.add_argument(
+        "--out-dir", type=Path, required=True, help="Output batch root directory."
+    )
     _add_common_env_args(p_p1)
     _add_pass1_args(p_p1)
     p_p1.set_defaults(func=_cmd_pass1)
 
     # 3. pass2
-    p_p2 = sub.add_parser("pass2", help="Run Stage-2 parallel render and O(1) RAM LeRobot v2.1 streaming export.")
-    p_p2.add_argument("--out-dir", type=Path, required=True, help="Output batch root directory.")
+    p_p2 = sub.add_parser(
+        "pass2",
+        help="Run Stage-2 parallel render and O(1) RAM LeRobot v2.1 streaming export.",
+    )
+    p_p2.add_argument(
+        "--out-dir", type=Path, required=True, help="Output batch root directory."
+    )
     p_p2.add_argument(
         "--tapes-dir",
         type=Path,
         default=None,
         help="Directory containing Pass-1 .h5 tapes (defaults to <out-dir>/tapes).",
     )
-    p_p2.add_argument("--tape", type=Path, action="append", default=[], help="Explicit tape .h5 path (repeatable).")
-    p_p2.add_argument("--base-seed", type=int, default=20261216, help="Deterministic seed for splits & visual DR.")
+    p_p2.add_argument(
+        "--tape",
+        type=Path,
+        action="append",
+        default=[],
+        help="Explicit tape .h5 path (repeatable).",
+    )
+    p_p2.add_argument(
+        "--base-seed",
+        type=int,
+        default=20261216,
+        help="Deterministic seed for splits & visual DR.",
+    )
     _add_common_env_args(p_p2)
     _add_pass2_args(p_p2)
     p_p2.set_defaults(func=_cmd_pass2)
 
     # 4. audit
-    p_aud = sub.add_parser("audit", help="Run standalone strict quality-gate and dual-arm replay audit on tapes.")
-    p_aud.add_argument("--tapes-dir", type=Path, default=None, help="Directory of Pass-1 .h5 tapes to audit.")
-    p_aud.add_argument("--tape", type=Path, action="append", default=[], help="Explicit tape .h5 path (repeatable).")
+    p_aud = sub.add_parser(
+        "audit",
+        help="Run standalone strict quality-gate and dual-arm replay audit on tapes.",
+    )
+    p_aud.add_argument(
+        "--tapes-dir",
+        type=Path,
+        default=None,
+        help="Directory of Pass-1 .h5 tapes to audit.",
+    )
+    p_aud.add_argument(
+        "--tape",
+        type=Path,
+        action="append",
+        default=[],
+        help="Explicit tape .h5 path (repeatable).",
+    )
     p_aud.add_argument(
         "--lerobot-dir",
         type=Path,
         default=None,
         help="Optional exported lerobot_v21 directory to round-trip verify.",
     )
-    p_aud.add_argument("--replay-fraction", type=float, default=1.0, help="Fraction of tapes to open-loop replay.")
-    p_aud.add_argument("--skip-replay", action="store_true", help="Skip MuJoCo open-loop replay (quality gate only).")
-    p_aud.add_argument("--max-replay-rmse-mm", type=float, default=5.0, help="Max allowed dual-arm TCP replay RMSE.")
-    p_aud.add_argument("--out-json", type=Path, default=None, help="Optional path to write audit report JSON.")
-    p_aud.add_argument("--strict", action="store_true", help="Exit with code 1 if any audited check fails.")
+    p_aud.add_argument(
+        "--replay-fraction",
+        type=float,
+        default=1.0,
+        help="Fraction of tapes to open-loop replay.",
+    )
+    p_aud.add_argument(
+        "--skip-replay",
+        action="store_true",
+        help="Skip MuJoCo open-loop replay (quality gate only).",
+    )
+    p_aud.add_argument(
+        "--max-replay-rmse-mm",
+        type=float,
+        default=5.0,
+        help="Max allowed dual-arm TCP replay RMSE.",
+    )
+    p_aud.add_argument(
+        "--out-json",
+        type=Path,
+        default=None,
+        help="Optional path to write audit report JSON.",
+    )
+    p_aud.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 1 if any audited check fails.",
+    )
     _add_common_env_args(p_aud)
     p_aud.set_defaults(func=_cmd_audit)
 
@@ -505,18 +654,29 @@ def build_parser() -> argparse.ArgumentParser:
         "benchmark",
         help="Run a standardized small batch benchmark and print a formatted summary table.",
     )
-    p_bench.add_argument("--out-dir", type=Path, required=True, help="Output directory for benchmark artifacts.")
+    p_bench.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory for benchmark artifacts.",
+    )
     _add_common_env_args(p_bench)
     _add_pass1_args(p_bench)
     _add_pass2_args(p_bench)
-    p_bench.set_defaults(num_episodes=4, pass1_workers=4, pass2_workers=4, num_dr_copies=2)
+    p_bench.set_defaults(
+        num_episodes=4, pass1_workers=4, pass2_workers=4, num_dr_copies=2
+    )
     p_bench.add_argument(
         "--verify-replay-fraction",
         type=float,
         default=0.25,
         help="Fraction of tapes audited with dual-arm physics replay during benchmark.",
     )
-    p_bench.add_argument("--json", action="store_true", help="Also emit machine-readable JSON after the table.")
+    p_bench.add_argument(
+        "--json",
+        action="store_true",
+        help="Also emit machine-readable JSON after the table.",
+    )
     p_bench.set_defaults(func=_cmd_benchmark)
 
     return parser

@@ -27,6 +27,8 @@ except Exception:
 from feibian.tank_deflash.real2sim.mcap_loader import (
     ARM_IDS,
     DEFAULT_STEREO_CALIB_PATH,
+    DEFAULT_WRIST_INTRINSICS_PATH,
+    D405WristUndistorter,
     StereoLeftUndistorter,
     decode_h264_rgb,
     load_real_episode,
@@ -35,11 +37,18 @@ from feibian.tank_deflash.real2sim.vla_contract import (
     CONTRACT_VERSION,
     VlaContractSpec,
     _resample_piecewise_const,
+    load_wrist_undistorters,
 )
 
-DEFAULT_CALIB_JSON = Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
-DEFAULT_FT_GRAVITY_JSON = Path(__file__).resolve().parent / "calib" / "ft_gravity_6214.json"
-DEFAULT_TASK_PROMPT = "stabilize the G426 fuel tank with silicone pad and peel off the HDPE flash"
+DEFAULT_CALIB_JSON = (
+    Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
+)
+DEFAULT_FT_GRAVITY_JSON = (
+    Path(__file__).resolve().parent / "calib" / "ft_gravity_6214.json"
+)
+DEFAULT_TASK_PROMPT = (
+    "stabilize the G426 fuel tank with silicone pad and peel off the HDPE flash"
+)
 
 CAMERA_KEYS = ("head_cam", "L_wrist_cam", "R_wrist_cam")
 OPENPI_CRUZR_CAM_MAP = {
@@ -90,7 +99,9 @@ def _write_mp4_imageio_ffmpeg(frames_rgb: np.ndarray, out_path: Path, fps: int) 
 
     t_len, h, w, _ = frames_rgb.shape
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{time.time_ns()}.mp4")
+    tmp_path = out_path.with_name(
+        f".{out_path.name}.tmp.{os.getpid()}.{time.time_ns()}.mp4"
+    )
     cmd = [
         ffmpeg_exe,
         "-y",
@@ -121,17 +132,23 @@ def _write_mp4_imageio_ffmpeg(frames_rgb: np.ndarray, out_path: Path, fps: int) 
         "+faststart",
         str(tmp_path),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
     try:
         assert proc.stdin is not None
         for i in range(t_len):
-            proc.stdin.write(np.ascontiguousarray(frames_rgb[i], dtype=np.uint8).tobytes())
+            proc.stdin.write(
+                np.ascontiguousarray(frames_rgb[i], dtype=np.uint8).tobytes()
+            )
         proc.stdin.close()
         stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
         rc = proc.wait()
         if rc != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg libx264 exited with code {rc} encoding {out_path}: {err}")
+            raise RuntimeError(
+                f"ffmpeg libx264 exited with code {rc} encoding {out_path}: {err}"
+            )
         os.replace(tmp_path, out_path)
         return "h264"
     except Exception:
@@ -154,7 +171,9 @@ def _write_mp4(frames_rgb: np.ndarray, out_path: Path, fps: int) -> str:
         raise ValueError(f"Expected (T, H, W, 3) RGB array, got {frames_rgb.shape}")
     t_len, h, w, _ = frames_rgb.shape
     if t_len == 0:
-        raise ValueError(f"Expected non-empty frame sequence for {out_path}, got 0 frames")
+        raise ValueError(
+            f"Expected non-empty frame sequence for {out_path}, got 0 frames"
+        )
 
     try:
         import av
@@ -414,7 +433,10 @@ class _RealGravityCompensator:
             out: dict[str, np.ndarray] = {}
             for side in ("L", "R"):
                 ft_raw = np.column_stack(
-                    [np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k]) for k in range(6)]
+                    [
+                        np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k])
+                        for k in range(6)
+                    ]
                 )
                 out[side] = ft_raw - np.mean(ft_raw[tare_mask], axis=0)
             return out
@@ -422,9 +444,16 @@ class _RealGravityCompensator:
         import mujoco
 
         self._ensure_mj()
-        assert self._model is not None and self._data is not None and self._bindings is not None
+        assert (
+            self._model is not None
+            and self._data is not None
+            and self._bindings is not None
+        )
         q_all = np.column_stack(
-            [np.interp(t_grid, ep.state_t, ep.state_q[:, j]) for j in range(ep.state_q.shape[1])]
+            [
+                np.interp(t_grid, ep.state_t, ep.state_q[:, j])
+                for j in range(ep.state_q.shape[1])
+            ]
         )
         g_world = np.array([0.0, 0.0, -9.80665], dtype=np.float64)
         site_ids = self._bindings.ft_site_id
@@ -432,7 +461,10 @@ class _RealGravityCompensator:
         out = {}
         for side in ("L", "R"):
             ft_raw = np.column_stack(
-                [np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k]) for k in range(6)]
+                [
+                    np.interp(t_grid, ep.ft_t[side], ep.ft_wrench[side][:, k])
+                    for k in range(6)
+                ]
             )
             cal = self.ft_calib[side]
             m_grav = np.asarray(cal["M_grav_kg"], dtype=np.float64)
@@ -474,9 +506,9 @@ def _resize_rgb(rgb: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
         from PIL import Image
 
         return np.asarray(
-            Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB").resize(
-                (out_w, out_h), resample=Image.Resampling.BILINEAR
-            ),
+            Image.fromarray(
+                np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB"
+            ).resize((out_w, out_h), resample=Image.Resampling.BILINEAR),
             dtype=np.uint8,
         )
 
@@ -487,6 +519,7 @@ def _load_real_mcap_episode(
     undist: StereoLeftUndistorter,
     grav_comp: _RealGravityCompensator,
     max_steps: int | None = None,
+    wrist_undist: dict[str, D405WristUndistorter] | None = None,
 ) -> dict[str, Any]:
     """Load and resample one raw 6214 MCAP into the unified 25 Hz contract."""
     ep = load_real_episode(
@@ -502,25 +535,54 @@ def _load_real_mcap_episode(
         t_grid = t_grid[: int(max_steps)]
     n_steps = len(t_grid)
     if n_steps < 2:
-        raise ValueError(f"Real MCAP {mcap_path} has too few overlapping steps ({n_steps})")
+        raise ValueError(
+            f"Real MCAP {mcap_path} has too few overlapping steps ({n_steps})"
+        )
 
     arm_cols = list(ARM_IDS)
-    q_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_q[:, j]) for j in arm_cols])
-    dq_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_dq[:, j]) for j in arm_cols])
-    tau_arm = np.column_stack([np.interp(t_grid, ep.state_t, ep.state_tau[:, j]) for j in arm_cols])
-    grip_l = np.clip(np.interp(t_grid, ep.grip_state_t["L"], ep.grip_state_pos["L"]) / 0.050, 0.0, 1.0)
-    grip_r = np.clip(np.interp(t_grid, ep.grip_state_t["R"], ep.grip_state_pos["R"]) / 0.050, 0.0, 1.0)
+    q_arm = np.column_stack(
+        [np.interp(t_grid, ep.state_t, ep.state_q[:, j]) for j in arm_cols]
+    )
+    dq_arm = np.column_stack(
+        [np.interp(t_grid, ep.state_t, ep.state_dq[:, j]) for j in arm_cols]
+    )
+    tau_arm = np.column_stack(
+        [np.interp(t_grid, ep.state_t, ep.state_tau[:, j]) for j in arm_cols]
+    )
+    grip_l = np.clip(
+        np.interp(t_grid, ep.grip_state_t["L"], ep.grip_state_pos["L"]) / 0.050,
+        0.0,
+        1.0,
+    )
+    grip_r = np.clip(
+        np.interp(t_grid, ep.grip_state_t["R"], ep.grip_state_pos["R"]) / 0.050,
+        0.0,
+        1.0,
+    )
     ft_net = grav_comp.strip_gravity(t_grid, ep, spec.ft_tare_window_s)
 
     state = np.concatenate(
-        [q_arm, dq_arm, tau_arm, grip_l[:, None], grip_r[:, None], ft_net["L"], ft_net["R"]],
+        [
+            q_arm,
+            dq_arm,
+            tau_arm,
+            grip_l[:, None],
+            grip_r[:, None],
+            ft_net["L"],
+            ft_net["R"],
+        ],
         axis=1,
     ).astype(np.float32)
 
-    q_cmd = np.column_stack([np.interp(t_grid, ep.cmd_t, ep.cmd_q[:, k]) for k in range(14)])
+    q_cmd = np.column_stack(
+        [np.interp(t_grid, ep.cmd_t, ep.cmd_q[:, k]) for k in range(14)]
+    )
     gc_l = np.clip(
         _resample_piecewise_const(
-            t_grid, ep.grip_cmd_t["L"], ep.grip_cmd_pos["L"], float(ep.grip_state_pos["L"][0])
+            t_grid,
+            ep.grip_cmd_t["L"],
+            ep.grip_cmd_pos["L"],
+            float(ep.grip_state_pos["L"][0]),
         )
         / 0.050,
         0.0,
@@ -528,20 +590,27 @@ def _load_real_mcap_episode(
     )
     gc_r = np.clip(
         _resample_piecewise_const(
-            t_grid, ep.grip_cmd_t["R"], ep.grip_cmd_pos["R"], float(ep.grip_state_pos["R"][0])
+            t_grid,
+            ep.grip_cmd_t["R"],
+            ep.grip_cmd_pos["R"],
+            float(ep.grip_state_pos["R"][0]),
         )
         / 0.050,
         0.0,
         1.0,
     )
-    action = np.concatenate([q_cmd, gc_l[:, None], gc_r[:, None]], axis=1).astype(np.float32)
+    action = np.concatenate([q_cmd, gc_l[:, None], gc_r[:, None]], axis=1).astype(
+        np.float32
+    )
 
     out_w, out_h = spec.image_size
     imgs: dict[str, np.ndarray] = {}
     assert ep.cam_h264 is not None
     for cam in spec.cameras:
         ref_t = ep.cam_log_t[cam] if spec.causal_camera_alignment else ep.cam_t[cam]
-        idxs = np.clip(np.searchsorted(ref_t, t_grid, side="right") - 1, 0, len(ref_t) - 1)
+        idxs = np.clip(
+            np.searchsorted(ref_t, t_grid, side="right") - 1, 0, len(ref_t) - 1
+        )
         cache: dict[int, np.ndarray] = {}
         arr_out = np.zeros((n_steps, out_h, out_w, 3), dtype=np.uint8)
         for step_i, fidx in enumerate(idxs):
@@ -550,6 +619,8 @@ def _load_real_mcap_episode(
                 rgb = decode_h264_rgb(ep.cam_h264[cam][fi])
                 if cam == "head_cam":
                     rgb = undist.undistort_and_crop(rgb)
+                elif wrist_undist and cam in wrist_undist:
+                    rgb = wrist_undist[cam].undistort(rgb)
                 cache[fi] = _resize_rgb(rgb, out_w, out_h)
             arr_out[step_i] = cache[fi]
         imgs[cam] = arr_out
@@ -568,7 +639,9 @@ def _load_real_mcap_episode(
     }
 
 
-def assign_parent_splits(parent_ids: list[str], val_ratio: float, seed: int = 42) -> dict[str, str]:
+def assign_parent_splits(
+    parent_ids: list[str], val_ratio: float, seed: int = 42
+) -> dict[str, str]:
     """Assign each unique parent trajectory ID exclusively to train or val (zero DR leakage)."""
     uniq = sorted(set(parent_ids))
     if len(uniq) <= 1 or val_ratio <= 0.0:
@@ -625,6 +698,7 @@ def export_lerobot_v21_dataset(
     calib_json: Path = DEFAULT_CALIB_JSON,
     ft_gravity_json: Path = DEFAULT_FT_GRAVITY_JSON,
     stereo_calib_json: Path = DEFAULT_STEREO_CALIB_PATH,
+    wrist_intrinsics_json: Path | None = DEFAULT_WRIST_INTRINSICS_PATH,
     max_real_steps: int | None = None,
     openpi_cruzr_compat: bool = False,
 ) -> dict[str, Any]:
@@ -641,8 +715,15 @@ def export_lerobot_v21_dataset(
             mit_kp_14=tuple(vla.get("mit_kp_14", spec.mit_kp_14)),
             mit_kd_14=tuple(vla.get("mit_kd_14", spec.mit_kd_14)),
             image_size=tuple(int(x) for x in vla.get("image_size", spec.image_size)),
-            stereo_top_crop_frac=float(vla.get("stereo_top_crop_frac", spec.stereo_top_crop_frac)),
-            stereo_side_crop_frac=float(vla.get("stereo_side_crop_frac", spec.stereo_side_crop_frac)),
+            stereo_top_crop_frac=float(
+                vla.get("stereo_top_crop_frac", spec.stereo_top_crop_frac)
+            ),
+            stereo_bottom_crop_frac=float(
+                vla.get("stereo_bottom_crop_frac", spec.stereo_bottom_crop_frac)
+            ),
+            stereo_side_crop_frac=float(
+                vla.get("stereo_side_crop_frac", spec.stereo_side_crop_frac)
+            ),
         )
 
     # Keep only parent metadata in memory until the episode is encoded.
@@ -658,12 +739,15 @@ def export_lerobot_v21_dataset(
             with h5py.File(h5p, "r") as source:
                 episodes.append((_sim_parent(h5p, source.attrs), h5p))
 
+    wrist_undist: dict[str, D405WristUndistorter] = {}
     if real_mcap_paths:
         undist = StereoLeftUndistorter.from_json(
             stereo_calib_json,
             top_crop_frac=spec.stereo_top_crop_frac,
+            bottom_crop_frac=spec.stereo_bottom_crop_frac,
             side_crop_frac=spec.stereo_side_crop_frac,
         )
+        wrist_undist = load_wrist_undistorters(wrist_intrinsics_json)
         grav_comp = _RealGravityCompensator(ft_gravity_json)
         for mp in real_mcap_paths:
             if mp.is_dir():
@@ -705,7 +789,12 @@ def export_lerobot_v21_dataset(
     for ep_idx, (parent, path) in enumerate(episodes):
         if path.suffix == ".mcap":
             ep = _load_real_mcap_episode(
-                path, spec, undist, grav_comp, max_steps=max_real_steps
+                path,
+                spec,
+                undist,
+                grav_comp,
+                max_steps=max_real_steps,
+                wrist_undist=wrist_undist,
             )
         else:
             ep = _load_sim_h5_episode(path, spec)
@@ -715,9 +804,13 @@ def export_lerobot_v21_dataset(
         action = np.asarray(ep["action"], dtype=np.float32)
         n_steps = int(state_56.shape[0])
         if state_56.shape != (n_steps, spec.state_dim):
-            raise ValueError(f"Episode {ep_idx} state shape {state_56.shape} != ({n_steps}, {spec.state_dim})")
+            raise ValueError(
+                f"Episode {ep_idx} state shape {state_56.shape} != ({n_steps}, {spec.state_dim})"
+            )
         if action.shape != (n_steps, spec.action_dim):
-            raise ValueError(f"Episode {ep_idx} action shape {action.shape} != ({n_steps}, {spec.action_dim})")
+            raise ValueError(
+                f"Episode {ep_idx} action shape {action.shape} != ({n_steps}, {spec.action_dim})"
+            )
         state = state_56[:, STATE_28_INDICES] if openpi_cruzr_compat else state_56
 
         prompt = str(ep["task_prompt"])
@@ -727,10 +820,17 @@ def export_lerobot_v21_dataset(
         split = parent_splits[ep["parent_id"]]
 
         chunk_idx = ep_idx // chunks_size
-        parquet_path = out_dir / "data" / f"chunk-{chunk_idx:03d}" / f"episode_{ep_idx:06d}.parquet"
+        parquet_path = (
+            out_dir
+            / "data"
+            / f"chunk-{chunk_idx:03d}"
+            / f"episode_{ep_idx:06d}.parquet"
+        )
         parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
-        timestamps = (np.arange(n_steps, dtype=np.float64) / float(fps)).astype(np.float32)
+        timestamps = (np.arange(n_steps, dtype=np.float64) / float(fps)).astype(
+            np.float32
+        )
         frame_indices = np.arange(n_steps, dtype=np.int64)
         ep_indices = np.full(n_steps, ep_idx, dtype=np.int64)
         indices = np.arange(global_idx, global_idx + n_steps, dtype=np.int64)
@@ -740,8 +840,12 @@ def export_lerobot_v21_dataset(
         global_idx += n_steps
 
         cols: dict[str, Any] = {
-            "observation.state": pa.array(state.tolist(), type=pa.list_(pa.float32(), export_state_dim)),
-            "action": pa.array(action.tolist(), type=pa.list_(pa.float32(), spec.action_dim)),
+            "observation.state": pa.array(
+                state.tolist(), type=pa.list_(pa.float32(), export_state_dim)
+            ),
+            "action": pa.array(
+                action.tolist(), type=pa.list_(pa.float32(), spec.action_dim)
+            ),
             "timestamp": pa.array(timestamps, type=pa.float32()),
             "frame_index": pa.array(frame_indices, type=pa.int64()),
             "episode_index": pa.array(ep_indices, type=pa.int64()),
@@ -779,7 +883,9 @@ def export_lerobot_v21_dataset(
             and max_wrist <= spec.safety.max_wrist_torque_nm
         )
 
-        episodes_jsonl_rows.append({"episode_index": ep_idx, "tasks": [prompt], "length": n_steps})
+        episodes_jsonl_rows.append(
+            {"episode_index": ep_idx, "tasks": [prompt], "length": n_steps}
+        )
         st64 = state.astype(np.float64)
         ac64 = action.astype(np.float64)
         img_stat = {
@@ -877,17 +983,26 @@ def export_lerobot_v21_dataset(
             "actions": {k: action_stats[k] for k in ("mean", "std", "q01", "q99")},
         }
     }
-    (out_dir / "norm_stats.json").write_text(json.dumps(openpi_norm_stats, indent=2), encoding="utf-8")
+    (out_dir / "norm_stats.json").write_text(
+        json.dumps(openpi_norm_stats, indent=2), encoding="utf-8"
+    )
 
     lerobot_stats = {
-        "observation.state": {k: state_stats[k] for k in ("min", "max", "mean", "std", "count")},
+        "observation.state": {
+            k: state_stats[k] for k in ("min", "max", "mean", "std", "count")
+        },
         "action": {k: action_stats[k] for k in ("min", "max", "mean", "std", "count")},
     }
-    (meta_dir / "stats.json").write_text(json.dumps(lerobot_stats, indent=2), encoding="utf-8")
+    (meta_dir / "stats.json").write_text(
+        json.dumps(lerobot_stats, indent=2), encoding="utf-8"
+    )
 
     with (meta_dir / "tasks.jsonl").open("w", encoding="utf-8") as f:
         for task_text, tidx in sorted(task_to_idx.items(), key=lambda kv: kv[1]):
-            f.write(json.dumps({"task_index": tidx, "task": task_text}, ensure_ascii=False) + "\n")
+            f.write(
+                json.dumps({"task_index": tidx, "task": task_text}, ensure_ascii=False)
+                + "\n"
+            )
 
     with (meta_dir / "episodes.jsonl").open("w", encoding="utf-8") as f:
         for row in episodes_jsonl_rows:
@@ -898,8 +1013,16 @@ def export_lerobot_v21_dataset(
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     features: dict[str, Any] = {
-        "observation.state": {"dtype": "float32", "shape": [export_state_dim], "names": export_state_names},
-        "action": {"dtype": "float32", "shape": [spec.action_dim], "names": ACTION_NAMES},
+        "observation.state": {
+            "dtype": "float32",
+            "shape": [export_state_dim],
+            "names": export_state_names,
+        },
+        "action": {
+            "dtype": "float32",
+            "shape": [spec.action_dim],
+            "names": ACTION_NAMES,
+        },
         "timestamp": {"dtype": "float32", "shape": [1], "names": None},
         "frame_index": {"dtype": "int64", "shape": [1], "names": None},
         "episode_index": {"dtype": "int64", "shape": [1], "names": None},
@@ -908,11 +1031,17 @@ def export_lerobot_v21_dataset(
         "next.done": {"dtype": "bool", "shape": [1], "names": None},
     }
     if openpi_cruzr_compat:
-        features["observation.state_full56"] = {"dtype": "float32", "shape": [spec.state_dim], "names": STATE_NAMES}
+        features["observation.state_full56"] = {
+            "dtype": "float32",
+            "shape": [spec.state_dim],
+            "names": STATE_NAMES,
+        }
     actual_video_codec = (
         next(iter(codecs_written))
         if len(codecs_written) == 1
-        else ",".join(sorted(codecs_written)) if codecs_written else "h264"
+        else ",".join(sorted(codecs_written))
+        if codecs_written
+        else "h264"
     )
     for cam in spec.cameras:
         vid_cam = cam_export_names[cam]
@@ -929,7 +1058,9 @@ def export_lerobot_v21_dataset(
             },
         }
 
-    train_ep_ids = [r["episode_index"] for r in sidecar_episodes if r["split"] == "train"]
+    train_ep_ids = [
+        r["episode_index"] for r in sidecar_episodes if r["split"] == "train"
+    ]
     val_ep_ids = [r["episode_index"] for r in sidecar_episodes if r["split"] == "val"]
     info = {
         "codebase_version": "v2.1",
@@ -971,7 +1102,9 @@ def export_lerobot_v21_dataset(
         "parent_splits": parent_splits,
         "episodes": sidecar_episodes,
     }
-    (meta_dir / "r2s2r_sidecar.json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+    (meta_dir / "r2s2r_sidecar.json").write_text(
+        json.dumps(sidecar, indent=2), encoding="utf-8"
+    )
 
     return {
         "out_dir": str(out_dir),
@@ -989,10 +1122,16 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
     import pyarrow.parquet as pq
 
     info = json.loads((out_dir / "meta" / "info.json").read_text(encoding="utf-8"))
-    sidecar = json.loads((out_dir / "meta" / "r2s2r_sidecar.json").read_text(encoding="utf-8"))
-    norm = json.loads((out_dir / "norm_stats.json").read_text(encoding="utf-8"))["norm_stats"]
+    sidecar = json.loads(
+        (out_dir / "meta" / "r2s2r_sidecar.json").read_text(encoding="utf-8")
+    )
+    norm = json.loads((out_dir / "norm_stats.json").read_text(encoding="utf-8"))[
+        "norm_stats"
+    ]
 
-    assert "images" not in norm, "Nested 'images' dict inside norm_stats breaks openpi.shared.normalize.load()"
+    assert "images" not in norm, (
+        "Nested 'images' dict inside norm_stats breaks openpi.shared.normalize.load()"
+    )
     for nk, nval in norm.items():
         assert isinstance(nval, dict), f"norm_stats[{nk}] must be a dict"
         for stat_k in ("mean", "std", "q01", "q99"):
@@ -1001,17 +1140,25 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
             assert vec.ndim == 1 and vec.size > 0 and np.all(np.isfinite(vec)), (
                 f"Invalid norm_stats[{nk}][{stat_k}]"
             )
-        assert np.all(np.asarray(nval["std"], dtype=np.float64) > 0.0), f"Zero std in norm_stats[{nk}]"
+        assert np.all(np.asarray(nval["std"], dtype=np.float64) > 0.0), (
+            f"Zero std in norm_stats[{nk}]"
+        )
 
     expected_state_dim = int(sidecar["state_dim"])
     for key, dim in (("state", expected_state_dim), ("actions", 16)):
         for stat_k in ("mean", "std", "q01", "q99"):
             vec = np.asarray(norm[key][stat_k], dtype=np.float64)
-            assert vec.shape == (dim,), f"norm_stats[{key}][{stat_k}] shape {vec.shape} != ({dim},)"
+            assert vec.shape == (dim,), (
+                f"norm_stats[{key}][{stat_k}] shape {vec.shape} != ({dim},)"
+            )
             assert np.all(np.isfinite(vec)), f"Non-finite norm_stats[{key}][{stat_k}]"
-        assert np.all(np.asarray(norm[key]["std"]) > 0.0), f"Zero std in norm_stats[{key}]"
+        assert np.all(np.asarray(norm[key]["std"]) > 0.0), (
+            f"Zero std in norm_stats[{key}]"
+        )
 
-    train_parents = {e["parent_id"] for e in sidecar["episodes"] if e["split"] == "train"}
+    train_parents = {
+        e["parent_id"] for e in sidecar["episodes"] if e["split"] == "train"
+    }
     val_parents = {e["parent_id"] for e in sidecar["episodes"] if e["split"] == "val"}
     leak = train_parents & val_parents
     assert not leak, f"Parent-trajectory split leakage detected: {sorted(leak)}"
@@ -1022,17 +1169,28 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
     for ep_meta in sidecar["episodes"]:
         ep_idx = int(ep_meta["episode_index"])
         chunk_idx = ep_idx // chunks_size
-        pq_path = out_dir / "data" / f"chunk-{chunk_idx:03d}" / f"episode_{ep_idx:06d}.parquet"
+        pq_path = (
+            out_dir
+            / "data"
+            / f"chunk-{chunk_idx:03d}"
+            / f"episode_{ep_idx:06d}.parquet"
+        )
         assert pq_path.is_file(), f"Missing parquet {pq_path}"
         tbl = pq.read_table(pq_path)
         n_rows = tbl.num_rows
-        assert n_rows == int(ep_meta["num_steps"]), f"Parquet rows {n_rows} != sidecar {ep_meta['num_steps']}"
+        assert n_rows == int(ep_meta["num_steps"]), (
+            f"Parquet rows {n_rows} != sidecar {ep_meta['num_steps']}"
+        )
         ts = tbl["timestamp"].to_numpy()
         assert np.all(np.diff(ts) > 0.0), f"Non-monotonic timestamps in ep {ep_idx}"
         st = np.asarray(tbl["observation.state"].to_pylist(), dtype=np.float32)
         ac = np.asarray(tbl["action"].to_pylist(), dtype=np.float32)
-        assert st.shape == (n_rows, expected_state_dim) and np.all(np.isfinite(st)), f"Invalid state in ep {ep_idx}"
-        assert ac.shape == (n_rows, 16) and np.all(np.isfinite(ac)), f"Invalid action in ep {ep_idx}"
+        assert st.shape == (n_rows, expected_state_dim) and np.all(np.isfinite(st)), (
+            f"Invalid state in ep {ep_idx}"
+        )
+        assert ac.shape == (n_rows, 16) and np.all(np.isfinite(ac)), (
+            f"Invalid action in ep {ep_idx}"
+        )
         for cam in sidecar["cameras"]:
             vp = (
                 out_dir
@@ -1043,19 +1201,27 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
             )
             assert vp.is_file(), f"Missing video {vp}"
             n_vid, wh = _count_mp4_frames(vp)
-            assert n_vid == n_rows, f"Video {vp} frames {n_vid} != parquet rows {n_rows}"
+            assert n_vid == n_rows, (
+                f"Video {vp} frames {n_vid} != parquet rows {n_rows}"
+            )
             assert wh == expected_wh, f"Video {vp} resolution {wh} != {expected_wh}"
             declared_codec = str(
-                info["features"][f"observation.images.{cam}"]["video_info"]["video.codec"]
+                info["features"][f"observation.images.{cam}"]["video_info"][
+                    "video.codec"
+                ]
             ).lower()
             probed_codec = _probe_mp4_codec(vp)
             if probed_codec:
-                assert declared_codec in probed_codec or probed_codec in declared_codec, (
+                assert (
+                    declared_codec in probed_codec or probed_codec in declared_codec
+                ), (
                     f"Video {vp} declared codec {declared_codec!r} != actual stream codec {probed_codec!r}"
                 )
         total_frames += n_rows
 
-    assert total_frames == int(info["total_frames"]), f"Total frames {total_frames} != info {info['total_frames']}"
+    assert total_frames == int(info["total_frames"]), (
+        f"Total frames {total_frames} != info {info['total_frames']}"
+    )
     return {
         "verified": True,
         "episodes_checked": len(sidecar["episodes"]),
@@ -1067,22 +1233,57 @@ def verify_lerobot_v21_dataset(out_dir: Path) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export sim HDF5 + real 6214 MCAP to LeRobot v2.1 + Sidecar.")
-    parser.add_argument("--sim-dir", type=Path, action="append", default=[], help="Sim vla_contract_25hz dir or .h5")
-    parser.add_argument("--real-mcap-dir", type=Path, action="append", default=[], help="Real 6214 MCAP dir or .mcap")
-    parser.add_argument("--out-dir", type=Path, required=True, help="Output LeRobot v2.1 dataset root")
-    parser.add_argument("--val-ratio", type=float, default=0.15, help="Validation parent-trajectory fraction")
+    parser = argparse.ArgumentParser(
+        description="Export sim HDF5 + real 6214 MCAP to LeRobot v2.1 + Sidecar."
+    )
+    parser.add_argument(
+        "--sim-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Sim vla_contract_25hz dir or .h5",
+    )
+    parser.add_argument(
+        "--real-mcap-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Real 6214 MCAP dir or .mcap",
+    )
+    parser.add_argument(
+        "--out-dir", type=Path, required=True, help="Output LeRobot v2.1 dataset root"
+    )
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.15,
+        help="Validation parent-trajectory fraction",
+    )
     parser.add_argument("--split-seed", type=int, default=42)
     parser.add_argument("--calib-json", type=Path, default=DEFAULT_CALIB_JSON)
     parser.add_argument("--ft-gravity-json", type=Path, default=DEFAULT_FT_GRAVITY_JSON)
-    parser.add_argument("--stereo-calib-json", type=Path, default=DEFAULT_STEREO_CALIB_PATH)
-    parser.add_argument("--max-real-steps", type=int, default=None, help="Optional cap on real MCAP steps (smoke test)")
+    parser.add_argument(
+        "--stereo-calib-json", type=Path, default=DEFAULT_STEREO_CALIB_PATH
+    )
+    parser.add_argument(
+        "--wrist-intrinsics-json", type=Path, default=DEFAULT_WRIST_INTRINSICS_PATH
+    )
+    parser.add_argument(
+        "--max-real-steps",
+        type=int,
+        default=None,
+        help="Optional cap on real MCAP steps (smoke test)",
+    )
     parser.add_argument(
         "--openpi-cruzr-compat",
         action="store_true",
         help="Export 28-dim q+grip+12-axis FT state & cam_high/wrist_left/wrist_right keys for yt OpenPI LeRobotCruzrDataConfig",
     )
-    parser.add_argument("--verify-roundtrip", action="store_true", help="Read back & verify exported dataset")
+    parser.add_argument(
+        "--verify-roundtrip",
+        action="store_true",
+        help="Read back & verify exported dataset",
+    )
     args = parser.parse_args()
 
     summary = export_lerobot_v21_dataset(
@@ -1094,6 +1295,7 @@ def main() -> None:
         calib_json=args.calib_json,
         ft_gravity_json=args.ft_gravity_json,
         stereo_calib_json=args.stereo_calib_json,
+        wrist_intrinsics_json=args.wrist_intrinsics_json,
         max_real_steps=args.max_real_steps,
         openpi_cruzr_compat=args.openpi_cruzr_compat,
     )

@@ -38,7 +38,10 @@ from feibian.tank_deflash.real2sim.run_compliant_contact_calib import (
 )
 
 CALIB_JSON = Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
-HEAD_RENDER_WH = (538, 216)  # exact 0.5x aspect match to undistorted cropped stereo_left (1076x432)
+HEAD_RENDER_WH = (
+    538,
+    216,
+)  # exact 0.5x aspect match to undistorted cropped stereo_left (1076x432)
 WRIST_RENDER_WH = (320, 240)  # exact 0.5x aspect match to D405 (640x480)
 
 
@@ -59,7 +62,9 @@ def _rot_quat(q_orig: np.ndarray, rx_d: float, ry_d: float, rz_d: float) -> np.n
     return out
 
 
-def _prep_real_frame(ep: RealEpisode, t_s: float, undist: StereoLeftUndistorter) -> dict[str, Any]:
+def _prep_real_frame(
+    ep: RealEpisode, t_s: float, undist: StereoLeftUndistorter
+) -> dict[str, Any]:
     import cv2
 
     s_idx = int(np.argmin(np.abs(ep.state_t - t_s)))
@@ -84,7 +89,9 @@ def _prep_real_frame(ep: RealEpisode, t_s: float, undist: StereoLeftUndistorter)
     return {"t": t_s, "q20": q20, "gl": gl, "gr": gr, "imgs": imgs, "edges": edges}
 
 
-def _phase_shift_px(real_rgb: np.ndarray, sim_rgb: np.ndarray, scale_to_native: float = 2.0) -> dict[str, float]:
+def _phase_shift_px(
+    real_rgb: np.ndarray, sim_rgb: np.ndarray, scale_to_native: float = 2.0
+) -> dict[str, float]:
     """Bounded normalized cross-correlation shift (avoids FFT periodic wraparound on vertical jaws)."""
     import cv2
 
@@ -124,12 +131,19 @@ def main() -> None:
     blind_ep = load_real_episode(mcaps[0], load_video_bytes=True)  # ep001 blind
     cal_ep = load_real_episode(mcaps[6], load_video_bytes=True)  # ep007 cal
 
-    cal_frames = [_prep_real_frame(cal_ep, 10.0, undist), _prep_real_frame(cal_ep, 22.0, undist)]
+    cal_frames = [
+        _prep_real_frame(cal_ep, 10.0, undist),
+        _prep_real_frame(cal_ep, 22.0, undist),
+    ]
     blind_frame = _prep_real_frame(blind_ep, 12.0, undist)
 
     vis_xml = DEFAULT_OUT_DIR / "visual_closure_scene.xml"
-    build_shifted_scene_xml(DEFAULT_SCENE_XML, vis_xml, tank_x=tank_x, tank_y=tank_y, keep_flexcomp=False)
-    b = build_real2sim_model(SysIdParams(controller_mode="xml_default", robot_only=False), scene_xml=vis_xml)
+    build_shifted_scene_xml(
+        DEFAULT_SCENE_XML, vis_xml, tank_x=tank_x, tank_y=tank_y, keep_flexcomp=False
+    )
+    b = build_real2sim_model(
+        SysIdParams(controller_mode="xml_default", robot_only=False), scene_xml=vis_xml
+    )
     model, data = b.model, b.data
 
     head_cid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
@@ -138,10 +152,16 @@ def main() -> None:
     orig_pos = {cid: model.cam_pos[cid].copy() for cid in (head_cid, lw_cid, rw_cid)}
     orig_quat = {cid: model.cam_quat[cid].copy() for cid in (head_cid, lw_cid, rw_cid)}
 
-    rend_head = mujoco.Renderer(model, height=HEAD_RENDER_WH[1], width=HEAD_RENDER_WH[0])
-    rend_wrist = mujoco.Renderer(model, height=WRIST_RENDER_WH[1], width=WRIST_RENDER_WH[0])
+    rend_head = mujoco.Renderer(
+        model, height=HEAD_RENDER_WH[1], width=HEAD_RENDER_WH[0]
+    )
+    rend_wrist = mujoco.Renderer(
+        model, height=WRIST_RENDER_WH[1], width=WRIST_RENDER_WH[0]
+    )
 
-    def _render_frame(frame: dict[str, Any], cam: str, rend: mujoco.Renderer) -> np.ndarray:
+    def _render_frame(
+        frame: dict[str, Any], cam: str, rend: mujoco.Renderer
+    ) -> np.ndarray:
         mujoco.mj_resetData(model, data)
         data.qpos[b.joint_qadr] = frame["q20"]
         data.qpos[b.base_qadr[0]] = 0.0
@@ -155,20 +175,28 @@ def main() -> None:
         rend.update_scene(data, camera=cam)
         return rend.render().copy()
 
-    def _score_cam(frames: list[dict[str, Any]], cam: str, rend: mujoco.Renderer) -> float:
+    def _score_cam(
+        frames: list[dict[str, Any]], cam: str, rend: mujoco.Renderer
+    ) -> float:
         tot = 0.0
         for fr in frames:
             sim_rgb = _render_frame(fr, cam, rend)
             em = _edge_map(sim_rgb, blur_k=11, sigma=3.0)
             em /= float(np.linalg.norm(em)) + 1e-6
             overlap = float(np.sum(em * fr["edges"][cam]))
-            sh = _phase_shift_px(fr["imgs"][cam], sim_rgb, scale_to_native=2.0)["shift_norm_px"]
+            sh = _phase_shift_px(fr["imgs"][cam], sim_rgb, scale_to_native=2.0)[
+                "shift_norm_px"
+            ]
             tot += overlap - 0.008 * min(sh, 50.0)
         return tot / len(frames)
 
     # 1. Apply exact aspect-matched head_cam calibration (cropped fovy = 55.51 deg)
-    head_pos_delta = np.asarray(hc_cfg.get("pos_delta_m", [0.04, 0.0, 0.04]), dtype=np.float64)
-    head_rpy_deg = np.asarray(hc_cfg.get("rpy_delta_deg", [18.0, 0.0, 0.0]), dtype=np.float64)
+    head_pos_delta = np.asarray(
+        hc_cfg.get("pos_delta_m", [0.04, 0.0, 0.04]), dtype=np.float64
+    )
+    head_rpy_deg = np.asarray(
+        hc_cfg.get("rpy_delta_deg", [18.0, 0.0, 0.0]), dtype=np.float64
+    )
     model.cam_fovy[head_cid] = float(undist.cropped_fovy_deg)
     model.cam_pos[head_cid] = orig_pos[head_cid] + head_pos_delta
     model.cam_quat[head_cid] = _rot_quat(orig_quat[head_cid], *head_rpy_deg)
@@ -180,7 +208,10 @@ def main() -> None:
 
         def _obj(v: np.ndarray) -> float:
             dx, dy, dz, rx, ry, rz = v
-            if max(abs(dx), abs(dy), abs(dz)) > 0.015 or max(abs(rx), abs(ry), abs(rz)) > 6.0:
+            if (
+                max(abs(dx), abs(dy), abs(dz)) > 0.015
+                or max(abs(rx), abs(ry), abs(rz)) > 6.0
+            ):
                 return 10.0
             model.cam_pos[cid] = orig_pos[cid] + np.array([dx, dy, dz])
             model.cam_quat[cid] = _rot_quat(orig_quat[cid], rx, ry, rz)
@@ -196,14 +227,20 @@ def main() -> None:
                     val = _obj(cand)
                     if val < best_f:
                         best_f, best_v = val, cand
-        res = minimize(_obj, best_v, method="Nelder-Mead", options={"maxfev": 70, "xatol": 0.001})
+        res = minimize(
+            _obj, best_v, method="Nelder-Mead", options={"maxfev": 70, "xatol": 0.001}
+        )
         dx, dy, dz, rx, ry, rz = [float(x) for x in res.x]
         model.cam_pos[cid] = orig_pos[cid] + np.array([dx, dy, dz])
         model.cam_quat[cid] = _rot_quat(orig_quat[cid], rx, ry, rz)
         wrist_calibrated[cam] = {
             "fovy_deg": round(d405_fovy, 2),
             "pos_delta_m": [round(dx, 5), round(dy, 5), round(dz, 5)],
-            "pos_delta_mm": [round(dx * 1000.0, 2), round(dy * 1000.0, 2), round(dz * 1000.0, 2)],
+            "pos_delta_mm": [
+                round(dx * 1000.0, 2),
+                round(dy * 1000.0, 2),
+                round(dz * 1000.0, 2),
+            ],
             "rpy_delta_deg": [round(rx, 2), round(ry, 2), round(rz, 2)],
         }
 
@@ -211,7 +248,11 @@ def main() -> None:
     blind_metrics: dict[str, Any] = {}
     blind_real_224: dict[str, np.ndarray] = {}
     blind_sim_224: dict[str, np.ndarray] = {}
-    for cam, rend in (("head_cam", rend_head), ("L_wrist_cam", rend_wrist), ("R_wrist_cam", rend_wrist)):
+    for cam, rend in (
+        ("head_cam", rend_head),
+        ("L_wrist_cam", rend_wrist),
+        ("R_wrist_cam", rend_wrist),
+    ):
         sim_rgb = _render_frame(blind_frame, cam, rend)
         real_rgb = blind_frame["imgs"][cam]
         sh = _phase_shift_px(real_rgb, sim_rgb, scale_to_native=2.0)
@@ -222,8 +263,12 @@ def main() -> None:
             "edge_overlap": round(ov, 4),
             **sh,
         }
-        blind_real_224[cam] = cv2.resize(real_rgb, (224, 224), interpolation=cv2.INTER_AREA)
-        blind_sim_224[cam] = cv2.resize(sim_rgb, (224, 224), interpolation=cv2.INTER_AREA)
+        blind_real_224[cam] = cv2.resize(
+            real_rgb, (224, 224), interpolation=cv2.INTER_AREA
+        )
+        blind_sim_224[cam] = cv2.resize(
+            sim_rgb, (224, 224), interpolation=cv2.INTER_AREA
+        )
 
     rend_head.close()
     rend_wrist.close()
@@ -236,16 +281,20 @@ def main() -> None:
         y0 = row_i * (th + hdr) + pad
         r224 = cv2.resize(blind_real_224[cam], (tw, th))
         s224 = cv2.resize(blind_sim_224[cam], (tw, th))
-        ov_img = (0.55 * r224.astype(np.float32) + 0.45 * s224.astype(np.float32)).astype(np.uint8)
+        ov_img = (
+            0.55 * r224.astype(np.float32) + 0.45 * s224.astype(np.float32)
+        ).astype(np.uint8)
         e_s = cv2.Canny(cv2.cvtColor(s224, cv2.COLOR_RGB2GRAY), 50, 125)
         ov_img[e_s > 0] = np.array([0, 255, 220], dtype=np.uint8)
         m = blind_metrics[cam]
         titles = [
             f"Real 6214 {cam} (224x224)",
-            f"Sim {cam} ({'538x216->224' if cam=='head_cam' else '320x240->224'})",
+            f"Sim {cam} ({'538x216->224' if cam == 'head_cam' else '320x240->224'})",
             f"Overlay: shift={m['shift_norm_px']}px, ov={m['edge_overlap']}",
         ]
-        for col_i, (arr, title) in enumerate(((r224, titles[0]), (s224, titles[1]), (ov_img, titles[2]))):
+        for col_i, (arr, title) in enumerate(
+            ((r224, titles[0]), (s224, titles[1]), (ov_img, titles[2]))
+        ):
             x0 = pad + col_i * (tw + pad)
             draw.text((x0 + 4, y0 + 6), title, fill=(235, 240, 245))
             canvas.paste(Image.fromarray(arr), (x0, y0 + hdr))
@@ -259,8 +308,14 @@ def main() -> None:
         "L_wrist_cam_le_10px": blind_metrics["L_wrist_cam"]["shift_norm_px"] <= 10.0,
         "R_wrist_cam_le_10px": blind_metrics["R_wrist_cam"]["shift_norm_px"] <= 10.0,
     }
-    print("[1B] Wrist calibrated offsets:", json.dumps(wrist_calibrated, ensure_ascii=False, indent=2))
-    print("[1B] Blind ep001 visual metrics:", json.dumps(blind_metrics, ensure_ascii=False, indent=2))
+    print(
+        "[1B] Wrist calibrated offsets:",
+        json.dumps(wrist_calibrated, ensure_ascii=False, indent=2),
+    )
+    print(
+        "[1B] Blind ep001 visual metrics:",
+        json.dumps(blind_metrics, ensure_ascii=False, indent=2),
+    )
     print("[1B] Gates:", json.dumps(gates, ensure_ascii=False))
 
     calib["visual_closure"] = {
@@ -273,7 +328,9 @@ def main() -> None:
         "blind_ep001_metrics": blind_metrics,
         "gates": gates,
     }
-    CALIB_JSON.write_text(json.dumps(calib, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    CALIB_JSON.write_text(
+        json.dumps(calib, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     print(f"[1B] Updated {CALIB_JSON}")
 
 

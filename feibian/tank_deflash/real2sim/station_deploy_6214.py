@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +22,17 @@ import msgpack
 import numpy as np
 from PIL import Image as _PILImage
 
+from feibian.tank_deflash.real2sim.mcap_loader import (
+    DEFAULT_WRIST_INTRINSICS_PATH,
+    D405WristUndistorter,
+)
+
 logger = logging.getLogger("cruzr6214.station_deploy")
 
 _CV2_CACHE: tuple[bool, Any] = (False, None)
-_MUJOCO_GRAV_CACHE: dict[tuple[str, float], tuple[Any, Any, list[int], list[int], np.ndarray]] = {}
+_MUJOCO_GRAV_CACHE: dict[
+    tuple[str, float], tuple[Any, Any, list[int], list[int], np.ndarray]
+] = {}
 
 
 def _get_cv2() -> Any:
@@ -42,18 +49,43 @@ def _get_cv2() -> Any:
         _CV2_CACHE = (True, mod)
     return mod
 
+
 # Frozen contract constants duplicated cleanly so this module has ZERO torch/mujoco imports.
-EXPECTED_CONTRACT_VERSION = "2.0-real2sim2real"
+CONTRACT_VERSION_20 = "2.0-real2sim2real"
+CONTRACT_VERSION_21 = "2.1-batch-datagen"
+EXPECTED_CONTRACT_VERSION = CONTRACT_VERSION_20
+EXPECTED_CONTRACT_VERSIONS: tuple[str, ...] = (
+    CONTRACT_VERSION_20,
+    CONTRACT_VERSION_21,
+)
 EXPECTED_CONTROL_HZ = 25
 EXPECTED_STATE_DIM = 56
+EXPECTED_STATE_DIM_21 = 28
 EXPECTED_ACTION_DIM = 16
 EXPECTED_IMAGE_SIZE = (224, 224)
-EXPECTED_CAMERAS = ("head_cam", "L_wrist_cam", "R_wrist_cam")
+CAMERAS_20: tuple[str, ...] = ("head_cam", "L_wrist_cam", "R_wrist_cam")
+CAMERAS_21: tuple[str, ...] = ("cam_high", "wrist_left", "wrist_right")
+EXPECTED_CAMERAS = CAMERAS_20
+CAMERA_MAP_20_TO_21: dict[str, str] = {
+    "head_cam": "cam_high",
+    "L_wrist_cam": "wrist_left",
+    "R_wrist_cam": "wrist_right",
+}
+CAMERA_MAP_21_TO_20: dict[str, str] = {v: k for k, v in CAMERA_MAP_20_TO_21.items()}
+STATE_28_INDICES: tuple[int, ...] = (
+    tuple(range(0, 14)) + (42, 43) + tuple(range(44, 56))
+)
 PHASE4_ARM_KP_14 = (150.0, 150.0, 130.0, 150.0, 95.0, 130.0, 95.0) * 2
 PHASE4_ARM_KD_14 = (24.0, 24.0, 18.0, 22.0, 14.0, 18.0, 14.0) * 2
 PHASE4_ARM_TORQUE_LIMIT_14 = (50.0, 50.0, 45.0, 45.0, 20.0, 20.0, 20.0) * 2
 PHASE4_ARM_QD_LIMIT_14 = (2.5, 2.5, 2.5, 2.5, 3.5, 3.5, 3.5) * 2
 VEL_FF_CONTACT_FORCE_THRESHOLD_N = 4.0
+DEFAULT_ARM_MASS_SCALE = (
+    1.0908  # Calibrated 6214 arm mass ratio (eliminates 2.752 Nm gravity FF bias)
+)
+DEFAULT_GRIPPER_VEL_MPS = (
+    0.1623  # Matches calibrated sim gripper ramp speed (162.3 mm/s)
+)
 # Cruzr S2 per-arm URDF/MJCF joint limits [sh_pit, sh_rol, sh_yaw, elb_rol, elb_yaw, wr_pit, wr_rol]
 ARM_JOINT_LOWER_7 = (-2.8623, -1.8850, -2.9322, -2.6529, -2.9322, -1.6580, -2.0245)
 ARM_JOINT_UPPER_7 = (2.8623, 0.1222, 2.9322, 0.0349, 2.9322, 1.6580, 2.0245)
@@ -61,9 +93,111 @@ DEFAULT_FT_GRAVITY_JSON = (
     Path(__file__).resolve().parent / "calib" / "ft_gravity_6214.json"
 )
 DEFAULT_STEREO_CALIB_JSON = Path("/etc/walker/calibration/stereo/stereo_params.json")
+DEFAULT_WRIST_INTRINSICS_JSON = DEFAULT_WRIST_INTRINSICS_PATH
 DEFAULT_TASK_PROMPT = (
     "stabilize the G426 fuel tank with silicone pad and peel off the HDPE flash"
 )
+SKILL_PROMPTS_21: dict[str, str] = {
+    "peel_long_fixed": (
+        "stabilize the SX12-2 fuel tank with the silicone pad and peel off the long HDPE flash"
+    ),
+    "peel_short_fixed": (
+        "stabilize the SX12-2 fuel tank with the silicone pad and peel off the short HDPE flash"
+    ),
+    "align_south_fixed": (
+        "align the SX12-2 fuel tank into the south deflashing workspace using bimanual silicone pads"
+    ),
+    "full_station_cycle": (
+        "align the SX12-2 fuel tank, stabilize with the silicone pad, and peel off both long and short HDPE flash"
+    ),
+    "recovery_peel": (
+        "recover grasp alignment, stabilize the SX12-2 fuel tank, and cleanly peel off the HDPE flash"
+    ),
+    "funnel_south_drop": (
+        "funnel the dropped SX12-2 fuel tank into the south long-flash feasible basin using bimanual silicone pads"
+    ),
+    "funnel_west_align": (
+        "funnel the skewed SX12-2 fuel tank into the west short-flash feasible basin using bimanual silicone pads"
+    ),
+    "peel_short_west": (
+        "stabilize the SX12-2 fuel tank from the west corridor with the silicone pad and peel off the short HDPE flash in two stages"
+    ),
+    "chained_south_cycle": (
+        "funnel the dropped SX12-2 fuel tank into the south basin, stabilize with the silicone pad, and peel off the long HDPE flash"
+    ),
+    "chained_west_cycle": (
+        "funnel the skewed SX12-2 fuel tank into the west basin, stabilize with the silicone pad, and peel off the short HDPE flash"
+    ),
+}
+DEFAULT_TASK_PROMPT_21 = SKILL_PROMPTS_21["peel_long_fixed"]
+
+
+@dataclass(frozen=True)
+class ContractProfile:
+    """Canonical VLA observation/action wire contract shared across datagen, eval, and deploy."""
+
+    contract_version: str
+    state_dim: int
+    action_dim: int
+    cameras: tuple[str, ...]
+    image_size: tuple[int, int] = EXPECTED_IMAGE_SIZE
+    control_hz: int = EXPECTED_CONTROL_HZ
+    default_task_prompt: str = DEFAULT_TASK_PROMPT
+
+
+CONTRACT_PROFILES: dict[str, ContractProfile] = {
+    CONTRACT_VERSION_20: ContractProfile(
+        contract_version=CONTRACT_VERSION_20,
+        state_dim=EXPECTED_STATE_DIM,
+        action_dim=EXPECTED_ACTION_DIM,
+        cameras=CAMERAS_20,
+        default_task_prompt=DEFAULT_TASK_PROMPT,
+    ),
+    CONTRACT_VERSION_21: ContractProfile(
+        contract_version=CONTRACT_VERSION_21,
+        state_dim=EXPECTED_STATE_DIM_21,
+        action_dim=EXPECTED_ACTION_DIM,
+        cameras=CAMERAS_21,
+        default_task_prompt=DEFAULT_TASK_PROMPT_21,
+    ),
+}
+
+
+def pack_obs_for_contract(
+    state_vec: np.ndarray,
+    images_rgb: dict[str, np.ndarray],
+    profile: ContractProfile,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Pack proprioceptive state and RGB camera dict to match ``profile`` on the wire."""
+    arr = np.asarray(state_vec, dtype=np.float32).ravel()
+    if arr.size == profile.state_dim:
+        state_out = arr
+    elif arr.size == EXPECTED_STATE_DIM and profile.state_dim == EXPECTED_STATE_DIM_21:
+        state_out = arr[list(STATE_28_INDICES)].astype(np.float32, copy=False)
+    else:
+        raise ValueError(
+            f"State vector length {arr.size} incompatible with {profile.contract_version} "
+            f"(expected {profile.state_dim} or {EXPECTED_STATE_DIM})"
+        )
+
+    if set(profile.cameras).issubset(images_rgb.keys()):
+        imgs_out = {cam: images_rgb[cam] for cam in profile.cameras}
+    else:
+        cmap = (
+            CAMERA_MAP_20_TO_21
+            if profile.cameras == CAMERAS_21
+            else CAMERA_MAP_21_TO_20
+        )
+        remapped = {cmap.get(k, k): v for k, v in images_rgb.items()}
+        missing = [c for c in profile.cameras if c not in remapped]
+        if missing:
+            raise KeyError(
+                f"Missing required cameras {missing} for {profile.contract_version} "
+                f"(provided: {sorted(images_rgb.keys())})"
+            )
+        imgs_out = {cam: remapped[cam] for cam in profile.cameras}
+    return state_out, imgs_out
+
 
 REAL_JOINT_NAMES_20 = (
     "lifter_pitch_1_joint",
@@ -185,12 +319,54 @@ _GRAV_TORSO_CHAIN: tuple[
     ],
     ...,
 ] = (
-    ((0.0, 0.0, 0.281), (0.70710528, 0.0, 0.0, 0.70710828), None, 1.33541, (-0.00947714, 0.0, -0.0407742), False),
-    ((0.0, 0.0, 0.0), (0.499998, 0.5, -0.500002, -0.5), 0, 14.51700, (0.0, 0.138, -0.0171664), False),
-    ((0.0, 0.276, 0.0), (1.0, 0.0, 0.0, 0.0), 1, 2.20592, (-3.61e-06, 0.126283, 0.0132127), False),
-    ((0.0, 0.255, 0.0), (1.0, 0.0, 0.0, 0.0), 2, 3.13684, (-2.099e-05, 0.0204149, -0.00839089), False),
-    ((0.0, 0.0855, 0.0), (0.70710528, 0.70710828, 0.0, 0.0), 3, 2.38676, (0.0001272, -0.0019225, -0.0513928), False),
-    ((0.0, -0.0046, -0.373136), (3e-08, 1.0, 0.0, 0.0), None, 10.06160, (-0.00157044, -0.000402, -0.0654658), False),
+    (
+        (0.0, 0.0, 0.281),
+        (0.70710528, 0.0, 0.0, 0.70710828),
+        None,
+        1.33541,
+        (-0.00947714, 0.0, -0.0407742),
+        False,
+    ),
+    (
+        (0.0, 0.0, 0.0),
+        (0.499998, 0.5, -0.500002, -0.5),
+        0,
+        14.51700,
+        (0.0, 0.138, -0.0171664),
+        False,
+    ),
+    (
+        (0.0, 0.276, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        1,
+        2.20592,
+        (-3.61e-06, 0.126283, 0.0132127),
+        False,
+    ),
+    (
+        (0.0, 0.255, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        2,
+        3.13684,
+        (-2.099e-05, 0.0204149, -0.00839089),
+        False,
+    ),
+    (
+        (0.0, 0.0855, 0.0),
+        (0.70710528, 0.70710828, 0.0, 0.0),
+        3,
+        2.38676,
+        (0.0001272, -0.0019225, -0.0513928),
+        False,
+    ),
+    (
+        (0.0, -0.0046, -0.373136),
+        (3e-08, 1.0, 0.0, 0.0),
+        None,
+        10.06160,
+        (-0.00157044, -0.000402, -0.0654658),
+        False,
+    ),
 )
 # Combined symmetric parallel-finger pair in pgc_base_link frame (invariant to symmetric slide opening).
 _PGC_FINGER_PAIR_MASS_KG = 0.4856
@@ -211,30 +387,184 @@ _GRAV_ARM_CHAINS: dict[
     ],
 ] = {
     "L": (
-        ((0.0, 0.15387, 0.0), (0.45451831, 0.54167636, -0.54167436, 0.45452031), None, 0.00010, (0.0, 0.0, 0.0), True),
-        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), 4, 0.98147, (0.000221, -0.0050932, -0.05263), True),
-        ((0.0, 0.0, -0.06), (0.70710528, -0.70710828, 0.0, 0.0), 5, 0.53957, (-0.036346, 0.0019751, -0.0052697), True),
-        ((-0.083, 0.0, 0.0), (0.499998, -0.5, -0.500002, 0.5), 6, 1.99760, (-0.00899, 0.00278, 0.1286), True),
-        ((-0.019993, 0.0, 0.213), (0.70710528, -0.70710828, 0.0, 0.0), 7, 0.66750, (0.0085304, -0.05741, 0.00089275), True),
-        ((0.019993, -0.10368, 0.0), (0.70710528, 0.70710828, 0.0, 0.0), 8, 0.87457, (0.00097407, 0.00017933, 0.045777), True),
-        ((0.0, 0.0, 0.11832), (-2.6e-06, 0.70710528, -2.6e-06, -0.70710828), 9, 1.31450, (-0.038445, -0.0048559, -0.0047721), True),
-        ((-0.076, 0.0, 0.0), (0.5, -0.500002, 0.499998, 0.5), 10, 0.15210, (-4.59e-06, 0.017056, -0.0007487), True),
-        ((0.0, 0.07712, 0.0), (0.499998, -0.5, 0.5, 0.500002), None, 0.17000, (0.00018615, 2.11e-06, -0.011066), True),
-        ((0.0, 0.0, 0.0), (0.70710528, 0.0, 0.0, 0.70710828), None, 1.45240, (0.01921819, -0.0023225, 0.10834348), True),
-        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), None, _PGC_FINGER_PAIR_MASS_KG, _PGC_FINGER_PAIR_COM_IN_PGC, True),
+        (
+            (0.0, 0.15387, 0.0),
+            (0.45451831, 0.54167636, -0.54167436, 0.45452031),
+            None,
+            0.00010,
+            (0.0, 0.0, 0.0),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            4,
+            0.98147,
+            (0.000221, -0.0050932, -0.05263),
+            True,
+        ),
+        (
+            (0.0, 0.0, -0.06),
+            (0.70710528, -0.70710828, 0.0, 0.0),
+            5,
+            0.53957,
+            (-0.036346, 0.0019751, -0.0052697),
+            True,
+        ),
+        (
+            (-0.083, 0.0, 0.0),
+            (0.499998, -0.5, -0.500002, 0.5),
+            6,
+            1.99760,
+            (-0.00899, 0.00278, 0.1286),
+            True,
+        ),
+        (
+            (-0.019993, 0.0, 0.213),
+            (0.70710528, -0.70710828, 0.0, 0.0),
+            7,
+            0.66750,
+            (0.0085304, -0.05741, 0.00089275),
+            True,
+        ),
+        (
+            (0.019993, -0.10368, 0.0),
+            (0.70710528, 0.70710828, 0.0, 0.0),
+            8,
+            0.87457,
+            (0.00097407, 0.00017933, 0.045777),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.11832),
+            (-2.6e-06, 0.70710528, -2.6e-06, -0.70710828),
+            9,
+            1.31450,
+            (-0.038445, -0.0048559, -0.0047721),
+            True,
+        ),
+        (
+            (-0.076, 0.0, 0.0),
+            (0.5, -0.500002, 0.499998, 0.5),
+            10,
+            0.15210,
+            (-4.59e-06, 0.017056, -0.0007487),
+            True,
+        ),
+        (
+            (0.0, 0.07712, 0.0),
+            (0.499998, -0.5, 0.5, 0.500002),
+            None,
+            0.17000,
+            (0.00018615, 2.11e-06, -0.011066),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (0.70710528, 0.0, 0.0, 0.70710828),
+            None,
+            1.45240,
+            (0.01921819, -0.0023225, 0.10834348),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            None,
+            _PGC_FINGER_PAIR_MASS_KG,
+            _PGC_FINGER_PAIR_COM_IN_PGC,
+            True,
+        ),
     ),
     "R": (
-        ((0.0, -0.15387, 0.0), (-0.45452422, 0.54167126, 0.54167626, 0.45451822), None, 0.00010, (0.0, 0.0, 0.0), True),
-        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), 11, 0.98273, (-8.87e-05, 0.0050444, -0.052623), True),
-        ((0.0, 0.0, -0.06), (0.70710528, -0.70710828, 0.0, 0.0), 12, 0.54340, (-0.036091, 0.0019662, 0.0053449), True),
-        ((-0.083, 0.0, 0.0), (0.50497919, -0.49496919, -0.50498219, 0.49496919), 13, 1.99650, (-0.0090557, -0.0029797, 0.12863), True),
-        ((-0.019989, -0.00040028, 0.213), (0.70706984, -0.70707284, -0.00707909, 0.00707907), 14, 0.68337, (0.0083606, -0.0579, -0.00065816), True),
-        ((0.019993, -0.10368, 0.0), (0.70710528, 0.70710828, 0.0, 0.0), 15, 0.87457, (-0.00097407, -0.00017922, 0.045777), True),
-        ((0.0, 0.0, 0.11832), (-2.6e-06, 0.70710528, -2.6e-06, -0.70710828), 16, 1.31450, (-0.038445, 0.0048559, 0.0047721), True),
-        ((-0.076, 0.0, 0.0), (0.5, -0.500002, 0.499998, 0.5), 17, 0.15210, (4.63e-06, 0.017056, 0.0007487), True),
-        ((0.0, 0.07712, 0.0), (0.499998, -0.5, 0.5, 0.500002), None, 0.17000, (-0.00018615, -2.11e-06, -0.011066), True),
-        ((0.0, 0.0, 0.0), (0.70710528, 0.0, 0.0, 0.70710828), None, 1.45240, (0.01921819, 0.0023225, 0.10834348), True),
-        ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), None, _PGC_FINGER_PAIR_MASS_KG, _PGC_FINGER_PAIR_COM_IN_PGC, True),
+        (
+            (0.0, -0.15387, 0.0),
+            (-0.45452422, 0.54167126, 0.54167626, 0.45451822),
+            None,
+            0.00010,
+            (0.0, 0.0, 0.0),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            11,
+            0.98273,
+            (-8.87e-05, 0.0050444, -0.052623),
+            True,
+        ),
+        (
+            (0.0, 0.0, -0.06),
+            (0.70710528, -0.70710828, 0.0, 0.0),
+            12,
+            0.54340,
+            (-0.036091, 0.0019662, 0.0053449),
+            True,
+        ),
+        (
+            (-0.083, 0.0, 0.0),
+            (0.50497919, -0.49496919, -0.50498219, 0.49496919),
+            13,
+            1.99650,
+            (-0.0090557, -0.0029797, 0.12863),
+            True,
+        ),
+        (
+            (-0.019989, -0.00040028, 0.213),
+            (0.70706984, -0.70707284, -0.00707909, 0.00707907),
+            14,
+            0.68337,
+            (0.0083606, -0.0579, -0.00065816),
+            True,
+        ),
+        (
+            (0.019993, -0.10368, 0.0),
+            (0.70710528, 0.70710828, 0.0, 0.0),
+            15,
+            0.87457,
+            (-0.00097407, -0.00017922, 0.045777),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.11832),
+            (-2.6e-06, 0.70710528, -2.6e-06, -0.70710828),
+            16,
+            1.31450,
+            (-0.038445, 0.0048559, 0.0047721),
+            True,
+        ),
+        (
+            (-0.076, 0.0, 0.0),
+            (0.5, -0.500002, 0.499998, 0.5),
+            17,
+            0.15210,
+            (4.63e-06, 0.017056, 0.0007487),
+            True,
+        ),
+        (
+            (0.0, 0.07712, 0.0),
+            (0.499998, -0.5, 0.5, 0.500002),
+            None,
+            0.17000,
+            (-0.00018615, -2.11e-06, -0.011066),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (0.70710528, 0.0, 0.0, 0.70710828),
+            None,
+            1.45240,
+            (0.01921819, 0.0023225, 0.10834348),
+            True,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            None,
+            _PGC_FINGER_PAIR_MASS_KG,
+            _PGC_FINGER_PAIR_COM_IN_PGC,
+            True,
+        ),
     ),
 }
 
@@ -247,7 +577,9 @@ def _resolve_scale_14(scale: float | Sequence[float]) -> np.ndarray:
         return np.concatenate([arr, arr])
     if arr.size == 14:
         return arr
-    raise ValueError(f"Expected scalar, 7-vector, or 14-vector scale; got shape {arr.shape}")
+    raise ValueError(
+        f"Expected scalar, 7-vector, or 14-vector scale; got shape {arr.shape}"
+    )
 
 
 def _compute_arm_gravity_ff_mujoco(
@@ -270,11 +602,21 @@ def _compute_arm_gravity_ff_mujoco(
         data = mujoco.MjData(model)
         mujoco.mj_setConst(model, data)
         qadr = [
-            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+            int(
+                model.jnt_qposadr[
+                    mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)
+                ]
+            )
             for jn in REAL_JOINT_NAMES_20
         ]
         arm_dofs = [
-            int(model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, REAL_JOINT_NAMES_20[i])])
+            int(
+                model.jnt_dofadr[
+                    mujoco.mj_name2id(
+                        model, mujoco.mjtObj.mjOBJ_JOINT, REAL_JOINT_NAMES_20[i]
+                    )
+                ]
+            )
             for i in ARM_IDS_14
         ]
         tau_buf = np.zeros(model.nv, dtype=np.float64)
@@ -415,7 +757,10 @@ def compute_smooth_clamped_dq(
     if float(dt_s) <= 1e-6:
         return dq_out
 
-    for sl, f_ext in ((slice(0, 7), float(ft_l_norm_n)), (slice(7, 14), float(ft_r_norm_n))):
+    for sl, f_ext in (
+        (slice(0, 7), float(ft_l_norm_n)),
+        (slice(7, 14), float(ft_r_norm_n)),
+    ):
         if f_ext >= float(contact_force_threshold_n):
             continue
         step = q_cmd[sl] - q_prev[sl]
@@ -519,29 +864,39 @@ class StereoLeftStationUndistorter:
     def __init__(
         self,
         calib_json: Path = DEFAULT_STEREO_CALIB_JSON,
-        top_crop_frac: float = 0.28,
-        side_crop_frac: float = 0.298,
+        top_crop_frac: float | None = None,
+        side_crop_frac: float | None = None,
         *,
+        bottom_crop_frac: float | None = None,
         cam_key: str | None = None,
         input_is_rectified: bool | None = None,
         use_publish_params_fov: bool = True,
+        strict_undistort: bool = False,
     ) -> None:
-        self.top_crop_frac = float(top_crop_frac)
-        self.side_crop_frac = float(side_crop_frac)
         self._map1: np.ndarray | None = None
         self._map2: np.ndarray | None = None
         self._np_map_x: np.ndarray | None = None
         self._np_map_y: np.ndarray | None = None
         self._wh: tuple[int, int] | None = None
         self.cam_key: str = cam_key or "camR"
-        self.input_is_rectified: bool = bool(input_is_rectified) if input_is_rectified is not None else False
+        self.input_is_rectified: bool = (
+            bool(input_is_rectified) if input_is_rectified is not None else False
+        )
+        self.strict_undistort: bool = bool(strict_undistort)
+        self.calib_loaded: bool = False
+        self.undistort_active: bool = False
+        self._warned_shape_mismatch: bool = False
         self.k_raw: np.ndarray | None = None
         self.dist: np.ndarray | None = None
         self.k_new: np.ndarray | None = None
 
         calib_path = Path(calib_json)
+        raw: dict[str, Any] | None = None
+        is_0980 = "0980" in calib_path.name.lower()
+        w, h = 0, 0
         if calib_path.is_file():
             raw = json.loads(calib_path.read_text(encoding="utf-8"))
+            self.calib_loaded = True
             pub = raw.get("publish_params") or {}
             if cam_key is not None:
                 if cam_key not in raw:
@@ -550,7 +905,10 @@ class StereoLeftStationUndistorter:
                         f"(available: {sorted(raw.keys())})"
                     )
                 resolved_key = cam_key
-            elif isinstance(raw.get("left_cam_intrinsics_key"), str) and raw["left_cam_intrinsics_key"] in raw:
+            elif (
+                isinstance(raw.get("left_cam_intrinsics_key"), str)
+                and raw["left_cam_intrinsics_key"] in raw
+            ):
                 resolved_key = str(raw["left_cam_intrinsics_key"])
             elif bool(raw.get("publish_is_rectified", False)):
                 resolved_key = "camL" if "camL" in raw else "camR"
@@ -558,12 +916,13 @@ class StereoLeftStationUndistorter:
                 # 6214 Probe 4 BA proved factory camL/camR are swapped (stereo_left uses camR).
                 resolved_key = "camR"
             else:
-                resolved_key = "camL" if "camL" in raw else ("left" if "left" in raw else "camR")
+                resolved_key = (
+                    "camL" if "camL" in raw else ("left" if "left" in raw else "camR")
+                )
 
             self.cam_key = resolved_key
             cl = raw[resolved_key]
 
-            w, h = 0, 0
             for src in (cl, raw, pub):
                 sw, sh = src.get("width"), src.get("height")
                 if sw is not None and sh is not None and int(sw) > 0 and int(sh) > 0:
@@ -572,7 +931,11 @@ class StereoLeftStationUndistorter:
             if w <= 0 or h <= 0:
                 cx_guess = float(cl.get("cx", pub.get("cx", 640.0)))
                 cy_guess = float(cl.get("cy", pub.get("cy", 360.0)))
-                w, h = (1920, 1536) if (cx_guess > 800.0 or cy_guess > 600.0) else (1280, 720)
+                w, h = (
+                    (1920, 1536)
+                    if (cx_guess > 800.0 or cy_guess > 600.0)
+                    else (1280, 720)
+                )
             self._wh = (w, h)
 
             is_rectified = (
@@ -581,88 +944,145 @@ class StereoLeftStationUndistorter:
                 else bool(input_is_rectified)
             )
             self.input_is_rectified = is_rectified
-
-            if is_rectified:
-                src = pub if (pub.get("fx") and pub.get("fy")) else cl
-                k_rect = np.array(
-                    [
-                        [float(src["fx"]), 0.0, float(src.get("cx", 0.5 * w))],
-                        [0.0, float(src["fy"]), float(src.get("cy", 0.5 * h))],
-                        [0.0, 0.0, 1.0],
-                    ],
-                    dtype=np.float64,
-                )
-                self.k_raw = k_rect
-                self.k_new = k_rect.copy()
-                self.dist = np.zeros(8, dtype=np.float64)
-                return
-
-            fx, fy, cx, cy = (
-                float(cl["fx"]),
-                float(cl["fy"]),
-                float(cl["cx"]),
-                float(cl["cy"]),
+            is_0980 = is_0980 or (w == 1920 and h == 1536) or is_rectified
+        else:
+            logger.warning(
+                "Stereo calibration JSON missing at %s; stereo undistortion is INACTIVE (cropping only).",
+                calib_path,
             )
-            raw_dist = cl.get("distortion_coeffs")
-            if raw_dist is not None:
-                dist = np.zeros(8, dtype=np.float64)
-                n_copy = min(len(raw_dist), 8)
-                dist[:n_copy] = [float(v) for v in raw_dist[:n_copy]]
-            else:
-                dist = np.array(
-                    [
-                        float(cl.get("k1", 0.0)),
-                        float(cl.get("k2", 0.0)),
-                        float(cl.get("p1", 0.0)),
-                        float(cl.get("p2", 0.0)),
-                        float(cl.get("k3", 0.0)),
-                        float(cl.get("k4", 0.0)),
-                        float(cl.get("k5", 0.0)),
-                        float(cl.get("k6", 0.0)),
-                    ],
-                    dtype=np.float64,
+            if self.strict_undistort and not self.input_is_rectified:
+                raise FileNotFoundError(
+                    f"Stereo calibration JSON missing with strict_undistort=True: {calib_path}"
                 )
-            if use_publish_params_fov and float(pub.get("fy", 0.0)) > 1.0:
-                f_iso = float(pub["fy"])
+
+        # Station-aware crop defaults: 0980 uses (top=0.15, bottom=0.10, side=0.0) when unconfigured,
+        # while 6214 uses (top=0.28, bottom=0.0, side=0.298). Explicit args override cleanly.
+        if (
+            top_crop_frac is None
+            and bottom_crop_frac is None
+            and side_crop_frac is None
+        ):
+            vla_crops = (raw or {}).get("vla_contract") or {}
+            if is_0980:
+                self.top_crop_frac = float(vla_crops.get("stereo_top_crop_frac", 0.15))
+                self.bottom_crop_frac = float(
+                    vla_crops.get("stereo_bottom_crop_frac", 0.10)
+                )
+                self.side_crop_frac = float(vla_crops.get("stereo_side_crop_frac", 0.0))
             else:
-                f_iso = float(fy)
-            k_raw = np.array(
-                [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64
+                self.top_crop_frac = float(vla_crops.get("stereo_top_crop_frac", 0.28))
+                self.bottom_crop_frac = float(
+                    vla_crops.get("stereo_bottom_crop_frac", 0.0)
+                )
+                self.side_crop_frac = float(
+                    vla_crops.get("stereo_side_crop_frac", 0.298)
+                )
+        else:
+            self.top_crop_frac = (
+                float(top_crop_frac)
+                if top_crop_frac is not None
+                else (0.15 if is_0980 else 0.28)
             )
-            k_new = np.array(
-                [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
+            self.side_crop_frac = (
+                float(side_crop_frac)
+                if side_crop_frac is not None
+                else (0.0 if is_0980 else 0.298)
+            )
+            self.bottom_crop_frac = (
+                float(bottom_crop_frac) if bottom_crop_frac is not None else 0.0
+            )
+
+        if raw is None:
+            return
+
+        pub = raw.get("publish_params") or {}
+        cl = raw[self.cam_key]
+
+        if self.input_is_rectified:
+            src = pub if (pub.get("fx") and pub.get("fy")) else cl
+            k_rect = np.array(
+                [
+                    [float(src["fx"]), 0.0, float(src.get("cx", 0.5 * w))],
+                    [0.0, float(src["fy"]), float(src.get("cy", 0.5 * h))],
+                    [0.0, 0.0, 1.0],
+                ],
                 dtype=np.float64,
             )
-            self.k_raw = k_raw
-            self.dist = dist
-            self.k_new = k_new
+            self.k_raw = k_rect
+            self.k_new = k_rect.copy()
+            self.dist = np.zeros(8, dtype=np.float64)
+            self.undistort_active = False
+            return
 
-            cv2 = _get_cv2()
-            if cv2 is not None:
-                self._map1, self._map2 = cv2.initUndistortRectifyMap(
-                    k_raw, dist, np.eye(3), k_new, (w, h), cv2.CV_16SC2
-                )
-            else:
-                k1, k2, p1, p2, k3, k4, k5, k6 = dist
-                y0 = int(round(h * self.top_crop_frac))
-                x0 = int(round(w * self.side_crop_frac))
-                x1 = int(round(w * (1.0 - self.side_crop_frac)))
-                u_grid, v_grid = np.meshgrid(
-                    np.arange(x0, x1, dtype=np.float64),
-                    np.arange(y0, h, dtype=np.float64),
-                )
-                xn = (u_grid - 0.5 * w) / f_iso
-                yn = (v_grid - 0.5 * h) / f_iso
-                r2 = xn * xn + yn * yn
-                r4 = r2 * r2
-                r6 = r4 * r2
-                num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
-                den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
-                radial = num / np.where(np.abs(den) > 1e-12, den, 1.0)
-                xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
-                yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
-                self._np_map_x = (fx * xd + cx).astype(np.float32)
-                self._np_map_y = (fy * yd + cy).astype(np.float32)
+        fx, fy, cx, cy = (
+            float(cl["fx"]),
+            float(cl["fy"]),
+            float(cl["cx"]),
+            float(cl["cy"]),
+        )
+        raw_dist = cl.get("distortion_coeffs")
+        if raw_dist is not None:
+            dist = np.zeros(8, dtype=np.float64)
+            n_copy = min(len(raw_dist), 8)
+            dist[:n_copy] = [float(v) for v in raw_dist[:n_copy]]
+        else:
+            dist = np.array(
+                [
+                    float(cl.get("k1", 0.0)),
+                    float(cl.get("k2", 0.0)),
+                    float(cl.get("p1", 0.0)),
+                    float(cl.get("p2", 0.0)),
+                    float(cl.get("k3", 0.0)),
+                    float(cl.get("k4", 0.0)),
+                    float(cl.get("k5", 0.0)),
+                    float(cl.get("k6", 0.0)),
+                ],
+                dtype=np.float64,
+            )
+        if use_publish_params_fov and float(pub.get("fy", 0.0)) > 1.0:
+            f_iso = float(pub["fy"])
+        else:
+            f_iso = float(fy)
+        k_raw = np.array(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        k_new = np.array(
+            [[f_iso, 0.0, 0.5 * w], [0.0, f_iso, 0.5 * h], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        self.k_raw = k_raw
+        self.dist = dist
+        self.k_new = k_new
+
+        cv2 = _get_cv2()
+        if cv2 is not None:
+            self._map1, self._map2 = cv2.initUndistortRectifyMap(
+                k_raw, dist, np.eye(3), k_new, (w, h), cv2.CV_16SC2
+            )
+            self.undistort_active = True
+        else:
+            k1, k2, p1, p2, k3, k4, k5, k6 = dist
+            y0 = int(round(h * self.top_crop_frac))
+            y1 = int(round(h * (1.0 - self.bottom_crop_frac)))
+            x0 = int(round(w * self.side_crop_frac))
+            x1 = int(round(w * (1.0 - self.side_crop_frac)))
+            u_grid, v_grid = np.meshgrid(
+                np.arange(x0, x1, dtype=np.float64),
+                np.arange(y0, y1, dtype=np.float64),
+            )
+            xn = (u_grid - 0.5 * w) / f_iso
+            yn = (v_grid - 0.5 * h) / f_iso
+            r2 = xn * xn + yn * yn
+            r4 = r2 * r2
+            r6 = r4 * r2
+            num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+            den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
+            radial = num / np.where(np.abs(den) > 1e-12, den, 1.0)
+            xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+            yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+            self._np_map_x = (fx * xd + cx).astype(np.float32)
+            self._np_map_y = (fy * yd + cy).astype(np.float32)
+            self.undistort_active = True
 
     @property
     def raw_size(self) -> tuple[int, int] | None:
@@ -672,23 +1092,56 @@ class StereoLeftStationUndistorter:
     def full_fovy_deg(self) -> float:
         if self._wh is None or self.k_new is None:
             return 0.0
-        return math.degrees(2.0 * math.atan(0.5 * self._wh[1] / float(self.k_new[1, 1])))
+        return math.degrees(
+            2.0 * math.atan(0.5 * self._wh[1] / float(self.k_new[1, 1]))
+        )
 
     def process(self, rgb: np.ndarray) -> np.ndarray:
         out = rgb
-        if not self.input_is_rectified and self._wh is not None and (out.shape[1], out.shape[0]) == self._wh:
-            cv2 = _get_cv2()
-            if cv2 is not None and self._map1 is not None and self._map2 is not None:
-                out = cv2.remap(
-                    out, self._map1, self._map2, interpolation=cv2.INTER_LINEAR
+        if not self.input_is_rectified:
+            if self._wh is None:
+                self.undistort_active = False
+                if self.strict_undistort:
+                    raise RuntimeError(
+                        "Cannot undistort stereo frame: calibration JSON was not loaded"
+                    )
+            elif (out.shape[1], out.shape[0]) != self._wh:
+                self.undistort_active = False
+                msg = (
+                    f"Stereo image shape {(out.shape[1], out.shape[0])} != calibrated "
+                    f"{self._wh}; skipping undistortion."
                 )
-            elif self._np_map_x is not None and self._np_map_y is not None:
-                return _numpy_bilinear_remap_rgb(out, self._np_map_x, self._np_map_y)
+                if self.strict_undistort:
+                    raise ValueError(msg)
+                if not self._warned_shape_mismatch:
+                    logger.warning("%s", msg)
+                    self._warned_shape_mismatch = True
+            else:
+                cv2 = _get_cv2()
+                if (
+                    cv2 is not None
+                    and self._map1 is not None
+                    and self._map2 is not None
+                ):
+                    out = cv2.remap(
+                        out, self._map1, self._map2, interpolation=cv2.INTER_LINEAR
+                    )
+                    self.undistort_active = True
+                elif self._np_map_x is not None and self._np_map_y is not None:
+                    self.undistort_active = True
+                    return _numpy_bilinear_remap_rgb(
+                        out, self._np_map_x, self._np_map_y
+                    )
         h, w = out.shape[:2]
         y0 = int(round(h * self.top_crop_frac))
+        y1 = int(round(h * (1.0 - self.bottom_crop_frac)))
         x0 = int(round(w * self.side_crop_frac))
         x1 = int(round(w * (1.0 - self.side_crop_frac)))
-        return np.ascontiguousarray(out[y0:h, x0:x1])
+        if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+            raise ValueError(
+                f"Invalid stereo crop bounds roi={(x0, y0, x1, y1)} for image {(w, h)}"
+            )
+        return np.ascontiguousarray(out[y0:y1, x0:x1])
 
 
 class HandshakeMismatchError(RuntimeError):
@@ -702,10 +1155,15 @@ class StationSafetyConfig:
     max_contact_force_n: float = 75.0
     stall_force_threshold_n: float = 40.0
     max_stall_impulse_ns: float = 30.0  # Calibrated from 307 Line-2 factory MCAPs
+    max_shoulder_torque_nm: float = 50.0  # j0, j1 MJCF/hardware limit (50 Nm)
+    max_elbow_torque_nm: float = 45.0  # j2, j3 MJCF/hardware limit (45 Nm)
     max_wrist_torque_nm: float = 18.0
     max_joint_step_live_rad: float = 0.12  # 3.0 rad/s @ 25 Hz
     max_joint_step_hover_rad: float = 0.04  # 1.0 rad/s @ 25 Hz conservative hover gate
-    lowpass_alpha: float = 0.65
+    lowpass_alpha: float = (
+        1.0  # 1.0 = no deploy-only lag; overridable via --lowpass-alpha
+    )
+    gripper_vel_mps: float = DEFAULT_GRIPPER_VEL_MPS
     max_infer_rtt_ms: float = 120.0
     max_consecutive_timeouts: int = 3
     sensor_staleness_timeout_s: float = 0.5
@@ -753,6 +1211,8 @@ class SafetyCheckResult:
     wrist_tau_max_nm: float
     stall_impulse_l_ns: float
     stall_impulse_r_ns: float
+    shoulder_tau_max_nm: float = 0.0
+    elbow_tau_max_nm: float = 0.0
 
 
 class HardwareSafetyGuard:
@@ -833,6 +1293,8 @@ class HardwareSafetyGuard:
         dt_eff = max(1e-3, float(dt_s))
         ft_l = float(np.linalg.norm(st[44:47]))
         ft_r = float(np.linalg.norm(st[50:53]))
+        shoulder_tau = float(np.max(np.abs(st[[28, 29, 35, 36]])))
+        elbow_tau = float(np.max(np.abs(st[[30, 31, 37, 38]])))
         wrist_tau = float(np.max(np.abs(st[[32, 33, 34, 39, 40, 41]])))
 
         for side, fn in (("L", ft_l), ("R", ft_r)):
@@ -856,6 +1318,8 @@ class HardwareSafetyGuard:
                 wrist_tau_max_nm=wrist_tau,
                 stall_impulse_l_ns=self._stall_impulse["L"],
                 stall_impulse_r_ns=self._stall_impulse["R"],
+                shoulder_tau_max_nm=shoulder_tau,
+                elbow_tau_max_nm=elbow_tau,
             )
 
         if self._tripped:
@@ -864,10 +1328,12 @@ class HardwareSafetyGuard:
             return _trip(f"E_ROS_SPIN_DEAD({spin_failed_reason})")
         if not spin_alive:
             return _trip("E_ROS_SPIN_THREAD_DEAD")
-        if physical_estop:
-            return _trip("E_PHYSICAL_ESTOP")
+        # Check heartbeat staleness BEFORE physical_estop so stale heartbeats report
+        # E_ESTOP_HEARTBEAT_STALE while active physical presses report E_PHYSICAL_ESTOP.
         if self.cfg.require_estop_heartbeat and not estop_heartbeat_ok:
             return _trip("E_ESTOP_HEARTBEAT_STALE")
+        if physical_estop:
+            return _trip("E_PHYSICAL_ESTOP")
         if not sensor_watchdog_ok:
             return _trip(sensor_watchdog_reason or "E_SENSOR_WATCHDOG_STALE")
         if not np.all(np.isfinite(st)):
@@ -883,6 +1349,14 @@ class HardwareSafetyGuard:
             return _trip(
                 f"E_STALL_IMPULSE(L={self._stall_impulse['L']:.1f},R={self._stall_impulse['R']:.1f}Ns>"
                 f"{self.cfg.max_stall_impulse_ns:.1f}Ns)"
+            )
+        if shoulder_tau > self.cfg.max_shoulder_torque_nm:
+            return _trip(
+                f"E_SHOULDER_TORQUE_LIMIT({shoulder_tau:.2f}Nm>{self.cfg.max_shoulder_torque_nm:.1f}Nm)"
+            )
+        if elbow_tau > self.cfg.max_elbow_torque_nm:
+            return _trip(
+                f"E_ELBOW_TORQUE_LIMIT({elbow_tau:.2f}Nm>{self.cfg.max_elbow_torque_nm:.1f}Nm)"
             )
         if wrist_tau > self.cfg.max_wrist_torque_nm:
             return _trip(
@@ -908,6 +1382,8 @@ class HardwareSafetyGuard:
                 wrist_tau_max_nm=wrist_tau,
                 stall_impulse_l_ns=self._stall_impulse["L"],
                 stall_impulse_r_ns=self._stall_impulse["R"],
+                shoulder_tau_max_nm=shoulder_tau,
+                elbow_tau_max_nm=elbow_tau,
             )
 
         # Only reset timeout streak after a genuinely fresh successful inference;
@@ -940,6 +1416,8 @@ class HardwareSafetyGuard:
             wrist_tau_max_nm=wrist_tau,
             stall_impulse_l_ns=self._stall_impulse["L"],
             stall_impulse_r_ns=self._stall_impulse["R"],
+            shoulder_tau_max_nm=shoulder_tau,
+            elbow_tau_max_nm=elbow_tau,
         )
 
 
@@ -949,7 +1427,8 @@ def validate_server_handshake(
     expected_control_hz: int = EXPECTED_CONTROL_HZ,
     expected_kp_14: tuple[float, ...] = PHASE4_ARM_KP_14,
     expected_kd_14: tuple[float, ...] = PHASE4_ARM_KD_14,
-) -> None:
+    expected_contract_version: str | None = None,
+) -> ContractProfile:
     """Reject arming immediately if server contract, identity, frequency, or MIT gains disagree."""
     if not isinstance(handshake, dict):
         raise HandshakeMismatchError(
@@ -957,11 +1436,24 @@ def validate_server_handshake(
         )
     if not handshake.get("ok"):
         raise HandshakeMismatchError(f"Server handshake failed: {handshake}")
-    if handshake.get("contract_version") != EXPECTED_CONTRACT_VERSION:
+    srv_ver = handshake.get("contract_version")
+    if expected_contract_version is not None and expected_contract_version != "auto":
+        if expected_contract_version not in CONTRACT_PROFILES:
+            raise HandshakeMismatchError(
+                f"Unsupported expected_contract_version={expected_contract_version!r} "
+                f"(allowed: {list(EXPECTED_CONTRACT_VERSIONS)})"
+            )
+        if srv_ver != expected_contract_version:
+            raise HandshakeMismatchError(
+                f"Contract version mismatch: server={srv_ver!r} "
+                f"!= station={expected_contract_version!r}"
+            )
+    elif srv_ver not in CONTRACT_PROFILES:
         raise HandshakeMismatchError(
-            f"Contract version mismatch: server={handshake.get('contract_version')!r} "
-            f"!= station={EXPECTED_CONTRACT_VERSION!r}"
+            f"Contract version mismatch: server={srv_ver!r} "
+            f"not in supported={list(EXPECTED_CONTRACT_VERSIONS)}"
         )
+    profile = CONTRACT_PROFILES[str(srv_ver)]
     try:
         srv_hz = int(handshake.get("control_hz", -1))
     except (TypeError, ValueError) as exc:
@@ -979,23 +1471,29 @@ def validate_server_handshake(
         raise HandshakeMismatchError(
             f"Invalid state_dim/action_dim in handshake: {handshake}"
         ) from exc
-    if srv_sdim != EXPECTED_STATE_DIM:
+    if srv_sdim != profile.state_dim:
         raise HandshakeMismatchError(
-            f"state_dim mismatch: server={srv_sdim} != station={EXPECTED_STATE_DIM}"
+            f"state_dim mismatch for {profile.contract_version}: "
+            f"server={srv_sdim} != station={profile.state_dim}"
         )
-    if srv_adim != EXPECTED_ACTION_DIM:
+    if srv_adim != profile.action_dim:
         raise HandshakeMismatchError(
-            f"action_dim mismatch: server={srv_adim} != station={EXPECTED_ACTION_DIM}"
+            f"action_dim mismatch for {profile.contract_version}: "
+            f"server={srv_adim} != station={profile.action_dim}"
         )
     raw_img_sz = handshake.get("image_size")
-    if not isinstance(raw_img_sz, (list, tuple)) or tuple(raw_img_sz) != EXPECTED_IMAGE_SIZE:
+    if (
+        not isinstance(raw_img_sz, (list, tuple))
+        or tuple(raw_img_sz) != profile.image_size
+    ):
         raise HandshakeMismatchError(
-            f"image_size mismatch: server={raw_img_sz!r} != station={list(EXPECTED_IMAGE_SIZE)}"
+            f"image_size mismatch: server={raw_img_sz!r} != station={list(profile.image_size)}"
         )
     raw_cams = handshake.get("cameras")
-    if not isinstance(raw_cams, (list, tuple)) or tuple(raw_cams) != EXPECTED_CAMERAS:
+    if not isinstance(raw_cams, (list, tuple)) or tuple(raw_cams) != profile.cameras:
         raise HandshakeMismatchError(
-            f"cameras mismatch: server={raw_cams!r} != station={list(EXPECTED_CAMERAS)}"
+            f"cameras mismatch for {profile.contract_version}: "
+            f"server={raw_cams!r} != station={list(profile.cameras)}"
         )
     srv_kp = np.asarray(handshake.get("mit_kp_14", []), dtype=np.float64)
     srv_kd = np.asarray(handshake.get("mit_kd_14", []), dtype=np.float64)
@@ -1018,6 +1516,7 @@ def validate_server_handshake(
         raise HandshakeMismatchError(
             "Server handshake missing required non-empty 'inference_sha256' fingerprint"
         )
+    return profile
 
 
 def encode_images_jpeg(
@@ -1053,9 +1552,16 @@ class MsgPackPolicyClient:
         self.timeout_s = float(timeout_s)
         self._ws: Any = None
         self.handshake_info: dict[str, Any] = {}
+        self.contract_profile: ContractProfile = CONTRACT_PROFILES[
+            EXPECTED_CONTRACT_VERSION
+        ]
 
     def connect(
-        self, *, validate_6214: bool = True, expected_hz: int = EXPECTED_CONTROL_HZ
+        self,
+        *,
+        validate_6214: bool = True,
+        expected_hz: int = EXPECTED_CONTROL_HZ,
+        expected_contract_version: str | None = None,
     ) -> dict[str, Any]:
         from websockets.sync.client import connect as ws_connect
 
@@ -1068,19 +1574,26 @@ class MsgPackPolicyClient:
         resp = self._rpc({"type": "handshake"})
         if validate_6214:
             try:
-                validate_server_handshake(resp, expected_control_hz=expected_hz)
+                self.contract_profile = validate_server_handshake(
+                    resp,
+                    expected_control_hz=expected_hz,
+                    expected_contract_version=expected_contract_version,
+                )
             except Exception:
                 self.close()
                 raise
+        elif resp.get("contract_version") in CONTRACT_PROFILES:
+            self.contract_profile = CONTRACT_PROFILES[str(resp["contract_version"])]
         self.handshake_info = resp
         return resp
 
-    def close(self) -> None:
+    def close(self, *, send_stop: bool = True) -> None:
         if self._ws is not None:
-            try:
-                self._rpc({"type": "stop"})
-            except Exception:
-                pass
+            if send_stop:
+                try:
+                    self._rpc({"type": "stop"})
+                except Exception:
+                    pass
             try:
                 self._ws.close()
             finally:
@@ -1104,19 +1617,26 @@ class MsgPackPolicyClient:
         *,
         step: int,
         timestamp_s: float,
-        state_56: np.ndarray,
+        state_56: np.ndarray | None = None,
+        state: np.ndarray | None = None,
         images_rgb: dict[str, np.ndarray],
         task_prompt: str = DEFAULT_TASK_PROMPT,
         jpeg_quality: int = 90,
     ) -> tuple[np.ndarray, float, dict[str, Any]]:
+        raw_state = state if state is not None else state_56
+        if raw_state is None:
+            raise ValueError("Expected state or state_56 array for infer()")
+        state_wire, imgs_wire = pack_obs_for_contract(
+            raw_state, images_rgb, self.contract_profile
+        )
         t0 = time.perf_counter()
         resp = self._rpc(
             {
                 "type": "infer",
                 "step": int(step),
                 "timestamp_s": float(timestamp_s),
-                "state": np.asarray(state_56, dtype=np.float32).tobytes(),
-                "images": encode_images_jpeg(images_rgb, quality=jpeg_quality),
+                "state": np.asarray(state_wire, dtype=np.float32).tobytes(),
+                "images": encode_images_jpeg(imgs_wire, quality=jpeg_quality),
                 "image_encoding": "jpeg",
                 "task_prompt": task_prompt,
             }
@@ -1126,6 +1646,110 @@ class MsgPackPolicyClient:
             raise RuntimeError(f"Server infer error: {resp}")
         chunk = np.asarray(resp["action_chunk"], dtype=np.float32)
         return chunk, rtt_ms, resp
+
+
+class AsyncInferenceRunner:
+    """Single-slot background RPC worker so the 25 Hz safety loop never blocks on network stalls."""
+
+    def __init__(self, client: Any, profile: ContractProfile) -> None:
+        self._client = client
+        self._profile = profile
+        self._lock = threading.Lock()
+        self._req_evt = threading.Event()
+        self._done_evt = threading.Event()
+        self._stop_evt = threading.Event()
+        self._pending_req: dict[str, Any] | None = None
+        self._in_flight: bool = False
+        self._submit_mono: float = 0.0
+        self._result: (
+            tuple[np.ndarray | None, float, dict[str, Any] | None, Exception | None]
+            | None
+        ) = None
+        self._thread = threading.Thread(
+            target=self._worker_loop, name="station_async_infer", daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def in_flight(self) -> bool:
+        with self._lock:
+            return self._in_flight
+
+    def submit(
+        self,
+        *,
+        step: int,
+        timestamp_s: float,
+        state_56: np.ndarray,
+        images_rgb: dict[str, np.ndarray],
+        task_prompt: str,
+    ) -> bool:
+        """Queue one inference request if the worker slot is idle; returns False if busy."""
+        state_wire, imgs_wire = pack_obs_for_contract(
+            state_56, images_rgb, self._profile
+        )
+        with self._lock:
+            if self._in_flight:
+                return False
+            self._pending_req = {
+                "step": int(step),
+                "timestamp_s": float(timestamp_s),
+                "state_56": state_wire.copy(),
+                "images_rgb": {k: v.copy() for k, v in imgs_wire.items()},
+                "task_prompt": task_prompt,
+            }
+            self._result = None
+            self._in_flight = True
+            self._submit_mono = time.monotonic()
+            self._done_evt.clear()
+            self._req_evt.set()
+            return True
+
+    def poll(
+        self, wait_s: float = 0.0
+    ) -> tuple[str, np.ndarray | None, float, dict[str, Any] | None, Exception | None]:
+        """Poll worker state: ``('idle'|'pending'|'done', chunk, rtt_or_elapsed_ms, resp, exc)``."""
+        if wait_s > 0.0:
+            self._done_evt.wait(timeout=float(wait_s))
+        with self._lock:
+            if self._result is not None:
+                chunk, rtt_ms, resp, exc = self._result
+                self._result = None
+                self._in_flight = False
+                return "done", chunk, rtt_ms, resp, exc
+            if self._in_flight:
+                elapsed_ms = max(0.0, (time.monotonic() - self._submit_mono) * 1e3)
+                return "pending", None, elapsed_ms, None, None
+            return "idle", None, 0.0, None, None
+
+    def _worker_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            if not self._req_evt.wait(timeout=0.05):
+                continue
+            self._req_evt.clear()
+            with self._lock:
+                req = self._pending_req
+                self._pending_req = None
+            if req is None:
+                continue
+            t0 = time.monotonic()
+            try:
+                chunk, rtt_ms, resp = self._client.infer(**req)
+                wall_ms = max(0.0, (time.monotonic() - t0) * 1e3)
+                eff_rtt_ms = max(float(rtt_ms), wall_ms)
+                res = (chunk, eff_rtt_ms, resp, None)
+            except Exception as exc:
+                wall_ms = max(0.0, (time.monotonic() - t0) * 1e3)
+                res = (None, wall_ms, None, exc)
+            with self._lock:
+                self._result = res
+                self._done_evt.set()
+
+    def close(self, timeout_s: float = 0.1) -> None:
+        self._stop_evt.set()
+        self._req_evt.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=float(timeout_s))
 
 
 @dataclass
@@ -1167,12 +1791,16 @@ class MockStationIO:
             "sensor_watchdog_reason": str(self.sensor_watchdog_reason),
         }
 
-    def read_obs(self, step: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    def read_state(self, step: int) -> np.ndarray:
         state = np.zeros(EXPECTED_STATE_DIM, dtype=np.float32)
         state[:14] = self.q_current
         state[42:44] = self.grip_current
         if self.inject_step >= 0 and step >= self.inject_step:
             state[44] = float(self.inject_force_n)
+        return state
+
+    def read_obs(self, step: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        state = self.read_state(step)
         rng = np.random.default_rng(step + 1)
         imgs = {
             cam: rng.integers(30, 220, size=(224, 224, 3), dtype=np.uint8)
@@ -1200,7 +1828,10 @@ class MockStationIO:
         )
         tau_ff = compute_arm_gravity_ff(q_clamped)
         out_cmd = np.concatenate(
-            [q_clamped.astype(np.float32), np.clip(cmd_16[14:16], 0.0, 1.0).astype(np.float32)]
+            [
+                q_clamped.astype(np.float32),
+                np.clip(cmd_16[14:16], 0.0, 1.0).astype(np.float32),
+            ]
         )
         self.published_cmds.append(out_cmd.copy())
         self.published_arm_packets.append(
@@ -1229,10 +1860,16 @@ class Ros2StationIO6214:
         estop_qos_reliability: str = "best_effort",
         primary_topic_hold_s: float = 1.0,
         gravity_ff_scale: float | Sequence[float] = 1.0,
-        arm_mass_scale: float = 1.0,
+        arm_mass_scale: float = DEFAULT_ARM_MASS_SCALE,
         robot_xml: Path | str | None = None,
         stereo_cam_key: str | None = None,
         stereo_input_is_rectified: bool | None = None,
+        stereo_top_crop_frac: float | None = None,
+        stereo_bottom_crop_frac: float | None = None,
+        stereo_side_crop_frac: float | None = None,
+        strict_undistort: bool = False,
+        wrist_intrinsics_json: Path | str | None = DEFAULT_WRIST_INTRINSICS_JSON,
+        gripper_vel_mps: float | None = None,
     ) -> None:
         import rclpy
         from ecat_task_msgs.msg import GripCmd, GripStatus
@@ -1261,11 +1898,40 @@ class Ros2StationIO6214:
         self.gravity_ff_scale = gravity_ff_scale
         self.arm_mass_scale = float(arm_mass_scale)
         self.robot_xml = Path(robot_xml) if robot_xml is not None else None
+        self.strict_undistort = bool(strict_undistort)
+        self.gripper_vel_mps = (
+            float(guard.cfg.gripper_vel_mps)
+            if gripper_vel_mps is None
+            else float(gripper_vel_mps)
+        )
         self.undist = StereoLeftStationUndistorter(
             stereo_calib_json,
+            top_crop_frac=stereo_top_crop_frac,
+            bottom_crop_frac=stereo_bottom_crop_frac,
+            side_crop_frac=stereo_side_crop_frac,
             cam_key=stereo_cam_key,
             input_is_rectified=stereo_input_is_rectified,
+            strict_undistort=strict_undistort,
         )
+        self.wrist_undist: dict[str, D405WristUndistorter] = {}
+        self.wrist_undistort_active: bool = False
+        self._warned_wrist_shape: set[str] = set()
+        if wrist_intrinsics_json is not None and Path(wrist_intrinsics_json).is_file():
+            wpath = Path(wrist_intrinsics_json)
+            for wcam in ("L_wrist_cam", "R_wrist_cam"):
+                self.wrist_undist[wcam] = D405WristUndistorter.from_json(
+                    wpath, cam_name=wcam
+                )
+            self.wrist_undistort_active = True
+        else:
+            logger.warning(
+                "D405 wrist intrinsics JSON missing at %s; L/R wrist undistortion is INACTIVE.",
+                wrist_intrinsics_json,
+            )
+            if self.strict_undistort:
+                raise FileNotFoundError(
+                    f"D405 wrist intrinsics JSON missing with strict_undistort=True: {wrist_intrinsics_json}"
+                )
         self._Joint = Joint
         self._JointsControl = JointsControl
         self._GripCmd = GripCmd
@@ -1507,6 +2173,24 @@ class Ros2StationIO6214:
             return
         if cam == "head_cam":
             rgb = self.undist.process(rgb)
+        elif cam in self.wrist_undist:
+            wu = self.wrist_undist[cam]
+            if (rgb.shape[1], rgb.shape[0]) == wu.raw_size:
+                rgb = wu.undistort(rgb)
+            else:
+                self.wrist_undistort_active = False
+                if self.strict_undistort:
+                    raise ValueError(
+                        f"Wrist camera {cam} shape {(rgb.shape[1], rgb.shape[0])} != calibrated {wu.raw_size}"
+                    )
+                if cam not in self._warned_wrist_shape:
+                    logger.warning(
+                        "Wrist camera %s shape %s != calibrated %s; skipping D405 undistortion.",
+                        cam,
+                        (rgb.shape[1], rgb.shape[0]),
+                        wu.raw_size,
+                    )
+                    self._warned_wrist_shape.add(cam)
         rgb224 = _resize_rgb(rgb, EXPECTED_IMAGE_SIZE)
         with self._lock:
             self._images[cam] = rgb224
@@ -1628,7 +2312,40 @@ class Ros2StationIO6214:
             "rx_counts": counts,
             "ft_tare_L_N": [round(float(x), 3) for x in self._ft_tare["L"][:3]],
             "ft_tare_R_N": [round(float(x), 3) for x in self._ft_tare["R"][:3]],
+            "undistort_active": bool(self.undist.undistort_active),
+            "stereo_input_is_rectified": bool(self.undist.input_is_rectified),
+            "wrist_undistort_active": bool(self.wrist_undistort_active),
         }
+
+    def read_state(self, step: int = 0) -> np.ndarray:
+        """Read fresh 56D proprioceptive + gravity-free F/T state without copying images."""
+        _ = step
+        with self._lock:
+            q20 = self._q20.copy()
+            dq20 = self._dq20.copy()
+            tau20 = self._tau20.copy()
+            gl = float(np.clip(self._grip_pos["L"] / 0.050, 0.0, 1.0))
+            gr = float(np.clip(self._grip_pos["R"] / 0.050, 0.0, 1.0))
+            ft_l = (
+                self.guard.strip_gravity_wrench("L", self._ft_raw["L"], q20)
+                - self._ft_tare["L"]
+            )
+            ft_r = (
+                self.guard.strip_gravity_wrench("R", self._ft_raw["R"], q20)
+                - self._ft_tare["R"]
+            )
+        arm_idx = list(ARM_IDS_14)
+        return np.concatenate(
+            [
+                q20[arm_idx],
+                dq20[arm_idx],
+                tau20[arm_idx],
+                np.array([gl, gr]),
+                ft_l,
+                ft_r,
+            ],
+            axis=0,
+        ).astype(np.float32)
 
     def read_obs(self, step: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         with self._lock:
@@ -1771,7 +2488,7 @@ class Ros2StationIO6214:
             gmsg.reset = 0
             gmsg.homing = 0
             gmsg.pos = float(open_frac * 0.050)
-            gmsg.vel = 0.1
+            gmsg.vel = float(self.gripper_vel_mps)
             gmsg.force = 90.0
             gmsg.cur = 0.0
             pub.publish(gmsg)
@@ -1809,6 +2526,13 @@ class Ros2StationIO6214:
         self._node.destroy_node()
 
 
+def _parse_gravity_ff_scale(raw: str) -> float | tuple[float, ...]:
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) == 1:
+        return float(parts[0])
+    return tuple(float(p) for p in parts)
+
+
 def run_station_episode(
     *,
     server_url: str,
@@ -1823,15 +2547,45 @@ def run_station_episode(
     inject_force_n: float = 0.0,
     inject_step: int = -1,
     realtime: bool = False,
-    task_prompt: str = DEFAULT_TASK_PROMPT,
+    task_prompt: str | None = None,
     safety_cfg: StationSafetyConfig | None = None,
+    arm_mass_scale: float = DEFAULT_ARM_MASS_SCALE,
+    gravity_ff_scale: float | Sequence[float] = 1.0,
+    robot_xml: Path | str | None = None,
+    estop_qos_reliability: str = "best_effort",
+    stereo_cam_key: str | None = None,
+    stereo_input_is_rectified: bool | None = None,
+    stereo_top_crop_frac: float | None = None,
+    stereo_bottom_crop_frac: float | None = None,
+    stereo_side_crop_frac: float | None = None,
+    strict_undistort: bool = False,
+    wrist_intrinsics_json: Path | str | None = DEFAULT_WRIST_INTRINSICS_JSON,
+    contract_profile: str | None = None,
+    gripper_vel_mps: float | None = None,
+    lowpass_alpha: float | None = None,
+    async_infer: bool = True,
 ) -> dict[str, Any]:
     """Run one guarded 25 Hz episode against the remote policy server and save structured logs."""
     client = MsgPackPolicyClient(server_url)
     hs = client.connect(validate_6214=True, expected_hz=EXPECTED_CONTROL_HZ)
     # Explicit pre-motion handshake validation before opening robot I/O or issuing any motion.
-    validate_server_handshake(hs, expected_control_hz=EXPECTED_CONTROL_HZ)
-    guard = HardwareSafetyGuard(cfg=safety_cfg or StationSafetyConfig(), mode=mode)
+    profile = validate_server_handshake(
+        hs,
+        expected_control_hz=EXPECTED_CONTROL_HZ,
+        expected_contract_version=contract_profile,
+    )
+    if hasattr(client, "contract_profile"):
+        client.contract_profile = profile
+    resolved_prompt = (
+        task_prompt if task_prompt is not None else profile.default_task_prompt
+    )
+
+    cfg = safety_cfg or StationSafetyConfig()
+    if lowpass_alpha is not None:
+        cfg = replace(cfg, lowpass_alpha=float(lowpass_alpha))
+    if gripper_vel_mps is not None:
+        cfg = replace(cfg, gripper_vel_mps=float(gripper_vel_mps))
+    guard = HardwareSafetyGuard(cfg=cfg, mode=mode)
     guard.reset()
 
     if mock_ros:
@@ -1842,6 +2596,18 @@ def run_station_episode(
             guard=guard,
             stereo_calib_json=stereo_calib_json,
             allow_missing_cameras=allow_missing_cameras,
+            estop_qos_reliability=estop_qos_reliability,
+            gravity_ff_scale=gravity_ff_scale,
+            arm_mass_scale=arm_mass_scale,
+            robot_xml=robot_xml,
+            stereo_cam_key=stereo_cam_key,
+            stereo_input_is_rectified=stereo_input_is_rectified,
+            stereo_top_crop_frac=stereo_top_crop_frac,
+            stereo_bottom_crop_frac=stereo_bottom_crop_frac,
+            stereo_side_crop_frac=stereo_side_crop_frac,
+            strict_undistort=strict_undistort,
+            wrist_intrinsics_json=wrist_intrinsics_json,
+            gripper_vel_mps=cfg.gripper_vel_mps,
         )
 
     stop_requested = threading.Event()
@@ -1865,11 +2631,23 @@ def run_station_episode(
     ts_log: list[float] = []
     safety_trips: list[dict[str, Any]] = []
     io_ready_info: dict[str, Any] = {}
+    held_pose = False
+    infer_runner: AsyncInferenceRunner | None = (
+        AsyncInferenceRunner(client, profile) if async_infer else None
+    )
+
+    def _hold_pose_once() -> None:
+        nonlocal held_pose
+        if held_pose:
+            return
+        held_pose = True
+        io.hold_current_pose()
 
     try:
         io_ready_info = io.wait_ready(timeout_s=5.0)
-        client.reset(episode_id, task_prompt)
+        client.reset(episode_id, resolved_prompt)
         dt = 1.0 / float(EXPECTED_CONTROL_HZ)
+        poll_budget_s = min(0.5 * dt, 0.02)
         init_state, _ = io.read_obs(0)
         prev_cmd = np.concatenate(
             [
@@ -1895,46 +2673,114 @@ def run_station_episode(
             rtt_ms = 0.0
             timed_out = False
             did_fresh_infer = False
-            if (
-                pre_health is not None
-                and (
-                    pre_health.get("spin_failed_reason")
-                    or not pre_health.get("spin_alive", True)
-                    or pre_health.get("estop_active", False)
-                    or not pre_health.get("estop_heartbeat_ok", True)
-                    or not pre_health.get("sensor_watchdog_ok", True)
+            reused_chunk = True
+            raw_act: np.ndarray | None = None
+
+            pre_unhealthy = pre_health is not None and (
+                bool(pre_health.get("spin_failed_reason"))
+                or not bool(pre_health.get("spin_alive", True))
+                or bool(pre_health.get("estop_active", False))
+                or not bool(pre_health.get("estop_heartbeat_ok", True))
+                or not bool(pre_health.get("sensor_watchdog_ok", True))
+            )
+
+            if not pre_unhealthy:
+                need_replan = chunk is None or chunk_cursor >= min(
+                    replan_interval, len(chunk)
                 )
-            ):
-                raw_act = None
-            else:
-                if chunk is None or chunk_cursor >= min(replan_interval, len(chunk)):
-                    try:
-                        chunk, rtt_ms, _ = client.infer(
+                if infer_runner is not None:
+                    if need_replan and not infer_runner.in_flight:
+                        infer_runner.submit(
                             step=step,
                             timestamp_s=t_s,
                             state_56=state,
                             images_rgb=imgs,
-                            task_prompt=task_prompt,
+                            task_prompt=resolved_prompt,
+                        )
+                    if infer_runner.in_flight:
+                        status, new_chunk, res_ms, _, exc = infer_runner.poll(
+                            wait_s=poll_budget_s
+                        )
+                        if status == "done":
+                            if exc is not None:
+                                logger.warning(
+                                    "Infer timeout/error at step %d: %s", step, exc
+                                )
+                                timed_out = True
+                                rtt_ms = max(res_ms, guard.cfg.max_infer_rtt_ms + 1.0)
+                                chunk = None
+                                chunk_cursor = 0
+                            elif res_ms > guard.cfg.max_infer_rtt_ms:
+                                # Reject slow chunk: never commit or execute chunk[1..] from a stale RPC.
+                                rtts_ms.append(res_ms)
+                                rtt_ms = res_ms
+                                timed_out = True
+                                chunk = None
+                                chunk_cursor = 0
+                            else:
+                                rtts_ms.append(res_ms)
+                                rtt_ms = res_ms
+                                chunk = new_chunk
+                                chunk_cursor = 0
+                                did_fresh_infer = True
+                                reused_chunk = False
+                        elif status == "pending":
+                            if res_ms > guard.cfg.max_infer_rtt_ms:
+                                timed_out = True
+                                rtt_ms = res_ms
+                                chunk = None
+                                chunk_cursor = 0
+                            else:
+                                # RPC still in flight within budget: hold pose cleanly without
+                                # blocking the 25 Hz safety/E-stop loop.
+                                raw_act = prev_cmd
+                elif need_replan:
+                    try:
+                        state_wire, imgs_wire = pack_obs_for_contract(
+                            state, imgs, profile
+                        )
+                        new_chunk, rtt_ms, _ = client.infer(
+                            step=step,
+                            timestamp_s=t_s,
+                            state_56=state_wire,
+                            images_rgb=imgs_wire,
+                            task_prompt=resolved_prompt,
                         )
                         rtts_ms.append(rtt_ms)
-                        chunk_cursor = 0
-                        did_fresh_infer = True
+                        if rtt_ms > guard.cfg.max_infer_rtt_ms:
+                            timed_out = True
+                            chunk = None
+                            chunk_cursor = 0
+                        else:
+                            chunk = new_chunk
+                            chunk_cursor = 0
+                            did_fresh_infer = True
+                            reused_chunk = False
                     except Exception as exc:
                         logger.warning("Infer timeout/error at step %d: %s", step, exc)
                         timed_out = True
                         rtt_ms = guard.cfg.max_infer_rtt_ms + 1.0
+                        chunk = None
+                        chunk_cursor = 0
 
-                if chunk is not None and not timed_out and chunk_cursor < len(chunk):
+                if (
+                    raw_act is None
+                    and not timed_out
+                    and chunk is not None
+                    and chunk_cursor < len(chunk)
+                ):
                     raw_act = chunk[chunk_cursor]
                     chunk_cursor += 1
-                else:
-                    raw_act = None
 
-            # Re-check spin liveness, E-stop, and sensor watchdog AFTER potentially blocking RPC
+            # Re-read fresh state + spin liveness + E-stop + sensor watchdog AFTER RPC/poll
             # and integrate stall impulse over TRUE monotonic elapsed dt_s.
             t_now = time.monotonic()
             dt_elapsed_s = max(1e-3, t_now - t_last_tick)
             t_last_tick = t_now
+            if hasattr(io, "read_state"):
+                state = io.read_state(step)
+            else:
+                state, _ = io.read_obs(step)
             health = (
                 io.check_health(now=t_now)
                 if hasattr(io, "check_health")
@@ -1947,13 +2793,9 @@ def run_station_episode(
                     "sensor_watchdog_reason": "",
                 }
             )
-            physical_estop = (
-                bool(io.is_estop_active(now=t_now))
-                if hasattr(io, "is_estop_active")
-                else bool(io.estop_active)
-            )
-            if health.get("estop_active"):
-                physical_estop = True
+            # Keep physical E-stop distinct from heartbeat-stale timeout (both fail-closed).
+            physical_estop = bool(health.get("estop_active", False))
+            estop_hb_ok = bool(health.get("estop_heartbeat_ok", True))
 
             res = guard.check_and_filter(
                 state_56=state,
@@ -1967,8 +2809,8 @@ def run_station_episode(
                 spin_failed_reason=health.get("spin_failed_reason"),
                 sensor_watchdog_ok=bool(health.get("sensor_watchdog_ok", True)),
                 sensor_watchdog_reason=str(health.get("sensor_watchdog_reason", "")),
-                estop_heartbeat_ok=bool(health.get("estop_heartbeat_ok", True)),
-                reused_action_chunk=not did_fresh_infer,
+                estop_heartbeat_ok=estop_hb_ok,
+                reused_action_chunk=reused_chunk if not did_fresh_infer else False,
             )
 
             ts_log.append(t_s)
@@ -1989,12 +2831,14 @@ def run_station_episode(
                         "reason": res.reason,
                         "ft_l_norm_n": round(res.ft_l_norm_n, 2),
                         "ft_r_norm_n": round(res.ft_r_norm_n, 2),
+                        "shoulder_tau_max_nm": round(res.shoulder_tau_max_nm, 2),
+                        "elbow_tau_max_nm": round(res.elbow_tau_max_nm, 2),
                         "wrist_tau_max_nm": round(res.wrist_tau_max_nm, 2),
                         "stall_impulse_l_ns": round(res.stall_impulse_l_ns, 2),
                         "stall_impulse_r_ns": round(res.stall_impulse_r_ns, 2),
                     }
                 )
-                io.hold_current_pose()
+                _hold_pose_once()
                 break
 
             prev_cmd_before = prev_cmd
@@ -2013,13 +2857,19 @@ def run_station_episode(
                 if sleep_s > 0:
                     time.sleep(sleep_s)
     finally:
-        if mode in ("hover", "live"):
+        if mode in ("hover", "live") and not held_pose:
             try:
-                io.hold_current_pose()
+                _hold_pose_once()
             except Exception:
                 pass
+        was_in_flight = bool(infer_runner is not None and infer_runner.in_flight)
+        if infer_runner is not None:
+            infer_runner.close(timeout_s=0.02 if was_in_flight else 0.1)
         io.close()
-        client.close()
+        if was_in_flight and isinstance(client, MsgPackPolicyClient):
+            client.close(send_stop=False)
+        else:
+            client.close()
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGINT, prev_sigint)
             signal.signal(signal.SIGTERM, prev_sigterm)
@@ -2034,16 +2884,26 @@ def run_station_episode(
         cmd_sent_16=np.asarray(cmds_log, dtype=np.float32),
     )
 
+    undist_active = bool(io.undist.undistort_active) if hasattr(io, "undist") else False
+    wrist_undist_active = bool(getattr(io, "wrist_undistort_active", False))
     record = {
         "episode_id": episode_id,
         "mode": mode,
         "mock_ros": bool(mock_ros),
         "server_url": server_url,
-        "contract_version": hs.get("contract_version", ""),
+        "contract_version": profile.contract_version,
+        "state_dim": profile.state_dim,
+        "cameras": list(profile.cameras),
         "control_hz": hs.get("control_hz", EXPECTED_CONTROL_HZ),
         "backend": hs.get("backend", ""),
         "weights_sha256": hs.get("weights_sha256", ""),
         "inference_sha256": hs.get("inference_sha256", ""),
+        "task_prompt": resolved_prompt,
+        "arm_mass_scale": float(arm_mass_scale),
+        "lowpass_alpha": float(cfg.lowpass_alpha),
+        "gripper_vel_mps": float(cfg.gripper_vel_mps),
+        "undistort_active": undist_active,
+        "wrist_undistort_active": wrist_undist_active,
         "io_ready": io_ready_info,
         "steps_executed": len(ts_log),
         "motors_commanded": len(io.published_cmds),
@@ -2078,11 +2938,52 @@ def main() -> None:
     parser.add_argument(
         "--stereo-calib-json", type=Path, default=DEFAULT_STEREO_CALIB_JSON
     )
+    parser.add_argument(
+        "--wrist-intrinsics-json", type=Path, default=DEFAULT_WRIST_INTRINSICS_JSON
+    )
+    parser.add_argument("--stereo-cam-key", type=str, default=None)
+    parser.add_argument(
+        "--stereo-input-is-rectified",
+        choices=["auto", "true", "false"],
+        default="auto",
+    )
+    parser.add_argument("--stereo-top-crop-frac", type=float, default=None)
+    parser.add_argument("--stereo-bottom-crop-frac", type=float, default=None)
+    parser.add_argument("--stereo-side-crop-frac", type=float, default=None)
+    parser.add_argument("--strict-undistort", action="store_true")
+    parser.add_argument("--arm-mass-scale", type=float, default=DEFAULT_ARM_MASS_SCALE)
+    parser.add_argument("--gravity-ff-scale", type=str, default="1.0")
+    parser.add_argument("--robot-xml", type=Path, default=None)
+    parser.add_argument(
+        "--estop-qos-reliability",
+        choices=["best_effort", "reliable"],
+        default="best_effort",
+    )
+    parser.add_argument(
+        "--contract-profile",
+        "--contract-version",
+        dest="contract_profile",
+        choices=["auto", CONTRACT_VERSION_20, CONTRACT_VERSION_21],
+        default="auto",
+    )
+    parser.add_argument("--task-prompt", type=str, default=None)
+    parser.add_argument("--lowpass-alpha", type=float, default=None)
+    parser.add_argument(
+        "--gripper-vel-mps", type=float, default=DEFAULT_GRIPPER_VEL_MPS
+    )
+    parser.add_argument(
+        "--no-async-infer", dest="async_infer", action="store_false", default=True
+    )
     parser.add_argument("--inject-force-n", type=float, default=0.0)
     parser.add_argument("--inject-step", type=int, default=-1)
     parser.add_argument("--realtime", action="store_true")
     args = parser.parse_args()
 
+    rect_opt = (
+        None
+        if args.stereo_input_is_rectified == "auto"
+        else (args.stereo_input_is_rectified == "true")
+    )
     rec = run_station_episode(
         server_url=args.server_url,
         mode=args.mode,
@@ -2093,6 +2994,24 @@ def main() -> None:
         mock_ros=args.mock_ros,
         allow_missing_cameras=args.allow_missing_cameras,
         stereo_calib_json=args.stereo_calib_json,
+        wrist_intrinsics_json=args.wrist_intrinsics_json,
+        stereo_cam_key=args.stereo_cam_key,
+        stereo_input_is_rectified=rect_opt,
+        stereo_top_crop_frac=args.stereo_top_crop_frac,
+        stereo_bottom_crop_frac=args.stereo_bottom_crop_frac,
+        stereo_side_crop_frac=args.stereo_side_crop_frac,
+        strict_undistort=args.strict_undistort,
+        arm_mass_scale=args.arm_mass_scale,
+        gravity_ff_scale=_parse_gravity_ff_scale(args.gravity_ff_scale),
+        robot_xml=args.robot_xml,
+        estop_qos_reliability=args.estop_qos_reliability,
+        contract_profile=None
+        if args.contract_profile == "auto"
+        else args.contract_profile,
+        task_prompt=args.task_prompt,
+        lowpass_alpha=args.lowpass_alpha,
+        gripper_vel_mps=args.gripper_vel_mps,
+        async_infer=args.async_infer,
         inject_force_n=args.inject_force_n,
         inject_step=args.inject_step,
         realtime=args.realtime,

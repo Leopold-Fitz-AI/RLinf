@@ -42,24 +42,25 @@ _WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
 class CompactPhysicsTape:
     """Lossless, pickle-free 50 Hz Pass-1 physics tape for offline rendering and replay."""
 
-    sim_time: np.ndarray        # [N] float64
-    qpos: np.ndarray            # [N, nq] float32
-    qvel: np.ndarray            # [N, nv] float32
-    q_arm: np.ndarray           # [N, 14] float32
-    qd_arm: np.ndarray          # [N, 14] float32
-    tau_arm: np.ndarray         # [N, 14] float32
-    q_cmd: np.ndarray           # [N, 14] float32
-    grip_state: np.ndarray      # [N, 2] float32
-    grip_cmd: np.ndarray        # [N, 2] float32
-    ft_ext_L: np.ndarray        # [N, 6] float32
-    ft_ext_R: np.ndarray        # [N, 6] float32
-    eq_active: np.ndarray       # [N, neq] uint8
-    phase_id: np.ndarray        # [N] uint8
-    init_qpos: np.ndarray       # [nq] float64
-    init_qvel: np.ndarray       # [nv] float64
+    sim_time: np.ndarray  # [N] float64
+    qpos: np.ndarray  # [N, nq] float32
+    qvel: np.ndarray  # [N, nv] float32
+    q_arm: np.ndarray  # [N, 14] float32
+    qd_arm: np.ndarray  # [N, 14] float32
+    tau_arm: np.ndarray  # [N, 14] float32
+    q_cmd: np.ndarray  # [N, 14] float32
+    grip_state: np.ndarray  # [N, 2] float32
+    grip_cmd: np.ndarray  # [N, 2] float32
+    ft_ext_L: np.ndarray  # [N, 6] float32
+    ft_ext_R: np.ndarray  # [N, 6] float32
+    eq_active: np.ndarray  # [N, neq] uint8
+    phase_id: np.ndarray  # [N] uint8
+    init_qpos: np.ndarray  # [nq] float64
+    init_qvel: np.ndarray  # [nv] float64
     init_eq_active: np.ndarray  # [neq] uint8
     spec_json: str
     metrics_json: str
+    vel_ff_hold_mask: np.ndarray | None = None  # [N] uint8 (bit0=L, bit1=R)
 
     @property
     def num_steps(self) -> int:
@@ -114,11 +115,17 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
     else:
         spec_dict = spec.to_dict()
 
-    steps = _extract_attr_or_key(result, ("steps", "telemetry", "step_records", "records"))
+    steps = _extract_attr_or_key(
+        result, ("steps", "telemetry", "step_records", "records")
+    )
     if steps is None or len(steps) == 0:
         raise ValueError("Rollout result contains zero recorded steps")
 
-    def _stack(key_candidates: tuple[str, ...], dtype: Any, expected_last_dim: int | None = None) -> np.ndarray:
+    def _stack(
+        key_candidates: tuple[str, ...],
+        dtype: Any,
+        expected_last_dim: int | None = None,
+    ) -> np.ndarray:
         first_key = None
         for k in key_candidates:
             if k in steps[0]:
@@ -129,7 +136,9 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
                 f"Rollout step dict missing expected keys {key_candidates}; found {sorted(steps[0].keys())}"
             )
         arr = np.asarray([s[first_key] for s in steps], dtype=dtype)
-        if expected_last_dim is not None and (arr.ndim != 2 or arr.shape[1] != expected_last_dim):
+        if expected_last_dim is not None and (
+            arr.ndim != 2 or arr.shape[1] != expected_last_dim
+        ):
             raise ValueError(
                 f"Step field '{first_key}' expected shape (N, {expected_last_dim}), got {arr.shape}"
             )
@@ -144,14 +153,22 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
     q_cmd = _stack(("q_cmd_14", "q_cmd"), np.float32, 14)
     grip_state = _stack(("grip_state_2", "grip_state"), np.float32, 2)
     grip_cmd = _stack(("grip_cmd_2", "grip_cmd"), np.float32, 2)
-    has_sensor_ft = (
-        ("ft_sensor_L_6" in steps[0] or "ft_real_L_6" in steps[0])
-        and ("ft_sensor_R_6" in steps[0] or "ft_real_R_6" in steps[0])
+    has_sensor_ft = ("ft_sensor_L_6" in steps[0] or "ft_real_L_6" in steps[0]) and (
+        "ft_sensor_R_6" in steps[0] or "ft_real_R_6" in steps[0]
     )
-    ft_ext_L = _stack(("ft_sensor_L_6", "ft_real_L_6", "ft_ext_L_6", "ft_ext_L"), np.float32, 6)
-    ft_ext_R = _stack(("ft_sensor_R_6", "ft_real_R_6", "ft_ext_R_6", "ft_ext_R"), np.float32, 6)
+    ft_ext_L = _stack(
+        ("ft_sensor_L_6", "ft_real_L_6", "ft_ext_L_6", "ft_ext_L"), np.float32, 6
+    )
+    ft_ext_R = _stack(
+        ("ft_sensor_R_6", "ft_real_R_6", "ft_ext_R_6", "ft_ext_R"), np.float32, 6
+    )
     eq_active = _stack(("eq_active",), np.uint8)
     phase_id = _stack(("phase_id",), np.uint8).reshape(-1)
+    vel_ff_hold_mask: np.ndarray | None = None
+    if any("vel_ff_hold_mask" in s for s in steps):
+        vel_ff_hold_mask = np.asarray(
+            [int(s.get("vel_ff_hold_mask", 0)) for s in steps], dtype=np.uint8
+        ).reshape(-1)
 
     init_snap = _extract_attr_or_key(result, ("init_snapshot", "init_state"))
     if isinstance(init_snap, dict) and "qpos" in init_snap and "qvel" in init_snap:
@@ -168,7 +185,8 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
             _extract_attr_or_key(result, ("init_qvel",), qvel_f64[0]), dtype=np.float64
         ).copy()
         init_eq_active = np.asarray(
-            _extract_attr_or_key(result, ("init_eq_active",), eq_active[0]), dtype=np.uint8
+            _extract_attr_or_key(result, ("init_eq_active",), eq_active[0]),
+            dtype=np.uint8,
         ).copy()
 
     metrics: dict[str, Any] = {}
@@ -184,16 +202,22 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
 
     # Record exact pre-action state at t_0 (before q_cmd[0] executes) so derive_policy_steps()
     # has zero backward causal leak even after HDF5 round-trip without a live env instance.
-    if env is not None and "init_state_pre0" not in metrics and hasattr(env, "arm_qpos_idx"):
+    if (
+        env is not None
+        and "init_state_pre0" not in metrics
+        and hasattr(env, "arm_qpos_idx")
+    ):
         arm_q_idx = np.concatenate([env.arm_qpos_idx["L"], env.arm_qpos_idx["R"]])
         arm_d_idx = np.concatenate([env.arm_dof_idx["L"], env.arm_dof_idx["R"]])
-        if len(init_qpos) > int(np.max(arm_q_idx)) and len(init_qvel) > int(np.max(arm_d_idx)):
+        if len(init_qpos) > int(np.max(arm_q_idx)) and len(init_qvel) > int(
+            np.max(arm_d_idx)
+        ):
             init_q_arm = init_qpos[arm_q_idx].astype(np.float32)
             init_qd_arm = init_qvel[arm_d_idx].astype(np.float32)
             if hasattr(env, "_compute_static_gravity_torques"):
-                init_tau_arm = (
-                    env._compute_static_gravity_torques(init_qpos)[arm_d_idx].astype(np.float32)
-                )
+                init_tau_arm = env._compute_static_gravity_torques(init_qpos)[
+                    arm_d_idx
+                ].astype(np.float32)
             else:
                 init_tau_arm = tau_arm[0].astype(np.float32)
             init_grip = grip_state[0].astype(np.float32).copy()
@@ -205,18 +229,28 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
                 if abs(span) > 1e-9:
                     for idx_s, side in enumerate(("L", "R")):
                         q_m = float(np.mean(init_qpos[task.finger_qadr[side]]))
-                        init_grip[idx_s] = float(np.clip((q_m - f_closed) / span, 0.0, 1.0))
+                        init_grip[idx_s] = float(
+                            np.clip((q_m - f_closed) / span, 0.0, 1.0)
+                        )
             init_ft_l = np.zeros(6, dtype=np.float32)
             init_ft_r = np.zeros(6, dtype=np.float32)
             if isinstance(init_snap, dict) and "last_ft_ext" in init_snap:
                 last_ft = init_snap["last_ft_ext"]
                 if isinstance(last_ft, dict) and "L" in last_ft and "R" in last_ft:
                     if has_sensor_ft and hasattr(env, "canonical_to_real_sensor_ft"):
-                        init_ft_l = env.canonical_to_real_sensor_ft("L", last_ft["L"]).astype(np.float32)
-                        init_ft_r = env.canonical_to_real_sensor_ft("R", last_ft["R"]).astype(np.float32)
+                        init_ft_l = env.canonical_to_real_sensor_ft(
+                            "L", last_ft["L"]
+                        ).astype(np.float32)
+                        init_ft_r = env.canonical_to_real_sensor_ft(
+                            "R", last_ft["R"]
+                        ).astype(np.float32)
                     else:
-                        init_ft_l = np.asarray(last_ft["L"], dtype=np.float32).reshape(6)
-                        init_ft_r = np.asarray(last_ft["R"], dtype=np.float32).reshape(6)
+                        init_ft_l = np.asarray(last_ft["L"], dtype=np.float32).reshape(
+                            6
+                        )
+                        init_ft_r = np.asarray(last_ft["R"], dtype=np.float32).reshape(
+                            6
+                        )
             metrics["init_state_pre0"] = {
                 "q_arm": init_q_arm.tolist(),
                 "qd_arm": init_qd_arm.tolist(),
@@ -236,7 +270,9 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
     tape_ext_moment = float(max(np.max(ext_mom_l_norm), np.max(ext_mom_r_norm)))
     metrics.setdefault("peak_ext_force_L", float(np.max(ft_l_norm)))
     metrics.setdefault("peak_ext_force_R", float(np.max(ft_r_norm)))
-    metrics.setdefault("peak_ext_force_max", float(max(np.max(ft_l_norm), np.max(ft_r_norm))))
+    metrics.setdefault(
+        "peak_ext_force_max", float(max(np.max(ft_l_norm), np.max(ft_r_norm)))
+    )
     metrics["peak_wrist_j4_j6_torque_nm"] = max(
         float(metrics.get("peak_wrist_j4_j6_torque_nm", 0.0)), tape_j4_j6_tau
     )
@@ -269,6 +305,7 @@ def build_tape_from_rollout(result: Any, env: Any | None = None) -> CompactPhysi
         init_eq_active=init_eq_active,
         spec_json=json.dumps(_json_safe(spec_dict), sort_keys=True),
         metrics_json=json.dumps(_json_safe(metrics), sort_keys=True),
+        vel_ff_hold_mask=vel_ff_hold_mask,
     )
 
 
@@ -281,36 +318,97 @@ def write_tape_h5(
     """Atomically write a ``CompactPhysicsTape`` to HDF5 with compression and ZERO pickle."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    tmp_path = target.with_name(
+        f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    )
 
     spec = tape.spec
     metrics = tape.metrics
     dt_arr = np.diff(tape.sim_time)
-    tape_hz = float(round(1.0 / float(np.median(dt_arr)), 3)) if len(dt_arr) > 0 and np.median(dt_arr) > 0 else DEFAULT_TAPE_HZ
+    tape_hz = (
+        float(round(1.0 / float(np.median(dt_arr)), 3))
+        if len(dt_arr) > 0 and np.median(dt_arr) > 0
+        else DEFAULT_TAPE_HZ
+    )
 
     try:
         with h5py.File(tmp_path, "w") as h5f:
             g_st = h5f.create_group("state")
-            g_st.create_dataset("sim_time", data=np.asarray(tape.sim_time, dtype=np.float64))
-            g_st.create_dataset("qpos", data=np.asarray(tape.qpos, dtype=np.float32), compression=compression)
-            g_st.create_dataset("qvel", data=np.asarray(tape.qvel, dtype=np.float32), compression=compression)
-            g_st.create_dataset("q_arm", data=np.asarray(tape.q_arm, dtype=np.float32), compression=compression)
-            g_st.create_dataset("qd_arm", data=np.asarray(tape.qd_arm, dtype=np.float32), compression=compression)
-            g_st.create_dataset("tau_arm", data=np.asarray(tape.tau_arm, dtype=np.float32), compression=compression)
-            g_st.create_dataset("grip_state", data=np.asarray(tape.grip_state, dtype=np.float32))
-            g_st.create_dataset("ft_ext_L", data=np.asarray(tape.ft_ext_L, dtype=np.float32), compression=compression)
-            g_st.create_dataset("ft_ext_R", data=np.asarray(tape.ft_ext_R, dtype=np.float32), compression=compression)
-            g_st.create_dataset("eq_active", data=np.asarray(tape.eq_active, dtype=np.uint8), compression=compression)
-            g_st.create_dataset("phase_id", data=np.asarray(tape.phase_id, dtype=np.uint8))
+            g_st.create_dataset(
+                "sim_time", data=np.asarray(tape.sim_time, dtype=np.float64)
+            )
+            g_st.create_dataset(
+                "qpos",
+                data=np.asarray(tape.qpos, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "qvel",
+                data=np.asarray(tape.qvel, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "q_arm",
+                data=np.asarray(tape.q_arm, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "qd_arm",
+                data=np.asarray(tape.qd_arm, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "tau_arm",
+                data=np.asarray(tape.tau_arm, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "grip_state", data=np.asarray(tape.grip_state, dtype=np.float32)
+            )
+            g_st.create_dataset(
+                "ft_ext_L",
+                data=np.asarray(tape.ft_ext_L, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "ft_ext_R",
+                data=np.asarray(tape.ft_ext_R, dtype=np.float32),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "eq_active",
+                data=np.asarray(tape.eq_active, dtype=np.uint8),
+                compression=compression,
+            )
+            g_st.create_dataset(
+                "phase_id", data=np.asarray(tape.phase_id, dtype=np.uint8)
+            )
 
             g_cmd = h5f.create_group("cmd")
-            g_cmd.create_dataset("q_cmd", data=np.asarray(tape.q_cmd, dtype=np.float32), compression=compression)
-            g_cmd.create_dataset("grip_cmd", data=np.asarray(tape.grip_cmd, dtype=np.float32))
+            g_cmd.create_dataset(
+                "q_cmd",
+                data=np.asarray(tape.q_cmd, dtype=np.float32),
+                compression=compression,
+            )
+            g_cmd.create_dataset(
+                "grip_cmd", data=np.asarray(tape.grip_cmd, dtype=np.float32)
+            )
+            if tape.vel_ff_hold_mask is not None:
+                g_cmd.create_dataset(
+                    "vel_ff_hold_mask",
+                    data=np.asarray(tape.vel_ff_hold_mask, dtype=np.uint8).reshape(-1),
+                )
 
             g_init = h5f.create_group("init")
-            g_init.create_dataset("qpos", data=np.asarray(tape.init_qpos, dtype=np.float64))
-            g_init.create_dataset("qvel", data=np.asarray(tape.init_qvel, dtype=np.float64))
-            g_init.create_dataset("eq_active", data=np.asarray(tape.init_eq_active, dtype=np.uint8))
+            g_init.create_dataset(
+                "qpos", data=np.asarray(tape.init_qpos, dtype=np.float64)
+            )
+            g_init.create_dataset(
+                "qvel", data=np.asarray(tape.init_qvel, dtype=np.float64)
+            )
+            g_init.create_dataset(
+                "eq_active", data=np.asarray(tape.init_eq_active, dtype=np.uint8)
+            )
 
             h5f.attrs["schema_version"] = TAPE_SCHEMA_VERSION
             h5f.attrs["tape_hz"] = tape_hz
@@ -320,7 +418,9 @@ def write_tape_h5(
             h5f.attrs["skill"] = str(spec.skill.value)
             h5f.attrs["station"] = str(spec.station.value)
             h5f.attrs["control_mode"] = str(spec.control_mode.value)
-            h5f.attrs["safety_envelope_ok"] = bool(metrics.get("safety_envelope_ok", False))
+            h5f.attrs["safety_envelope_ok"] = bool(
+                metrics.get("safety_envelope_ok", False)
+            )
             h5f.attrs["spec_json"] = str(tape.spec_json)
             h5f.attrs["metrics_json"] = str(tape.metrics_json)
             h5f.attrs["complete"] = True
@@ -341,7 +441,9 @@ def read_tape_h5(path: Path) -> CompactPhysicsTape:
     p = Path(path)
     with h5py.File(p, "r") as h5f:
         if not bool(h5f.attrs.get("complete", False)):
-            raise ValueError(f"CompactPhysicsTape '{p}' is incomplete (missing complete=True)")
+            raise ValueError(
+                f"CompactPhysicsTape '{p}' is incomplete (missing complete=True)"
+            )
         g_st = h5f["state"]
         g_cmd = h5f["cmd"]
         g_init = h5f["init"]
@@ -351,6 +453,12 @@ def read_tape_h5(path: Path) -> CompactPhysicsTape:
             spec_json = spec_json.decode("utf-8")
         if isinstance(metrics_json, bytes):
             metrics_json = metrics_json.decode("utf-8")
+
+        vel_ff_hold_mask = (
+            np.asarray(g_cmd["vel_ff_hold_mask"][:], dtype=np.uint8).reshape(-1)
+            if "vel_ff_hold_mask" in g_cmd
+            else None
+        )
 
         return CompactPhysicsTape(
             sim_time=np.asarray(g_st["sim_time"][:], dtype=np.float64),
@@ -371,6 +479,7 @@ def read_tape_h5(path: Path) -> CompactPhysicsTape:
             init_eq_active=np.asarray(g_init["eq_active"][:], dtype=np.uint8),
             spec_json=str(spec_json),
             metrics_json=str(metrics_json),
+            vel_ff_hold_mask=vel_ff_hold_mask,
         )
 
 
@@ -407,7 +516,9 @@ def derive_policy_steps(
     backward causal leak and binary gripper ``0.5`` averaging artifacts.
     """
     if not math.isfinite(policy_hz) or policy_hz <= 0.0:
-        raise ValueError(f"policy_hz must be a positive finite float, got {policy_hz!r}")
+        raise ValueError(
+            f"policy_hz must be a positive finite float, got {policy_hz!r}"
+        )
 
     n_steps = int(len(tape.sim_time))
     if n_steps == 0:
@@ -429,7 +540,9 @@ def derive_policy_steps(
             t_end = float(tape.sim_time[-1])
             n_grid = max(1, int(math.floor((t_end - t0) / dt_policy + 1e-9)) + 1)
             t_grid = t0 + np.arange(n_grid, dtype=np.float64) * dt_policy
-            raw_idx = np.clip(np.searchsorted(tape.sim_time, t_grid, side="left"), 0, n_steps - 1)
+            raw_idx = np.clip(
+                np.searchsorted(tape.sim_time, t_grid, side="left"), 0, n_steps - 1
+            )
             step_indices = np.unique(raw_idx.astype(np.int32))
 
     t_len = int(len(step_indices))
@@ -559,14 +672,18 @@ def evaluate_quality_gate(
             reasons.append("non_monotonic_sim_time")
         duration_s = float(tape.sim_time[-1] - tape.sim_time[0])
         if duration_s > gate.max_episode_duration_s:
-            reasons.append(f"duration_exceeded:{duration_s:.2f}s>{gate.max_episode_duration_s:.2f}s")
+            reasons.append(
+                f"duration_exceeded:{duration_s:.2f}s>{gate.max_episode_duration_s:.2f}s"
+            )
 
     # Verify real arm torques were recorded (never placeholder zeros).
     if n_steps > 0 and np.all(np.isfinite(tape.tau_arm)):
         tau_var = float(np.var(tape.tau_arm))
         tau_max = float(np.max(np.abs(tape.tau_arm)))
         if tau_var <= 1e-8 or tau_max <= 1e-4:
-            reasons.append(f"zero_or_constant_tau_arm:var={tau_var:.3e},max={tau_max:.3e}")
+            reasons.append(
+                f"zero_or_constant_tau_arm:var={tau_var:.3e},max={tau_max:.3e}"
+            )
 
     spec = tape.spec
     metrics = tape.metrics
@@ -575,7 +692,11 @@ def evaluate_quality_gate(
     tape_peak_f = 0.0
     tape_peak_ext_moment = 0.0
     tape_peak_j4_j6_tau = 0.0
-    if n_steps > 0 and np.all(np.isfinite(tape.ft_ext_L)) and np.all(np.isfinite(tape.ft_ext_R)):
+    if (
+        n_steps > 0
+        and np.all(np.isfinite(tape.ft_ext_L))
+        and np.all(np.isfinite(tape.ft_ext_R))
+    ):
         tape_peak_f = float(
             max(
                 np.max(np.linalg.norm(tape.ft_ext_L[:, :3], axis=1)),
@@ -589,7 +710,9 @@ def evaluate_quality_gate(
             )
         )
     if n_steps > 0 and np.all(np.isfinite(tape.tau_arm)):
-        tape_peak_j4_j6_tau = float(np.max(np.abs(tape.tau_arm[:, _WRIST_J4_J6_INDICES])))
+        tape_peak_j4_j6_tau = float(
+            np.max(np.abs(tape.tau_arm[:, _WRIST_J4_J6_INDICES]))
+        )
 
     peak_ext_force = max(float(metrics.get("peak_ext_force_max", 0.0)), tape_peak_f)
     if peak_ext_force > gate.max_single_arm_ext_force_n:
@@ -624,7 +747,9 @@ def evaluate_quality_gate(
 
     max_tilt = float(metrics.get("max_tank_tilt_deg", 0.0))
     if max_tilt > gate.max_tank_tilt_deg:
-        reasons.append(f"tank_tilt_exceeded:{max_tilt:.2f}deg>{gate.max_tank_tilt_deg:.2f}deg")
+        reasons.append(
+            f"tank_tilt_exceeded:{max_tilt:.2f}deg>{gate.max_tank_tilt_deg:.2f}deg"
+        )
 
     robot_table_contacts = int(metrics.get("robot_table_contacts", 0))
     if robot_table_contacts > gate.max_robot_table_contacts:
@@ -652,7 +777,9 @@ def evaluate_quality_gate(
 
     metal_tank_contacts = int(metrics.get("metal_tank_contacts", 0))
     if metal_tank_contacts > gate.max_metal_tank_contacts:
-        reasons.append(f"metal_tank_contacts:{metal_tank_contacts}>{gate.max_metal_tank_contacts}")
+        reasons.append(
+            f"metal_tank_contacts:{metal_tank_contacts}>{gate.max_metal_tank_contacts}"
+        )
 
     non_hand_tank_contacts = int(metrics.get("non_hand_tank_contacts", 0))
     if non_hand_tank_contacts > gate.max_non_hand_tank_contacts:
@@ -662,7 +789,9 @@ def evaluate_quality_gate(
 
     raw_cam_flash = metrics.get("camera_flash_peak_n", 0.0)
     if isinstance(raw_cam_flash, dict):
-        camera_flash_peak_n = max((float(v) for v in raw_cam_flash.values()), default=0.0)
+        camera_flash_peak_n = max(
+            (float(v) for v in raw_cam_flash.values()), default=0.0
+        )
     else:
         camera_flash_peak_n = float(raw_cam_flash)
     if (
@@ -678,10 +807,14 @@ def evaluate_quality_gate(
             f"camera_flash_peak_exceeded:{camera_flash_peak_n:.2f}N>{gate.max_camera_flash_peak_n:.2f}N"
         )
 
-    if gate.require_no_ear_premature_break and bool(metrics.get("ear_premature_break", False)):
+    if gate.require_no_ear_premature_break and bool(
+        metrics.get("ear_premature_break", False)
+    ):
         reasons.append("ear_premature_break")
 
-    if gate.require_no_pos_y_sheet_tear and bool(metrics.get("pos_y_sheet_tear", False)):
+    if gate.require_no_pos_y_sheet_tear and bool(
+        metrics.get("pos_y_sheet_tear", False)
+    ):
         reasons.append("pos_y_sheet_tear")
 
     # Strict skill-specific non-zero progress checks (zero silent passes).
@@ -697,7 +830,9 @@ def evaluate_quality_gate(
 
     def _check_long() -> None:
         if broken_long < gate.min_broken_seams_long:
-            reasons.append(f"insufficient_long_seams:{broken_long}<{gate.min_broken_seams_long}")
+            reasons.append(
+                f"insufficient_long_seams:{broken_long}<{gate.min_broken_seams_long}"
+            )
         if ratio_long < gate.min_broken_ratio_long:
             reasons.append(
                 f"insufficient_long_ratio:{ratio_long:.3f}<{gate.min_broken_ratio_long:.3f}"
@@ -705,20 +840,27 @@ def evaluate_quality_gate(
 
     def _check_short() -> None:
         if broken_short < gate.min_broken_seams_short:
-            reasons.append(f"insufficient_short_seams:{broken_short}<{gate.min_broken_seams_short}")
+            reasons.append(
+                f"insufficient_short_seams:{broken_short}<{gate.min_broken_seams_short}"
+            )
         if ratio_short < gate.min_broken_ratio_short:
             reasons.append(
                 f"insufficient_short_ratio:{ratio_short:.3f}<{gate.min_broken_ratio_short:.3f}"
             )
 
     def _check_clamped_ratio() -> None:
-        if clamped_ratio is not None and float(clamped_ratio) < gate.min_clamped_break_ratio:
+        if (
+            clamped_ratio is not None
+            and float(clamped_ratio) < gate.min_clamped_break_ratio
+        ):
             reasons.append(
                 f"low_clamped_break_ratio:{float(clamped_ratio):.3f}<{gate.min_clamped_break_ratio:.3f}"
             )
 
     def _check_funnel_in_basin() -> None:
-        if gate.require_funnel_in_basin and not bool(metrics.get("funnel_in_basin", False)):
+        if gate.require_funnel_in_basin and not bool(
+            metrics.get("funnel_in_basin", False)
+        ):
             reasons.append("funnel_not_in_basin")
 
     if spec.skill == SkillKind.PEEL_LONG_FIXED:
@@ -752,8 +894,14 @@ def evaluate_quality_gate(
                 f"insufficient_align_improvement:{align_imp:.4f}m<{gate.min_align_improvement_m:.4f}m"
             )
     elif spec.skill == SkillKind.RECOVERY_PEEL:
-        long_ok = broken_long >= gate.min_broken_seams_long and ratio_long >= gate.min_broken_ratio_long
-        short_ok = broken_short >= gate.min_broken_seams_short and ratio_short >= gate.min_broken_ratio_short
+        long_ok = (
+            broken_long >= gate.min_broken_seams_long
+            and ratio_long >= gate.min_broken_ratio_long
+        )
+        short_ok = (
+            broken_short >= gate.min_broken_seams_short
+            and ratio_short >= gate.min_broken_ratio_short
+        )
         if not (long_ok or short_ok):
             reasons.append(
                 f"insufficient_recovery_peel:long={broken_long}/{total_long},short={broken_short}/{total_short}"
@@ -798,7 +946,9 @@ def verify_tape_replay(
     if rec_vel_ff is not None and hasattr(env, "set_use_vel_ff"):
         env.set_use_vel_ff(bool(rec_vel_ff))
     try:
-        return _run_verify_tape_replay_body(tape, env, spec, rec_metrics, n_steps, max_rmse_mm)
+        return _run_verify_tape_replay_body(
+            tape, env, spec, rec_metrics, n_steps, max_rmse_mm
+        )
     finally:
         if rec_vel_ff is not None and hasattr(env, "set_use_vel_ff"):
             env.set_use_vel_ff(prev_vel_ff)
@@ -837,18 +987,33 @@ def _run_verify_tape_replay_body(
 
     dt_sim = float(env.model.opt.timestep)
     diffs = np.diff(tape.sim_time)
-    dt_tape = float(np.median(diffs)) if len(diffs) > 0 and np.median(diffs) > 0 else (1.0 / DEFAULT_TAPE_HZ)
+    dt_tape = (
+        float(np.median(diffs))
+        if len(diffs) > 0 and np.median(diffs) > 0
+        else (1.0 / DEFAULT_TAPE_HZ)
+    )
     n_substeps = max(1, int(round(dt_tape / dt_sim)))
 
     # 4. Open-loop replay stepping q_cmd and grip_cmd (matches post-step step_control recording).
     rep_tcp_l = np.zeros((n_steps, 3), dtype=np.float64)
     rep_tcp_r = np.zeros((n_steps, 3), dtype=np.float64)
 
+    hold_mask_arr = (
+        np.asarray(tape.vel_ff_hold_mask, dtype=np.uint8).reshape(-1)
+        if tape.vel_ff_hold_mask is not None
+        else None
+    )
+
     for i in range(n_steps):
         q_cmd_l = tape.q_cmd[i, 0:7].astype(np.float64)
         q_cmd_r = tape.q_cmd[i, 7:14].astype(np.float64)
-        env.command_arm("L", q_cmd_l)
-        env.command_arm("R", q_cmd_r)
+        if hold_mask_arr is not None and i < len(hold_mask_arr):
+            mask_i = int(hold_mask_arr[i])
+            env.command_arm("L", q_cmd_l, hold_contact=bool(mask_i & 1))
+            env.command_arm("R", q_cmd_r, hold_contact=bool(mask_i & 2))
+        else:
+            env.command_arm("L", q_cmd_l)
+            env.command_arm("R", q_cmd_r)
         env.command_gripper("L", float(tape.grip_cmd[i, 0]))
         env.command_gripper("R", float(tape.grip_cmd[i, 1]))
 
@@ -866,8 +1031,8 @@ def _run_verify_tape_replay_body(
 
     err_l_mm = np.linalg.norm(rep_tcp_l - rec_tcp_l, axis=1) * 1000.0
     err_r_mm = np.linalg.norm(rep_tcp_r - rec_tcp_r, axis=1) * 1000.0
-    tcp_rmse_l_mm = float(np.sqrt(np.mean(err_l_mm ** 2)))
-    tcp_rmse_r_mm = float(np.sqrt(np.mean(err_r_mm ** 2)))
+    tcp_rmse_l_mm = float(np.sqrt(np.mean(err_l_mm**2)))
+    tcp_rmse_r_mm = float(np.sqrt(np.mean(err_r_mm**2)))
     max_tcp_rmse_mm = max(tcp_rmse_l_mm, tcp_rmse_r_mm)
 
     rep_metrics = env.get_safety_metrics() if hasattr(env, "get_safety_metrics") else {}
@@ -877,8 +1042,16 @@ def _run_verify_tape_replay_body(
     broken_short_rep = int(rep_metrics.get("broken_pos_y", broken_short_rec))
 
     # Also compare raw final eq_active deactivated count for model-agnostic consistency.
-    eq_broken_rec = int(np.sum(tape.init_eq_active.astype(np.int32) - tape.eq_active[-1].astype(np.int32)))
-    eq_broken_rep = int(np.sum(tape.init_eq_active.astype(np.int32) - env.data.eq_active.astype(np.int32)))
+    eq_broken_rec = int(
+        np.sum(
+            tape.init_eq_active.astype(np.int32) - tape.eq_active[-1].astype(np.int32)
+        )
+    )
+    eq_broken_rep = int(
+        np.sum(
+            tape.init_eq_active.astype(np.int32) - env.data.eq_active.astype(np.int32)
+        )
+    )
 
     broken_match = (
         broken_long_rep == broken_long_rec
@@ -915,11 +1088,15 @@ class TapeReplayVerifier:
         self.env = env
         self.max_rmse_mm = float(max_rmse_mm)
 
-    def verify(self, tape: CompactPhysicsTape, *, max_rmse_mm: float | None = None) -> dict[str, Any]:
+    def verify(
+        self, tape: CompactPhysicsTape, *, max_rmse_mm: float | None = None
+    ) -> dict[str, Any]:
         threshold = self.max_rmse_mm if max_rmse_mm is None else float(max_rmse_mm)
         return verify_tape_replay(tape, self.env, max_rmse_mm=threshold)
 
-    def verify_file(self, tape_path: Path, *, max_rmse_mm: float | None = None) -> dict[str, Any]:
+    def verify_file(
+        self, tape_path: Path, *, max_rmse_mm: float | None = None
+    ) -> dict[str, Any]:
         tape = read_tape_h5(tape_path)
         report = self.verify(tape, max_rmse_mm=max_rmse_mm)
         report["tape_path"] = str(tape_path)

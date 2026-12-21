@@ -55,8 +55,14 @@ class GripperDynamicsSpec:
     deadtime_s: float = 0.093  # measured latest Line-1 6214 median: 93.1 ms
     max_speed_mps: float = 0.162  # measured latest Line-1 6214 median: 162.3 mm/s
     stroke_m: float = 0.050  # Line-1 cruzr gripper full opening
-    deadtime_dr_s: tuple[float, float] = (0.075, 0.130)  # Line-1 6214 p10..p90 (76.1..126.3 ms)
-    speed_dr_mps: tuple[float, float] = (0.145, 0.185)  # Line-1 6214 p10..p90 (148.5..183.9 mm/s)
+    deadtime_dr_s: tuple[float, float] = (
+        0.075,
+        0.130,
+    )  # Line-1 6214 p10..p90 (76.1..126.3 ms)
+    speed_dr_mps: tuple[float, float] = (
+        0.145,
+        0.185,
+    )  # Line-1 6214 p10..p90 (148.5..183.9 mm/s)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,8 +125,12 @@ class SysIdParams:
     arm_transport_delay_s: float = 0.006  # measured 500 Hz cmd->state lag: 6.0 ms
     gripper_dynamics: GripperDynamicsSpec = field(default_factory=GripperDynamicsSpec)
     gravity_ff_scale_7: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
-    vel_ff_scale: float = 1.0  # cmd_dq in MCAP already includes 0.85 vel_ff; 1.0 uses it as-is
-    use_mcap_tau_ff: bool = False  # False -> use gravity_ff_scale * qfrc_bias; True -> use raw cmd_tau
+    vel_ff_scale: float = (
+        1.0  # cmd_dq in MCAP already includes 0.85 vel_ff; 1.0 uses it as-is
+    )
+    use_mcap_tau_ff: bool = (
+        False  # False -> use gravity_ff_scale * qfrc_bias; True -> use raw cmd_tau
+    )
     # Robot base standing offset relative to MuJoCo world (XML default table top is at z=0.817)
     base_xy_yaw: tuple[float, float, float] = (0.0, 0.0, 0.0)
     # Table surface height override in base_link frame (6214 Probe 4 measured 0.6365 m; None -> keep XML 0.817)
@@ -161,10 +171,18 @@ class SysIdParams:
             "use_mcap_tau_ff": self.use_mcap_tau_ff,
             "base_xy_yaw": list(self.base_xy_yaw),
             "table_z_m": self.table_z_m,
-            "table_friction": list(self.table_friction) if self.table_friction is not None else None,
-            "tank_xy_yaw": list(self.tank_xy_yaw) if self.tank_xy_yaw is not None else None,
-            "pad_solref": list(self.pad_solref) if self.pad_solref is not None else None,
-            "pad_friction": list(self.pad_friction) if self.pad_friction is not None else None,
+            "table_friction": list(self.table_friction)
+            if self.table_friction is not None
+            else None,
+            "tank_xy_yaw": list(self.tank_xy_yaw)
+            if self.tank_xy_yaw is not None
+            else None,
+            "pad_solref": list(self.pad_solref)
+            if self.pad_solref is not None
+            else None,
+            "pad_friction": list(self.pad_friction)
+            if self.pad_friction is not None
+            else None,
             "camera_extrinsics": self.camera_extrinsics,
             "head_cam_fovy": self.head_cam_fovy,
             "head_cam_pos_delta": list(self.head_cam_pos_delta),
@@ -276,7 +294,10 @@ def load_calibrated_sysid_params(
     table_fric = (float(p2["mu_kinetic"]), 0.008, 0.001) if "mu_kinetic" in p2 else None
     p3 = fp.get("probe3_silicone_pad", {})
     pad_sr = (
-        (float(p3["recommended_solref_timeconst"]), float(p3.get("recommended_solref_dampratio", 1.0)))
+        (
+            float(p3["recommended_solref_timeconst"]),
+            float(p3.get("recommended_solref_dampratio", 1.0)),
+        )
         if "recommended_solref_timeconst" in p3
         else (tuple(s3["pad_solref"]) if s3.get("pad_solref") else None)
     )
@@ -347,7 +368,9 @@ def build_real2sim_model(
 ) -> SimBindings:
     """Compile MuJoCo scene with optional MIT torque actuators, SysID dynamics, and camera overrides."""
     xml_path = Path(
-        scene_xml if scene_xml is not None else (DEFAULT_ROBOT_XML if params.robot_only else DEFAULT_SCENE_XML)
+        scene_xml
+        if scene_xml is not None
+        else (DEFAULT_ROBOT_XML if params.robot_only else DEFAULT_SCENE_XML)
     )
     spec = mujoco.MjSpec.from_file(str(xml_path))
     arm_names = {REAL_JOINT_NAMES[i] for i in ARM_IDS}
@@ -355,14 +378,16 @@ def build_real2sim_model(
     baked_mass_scale = _detect_baked_arm_mass_scale(xml_path)
     applied_mass_scale = baked_mass_scale
     arm_mass_scaled = abs(baked_mass_scale - 1.0) > 1e-6
-    skip_6214_overrides = (
-        params.calib_station == "6214" and _is_non_6214_station(xml_path, station_kind)
+    skip_6214_overrides = params.calib_station == "6214" and _is_non_6214_station(
+        xml_path, station_kind
     )
 
     # 1. Convert the 14 arm <position> actuators into direct torque <motor> actuators when in MIT mode
     is_mit = params.controller_mode in ("mit_phase4", "mit_from_mcap")
     torque_lim_vec = (
-        URDF_ARM_TORQUE_LIMIT if params.controller_mode == "mit_from_mcap" else PHASE4_ARM_TORQUE_LIMIT
+        URDF_ARM_TORQUE_LIMIT
+        if params.controller_mode == "mit_from_mcap"
+        else PHASE4_ARM_TORQUE_LIMIT
     )
     if is_mit:
         for a in spec.actuators:
@@ -391,7 +416,11 @@ def build_real2sim_model(
                     for g in b.geoms:
                         if np.isfinite(g.mass) and g.mass > 0:
                             g.mass = float(g.mass) * rel_mass_scale
-                        elif np.isnan(g.mass) and np.isfinite(g.density) and g.density > 0:
+                        elif (
+                            np.isnan(g.mass)
+                            and np.isfinite(g.density)
+                            and g.density > 0
+                        ):
                             g.density = float(g.density) * rel_mass_scale
             applied_mass_scale = float(params.arm_mass_scale)
             arm_mass_scaled = True
@@ -400,7 +429,9 @@ def build_real2sim_model(
         if abs(params.extra_gripper_mass_kg) > 1e-6:
             for g in spec.geoms:
                 if g.name in ("L_base_housing_col", "R_base_housing_col"):
-                    g.mass = max(0.05, float(g.mass) + float(params.extra_gripper_mass_kg))
+                    g.mass = max(
+                        0.05, float(g.mass) + float(params.extra_gripper_mass_kg)
+                    )
 
     # 2. Optional silicone pad contact compliance & friction overrides (keep inner serrated metal ribs crisp)
     if params.pad_solref is not None:
@@ -408,7 +439,10 @@ def build_real2sim_model(
             low = g.name.lower()
             if "serrated_rib" in low:
                 continue
-            if any(tok in low for tok in ("silicone", "side_palm_pad", "sponge", "pad", "jaw")):
+            if any(
+                tok in low
+                for tok in ("silicone", "side_palm_pad", "sponge", "pad", "jaw")
+            ):
                 g.solref = [float(params.pad_solref[0]), float(params.pad_solref[1])]
     if params.pad_friction is not None:
         for g in spec.geoms:
@@ -421,7 +455,11 @@ def build_real2sim_model(
         for g in spec.geoms:
             if g.name == "table_top":
                 g.friction = [float(v) for v in params.table_friction]
-    if params.table_z_m is not None and not params.robot_only and not skip_6214_overrides:
+    if (
+        params.table_z_m is not None
+        and not params.robot_only
+        and not skip_6214_overrides
+    ):
         dz_tbl = float(params.table_z_m) - 0.817
         if abs(dz_tbl) > 1e-6:
             table_shift_geoms = (
@@ -446,13 +484,17 @@ def build_real2sim_model(
                     g.pos = [float(g.pos[0]), float(g.pos[1]), float(floor_z + half_h)]
                     g.size = [float(g.size[0]), float(g.size[1]), float(half_h)]
             for b in spec.bodies:
-                if b.name == "tank" or b.name.startswith(("clip_boss", "negx_bolster", "flash_")):
+                if b.name == "tank" or b.name.startswith(
+                    ("clip_boss", "negx_bolster", "flash_")
+                ):
                     b.pos = [float(b.pos[0]), float(b.pos[1]), float(b.pos[2] + dz_tbl)]
 
     # 3. Optional tank pose override or collision disable
     if params.disable_tank_collision:
         for b in spec.bodies:
-            if b.name == "tank" or b.name.startswith(("clip_boss", "negx_bolster", "flash_")):
+            if b.name == "tank" or b.name.startswith(
+                ("clip_boss", "negx_bolster", "flash_")
+            ):
                 for g in b.geoms:
                     g.contype = 0
                     g.conaffinity = 0
@@ -463,7 +505,11 @@ def build_real2sim_model(
 
     # 4. Camera FOV / extrinsics overrides (absolute calibrated extrinsics take precedence)
     for c in spec.cameras:
-        if not skip_6214_overrides and params.camera_extrinsics and c.name in params.camera_extrinsics:
+        if (
+            not skip_6214_overrides
+            and params.camera_extrinsics
+            and c.name in params.camera_extrinsics
+        ):
             ce = params.camera_extrinsics[c.name]
             if "pos" in ce:
                 c.pos = [float(v) for v in ce["pos"]]
@@ -479,7 +525,9 @@ def build_real2sim_model(
             if params.head_cam_fovy is not None:
                 c.fovy = float(params.head_cam_fovy)
             if any(abs(v) > 1e-9 for v in params.head_cam_pos_delta):
-                c.pos = [float(c.pos[i] + params.head_cam_pos_delta[i]) for i in range(3)]
+                c.pos = [
+                    float(c.pos[i] + params.head_cam_pos_delta[i]) for i in range(3)
+                ]
             if any(abs(v) > 1e-9 for v in params.head_cam_rpy_delta_deg):
                 rx, ry, rz = [np.deg2rad(v) for v in params.head_cam_rpy_delta_deg]
                 dq = _euler_xyz_to_quat(rx, ry, rz)
@@ -487,7 +535,10 @@ def build_real2sim_model(
                 q_out = np.zeros(4, dtype=np.float64)
                 mujoco.mju_mulQuat(q_out, q_cur, dq)
                 c.quat = q_out.tolist()
-        elif c.name in ("L_wrist_cam", "R_wrist_cam") and params.wrist_cam_fovy is not None:
+        elif (
+            c.name in ("L_wrist_cam", "R_wrist_cam")
+            and params.wrist_cam_fovy is not None
+        ):
             c.fovy = float(params.wrist_cam_fovy)
 
     model = spec.compile()
@@ -515,7 +566,9 @@ def build_real2sim_model(
             if jname:
                 jname_to_act[jname] = aid
 
-    arm_act_id = np.array([jname_to_act[REAL_JOINT_NAMES[i]] for i in ARM_IDS], dtype=np.int32)
+    arm_act_id = np.array(
+        [jname_to_act[REAL_JOINT_NAMES[i]] for i in ARM_IDS], dtype=np.int32
+    )
     non_arm_act_id = {
         i: jname_to_act[REAL_JOINT_NAMES[i]]
         for i in range(20)
@@ -528,8 +581,20 @@ def build_real2sim_model(
     }
     finger_qadr = {
         s: (
-            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{s}_finger1_joint")]),
-            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{s}_finger2_joint")]),
+            int(
+                model.jnt_qposadr[
+                    mujoco.mj_name2id(
+                        model, mujoco.mjtObj.mjOBJ_JOINT, f"{s}_finger1_joint"
+                    )
+                ]
+            ),
+            int(
+                model.jnt_qposadr[
+                    mujoco.mj_name2id(
+                        model, mujoco.mjtObj.mjOBJ_JOINT, f"{s}_finger2_joint"
+                    )
+                ]
+            ),
         )
         for s in ("L", "R")
     }
@@ -575,7 +640,9 @@ def build_real2sim_model(
                         break
                     cur = int(model.body_parentid[cur])
             ft_subtree_geoms[side] = {
-                gi for gi in range(model.ngeom) if int(model.geom_bodyid[gi]) in sub_bodies
+                gi
+                for gi in range(model.ngeom)
+                if int(model.geom_bodyid[gi]) in sub_bodies
             }
         else:
             ft_subtree_geoms[side] = set()
@@ -686,7 +753,9 @@ def apply_dynamics_in_place(b: SimBindings, params: SysIdParams) -> None:
         b.model.dof_frictionloss[vadr] = float(params.frictionloss_7[k])
 
 
-def map_real_grip_to_finger_q(pos_m: float, finger_open: float, finger_closed: float) -> float:
+def map_real_grip_to_finger_q(
+    pos_m: float, finger_open: float, finger_closed: float
+) -> float:
     """Map real /ecat/*_grip pos [0.000 closed .. 0.050 open] m to MuJoCo slide joint target."""
     frac = float(np.clip(pos_m / 0.050, 0.0, 1.0))
     return finger_closed + frac * (finger_open - finger_closed)
@@ -710,13 +779,20 @@ def compute_mit_torque(
     else:
         g_scale = np.array(list(params.gravity_ff_scale_7) * 2, dtype=np.float64)
         tau_ff = g_scale * b.data.qfrc_bias[b.arm_vadr]
-    tau = kp_14 * (q_cmd_14 - q) + kd_14 * (params.vel_ff_scale * dq_cmd_14 - dq) + tau_ff
+    tau = (
+        kp_14 * (q_cmd_14 - q) + kd_14 * (params.vel_ff_scale * dq_cmd_14 - dq) + tau_ff
+    )
     lim = (
         torque_limit_14
         if torque_limit_14 is not None
-        else (URDF_ARM_TORQUE_LIMIT if params.controller_mode == "mit_from_mcap" else PHASE4_ARM_TORQUE_LIMIT)
+        else (
+            URDF_ARM_TORQUE_LIMIT
+            if params.controller_mode == "mit_from_mcap"
+            else PHASE4_ARM_TORQUE_LIMIT
+        )
     )
     return np.clip(tau, -lim, lim)
+
 
 class StationMIT:
     """Run the 250 Hz command latch and transport delay on the 500 Hz physics clock."""
@@ -748,9 +824,7 @@ class StationMIT:
             tank_xy_yaw=None,
             use_mcap_tau_ff=True,
         )
-        self.b = build_real2sim_model(
-            self.params, scene, station_kind=station_kind
-        )
+        self.b = build_real2sim_model(self.params, scene, station_kind=station_kind)
         self.dt = self.b.model.opt.timestep
         if not np.isclose(self.dt, 0.002):
             raise ValueError(f"Expected 500 Hz physics, got dt={self.dt}")

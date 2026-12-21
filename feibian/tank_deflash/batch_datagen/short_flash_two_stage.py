@@ -60,6 +60,7 @@ from .primitives import (
     CoupledImpedanceBrace,
     RolloutResult,
     _ext_wrench_world,
+    _format_safety_envelope_failure,
     _normalize,
     _safe_move_joint_guarded,
 )
@@ -79,7 +80,9 @@ def _overload_unload_velocity(
     environment). Unloading therefore moves along ``-f_w`` (``F_env_on_tool``), clamping downward
     motion only when near the table floor ``min_z``.
     """
-    unload_dir = _normalize(-np.asarray(f_w, dtype=np.float64), -np.asarray(peel_dir, dtype=np.float64))
+    unload_dir = _normalize(
+        -np.asarray(f_w, dtype=np.float64), -np.asarray(peel_dir, dtype=np.float64)
+    )
     if float(p_tcp_z) < float(min_z) + 0.015 and float(unload_dir[2]) < 0.0:
         unload_dir[2] = 0.0
         unload_dir = _normalize(unload_dir, out_robot)
@@ -147,7 +150,9 @@ def _move_cartesian_guarded(
             d_tbl_prev = float(det_prev["d_table"])
             d_met_prev = float(det_prev["d_tank_metal"])
             if min_metal_clr_m is not None:
-                _, det_live_m, *_ = ik.clearance_breakdown(env.data, arm, allow_tank_contact=True)
+                _, det_live_m, *_ = ik.clearance_breakdown(
+                    env.data, arm, allow_tank_contact=True
+                )
                 if float(det_live_m["d_tank_metal"]) < min_metal_clr_m * 0.70:
                     break
 
@@ -225,9 +230,17 @@ def _move_cartesian_guarded(
             _, det_nxt, *_ = ik.clearance_breakdown(d_sc, arm, allow_tank_contact=True)
             d_tbl_nxt = float(det_nxt["d_table"])
             d_met_nxt = float(det_nxt["d_tank_metal"])
-            if min_metal_clr_m is not None and d_met_nxt < min_metal_clr_m and d_met_nxt < d_met_prev:
+            if (
+                min_metal_clr_m is not None
+                and d_met_nxt < min_metal_clr_m
+                and d_met_nxt < d_met_prev
+            ):
                 q_next = q_cmd
-            elif min_table_clr_m is not None and d_tbl_nxt < min_table_clr_m and d_tbl_nxt < d_tbl_prev:
+            elif (
+                min_table_clr_m is not None
+                and d_tbl_nxt < min_table_clr_m
+                and d_tbl_nxt < d_tbl_prev
+            ):
                 # Re-solve with upward lift bias and stop if table floor would still shrink.
                 v_up = v_cmd.copy()
                 v_up[2] = max(float(v_up[2]), 0.08)
@@ -248,9 +261,13 @@ def _move_cartesian_guarded(
                 d_sc.qpos[:] = env.data.qpos
                 d_sc.qpos[qadr] = q_try
                 mujoco.mj_kinematics(env.model, d_sc)
-                _, det_try, *_ = ik.clearance_breakdown(d_sc, arm, allow_tank_contact=True)
+                _, det_try, *_ = ik.clearance_breakdown(
+                    d_sc, arm, allow_tank_contact=True
+                )
                 if float(det_try["d_table"]) >= min(d_tbl_prev, min_table_clr_m) and (
-                    min_metal_clr_m is None or float(det_try["d_tank_metal"]) >= min(d_met_prev, min_metal_clr_m)
+                    min_metal_clr_m is None
+                    or float(det_try["d_tank_metal"])
+                    >= min(d_met_prev, min_metal_clr_m)
                 ):
                     q_next = q_try
                 else:
@@ -341,7 +358,9 @@ class TwoStageShortFlashPeeler:
         self.ik = ik
         self.cfg = cfg if cfg is not None else TwoStageShortConfig()
         self.brace = CoupledImpedanceBrace(env, ik)
-        self._base_frame_override: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._base_frame_override: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
         self._self_pairs: dict[str, list[tuple[int, int]]] = {}
         self._head_pairs: dict[str, list[tuple[int, int]]] = {}
         self._self_fromto = np.zeros(6, dtype=np.float64)
@@ -366,7 +385,12 @@ class TwoStageShortFlashPeeler:
             other: list[int] = []
             for gi in rob:
                 gn = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, gi) or ""
-                bn = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, int(m.geom_bodyid[gi])) or ""
+                bn = (
+                    mujoco.mj_id2name(
+                        m, mujoco.mjtObj.mjOBJ_BODY, int(m.geom_bodyid[gi])
+                    )
+                    or ""
+                )
                 if any(k in gn or k in bn for k in distal_keys):
                     distal.append(gi)
                 else:
@@ -393,7 +417,9 @@ class TwoStageShortFlashPeeler:
             self._self_pairs[arm] = pairs
             self._head_pairs[arm] = head_pairs
 
-    def _head_min_clearance(self, d: mujoco.MjData, arm: str, cutoff: float = 0.12) -> float:
+    def _head_min_clearance(
+        self, d: mujoco.MjData, arm: str, cutoff: float = 0.12
+    ) -> float:
         """Return exact minimum distance from ``arm`` distal geoms to robot head links."""
         m = self.env.model
         xpos = d.geom_xpos
@@ -414,7 +440,9 @@ class TwoStageShortFlashPeeler:
                 best = dist
         return best
 
-    def _self_min_clearance(self, d: mujoco.MjData, arm: str, cutoff: float = 0.08) -> float:
+    def _self_min_clearance(
+        self, d: mujoco.MjData, arm: str, cutoff: float = 0.08
+    ) -> float:
         """Return exact minimum MuJoCo self-collision distance for ``arm`` (< 30 us)."""
         m = self.env.model
         xpos = d.geom_xpos
@@ -504,7 +532,9 @@ class TwoStageShortFlashPeeler:
             active_welds=active_welds,
         )
 
-    def _hand_flex_clearance(self, d: mujoco.MjData, arm: str, verts: np.ndarray) -> float:
+    def _hand_flex_clearance(
+        self, d: mujoco.MjData, arm: str, verts: np.ndarray
+    ) -> float:
         """Minimum distance from ANY geom on ``arm`` (incl. open jaws) to ``pos_y`` flex vertices."""
         if verts.size == 0:
             return 1.0
@@ -539,7 +569,9 @@ class TwoStageShortFlashPeeler:
         base_pos, u_fwd, u_left, _ = self._get_base_frame()
         th = float(self.env.station_spec.table_height_m)
         flap_z = self._max_pos_y_flap_z()
-        verts_fl = np.asarray(self.env.task.flex_vertices_world("pos_y"), dtype=np.float64)[::2]
+        verts_fl = np.asarray(
+            self.env.task.flex_vertices_world("pos_y"), dtype=np.float64
+        )[::2]
         q_start = self.env.get_arm_qpos(arm).copy()
 
         p_hov_safe = np.asarray(p_hover, dtype=np.float64).copy()
@@ -549,7 +581,9 @@ class TwoStageShortFlashPeeler:
         if q_hover_target is not None:
             q_hov = np.asarray(q_hover_target, dtype=np.float64).copy()
         else:
-            q_seed = self.ik._best_wrist_seed(arm, rot_hover, site_kind, use_scratch_qpos=False)
+            q_seed = self.ik._best_wrist_seed(
+                arm, rot_hover, site_kind, use_scratch_qpos=False
+            )
             ik_hov = self.ik.solve_arm_ik(
                 arm,
                 p_hov_safe,
@@ -601,7 +635,14 @@ class TwoStageShortFlashPeeler:
                     if enforce_high_z:
                         c_met_eff = float(det_e["d_tank_metal"]) - 0.012
                         c_head_eff = self._head_min_clearance(d_sc, arm) - 0.035
-                        c = min(float(c_env), c_tbl_eff, c_met_eff, c_self, c_head_eff, c_flex)
+                        c = min(
+                            float(c_env),
+                            c_tbl_eff,
+                            c_met_eff,
+                            c_self,
+                            c_head_eff,
+                            c_flex,
+                        )
                     else:
                         c = min(float(c_env), c_tbl_eff, c_self, c_flex)
                     if c < mc:
@@ -634,7 +675,10 @@ class TwoStageShortFlashPeeler:
                 q_fold_out[0] = 2.15 * side_sign
                 q_fold_out[1] = -1.40
                 q_fold_out[2] = 0.54 * side_sign
-                for cand_rdy in ([q_ready_hub, q_hov], [q_fold_out, q_ready_hub, q_hov]):
+                for cand_rdy in (
+                    [q_ready_hub, q_hov],
+                    [q_fold_out, q_ready_hub, q_hov],
+                ):
                     c_rdy = _score_waypoints(cand_rdy)
                     if c_rdy > best_clr:
                         best_clr = c_rdy
@@ -752,7 +796,11 @@ class TwoStageShortFlashPeeler:
                 elif hold_other_arm_q is not None:
                     self.env.command_arm(other, hold_other_arm_q)
                 step_cb(phase)
-                if k_set >= 4 and float(np.max(np.abs(self.env.get_arm_qpos(arm) - q_tgt))) < 0.020:
+                if (
+                    k_set >= 4
+                    and float(np.max(np.abs(self.env.get_arm_qpos(arm) - q_tgt)))
+                    < 0.020
+                ):
                     break
             return q_tgt
         for wp in best_wps:
@@ -787,8 +835,12 @@ class TwoStageShortFlashPeeler:
         # High-wide ready joint target matching DATA_COLLECT_POSE_LEFT wrist branch
         # (only ~0.10 rad from spawn -> zero branch jump, > 160 mm clear of pos_y flash!).
         q_hi_target = {
-            "L": np.array([2.15, -1.40, 0.54, -1.05, -2.60, -0.42, -1.05], dtype=np.float64),
-            "R": np.array([-2.15, -1.40, -0.54, -1.05, 2.60, 0.42, -1.05], dtype=np.float64),
+            "L": np.array(
+                [2.15, -1.40, 0.54, -1.05, -2.60, -0.42, -1.05], dtype=np.float64
+            ),
+            "R": np.array(
+                [-2.15, -1.40, -0.54, -1.05, 2.60, 0.42, -1.05], dtype=np.float64
+            ),
         }
         q_tgt: dict[str, np.ndarray] = {}
         for s in ("L", "R"):
@@ -883,7 +935,11 @@ class TwoStageShortFlashPeeler:
         other = "R" if arm == "L" else "L"
         # Use extra wrist lift (0.07 rad) on Stage-2 R inboard crown so R_wrist_pitch_link (g280)
         # stays >= 18 mm above the tank crown even on the farthest (+dx, +dy, +dyaw) corner!
-        jl = max(float(self.cfg.brace_jaw_lift_rad), 0.07) if arm == "R" else float(self.cfg.brace_jaw_lift_rad)
+        jl = (
+            max(float(self.cfg.brace_jaw_lift_rad), 0.07)
+            if arm == "R"
+            else float(self.cfg.brace_jaw_lift_rad)
+        )
         mode = str(self.cfg.brace_press_mode)
         grip_tgt = 1.0 if mode == "silicone_back" else 0.0
         site_kind = "tcp" if mode == "silicone_back" else "pad"
@@ -891,7 +947,9 @@ class TwoStageShortFlashPeeler:
         # Rank candidate tank-local crown points by live raycast + collision-free IK score.
         d_sc = self.ik._scratch
         qadr_b = self.ik.arm_qpos_idx[arm]
-        ranked: list[tuple[float, tuple[float, float], np.ndarray, np.ndarray, np.ndarray]] = []
+        ranked: list[
+            tuple[float, tuple[float, float], np.ndarray, np.ndarray, np.ndarray]
+        ] = []
         for xy in xy_cands:
             hit = self.env.raycast_tank_surface_local(xy[0], xy[1], normal_out=True)
             if hit is None:
@@ -908,7 +966,9 @@ class TwoStageShortFlashPeeler:
                     n_s, arm, jaw_lift_rad=jl, robot_fwd=u_fwd, robot_left=u_left
                 )
             )
-            q_seed = self.ik._best_wrist_seed(arm, rot_b, site_kind, use_scratch_qpos=False)
+            q_seed = self.ik._best_wrist_seed(
+                arm, rot_b, site_kind, use_scratch_qpos=False
+            )
             ik_b = self.ik.solve_arm_ik(
                 arm,
                 p_s + 0.006 * n_s,
@@ -926,10 +986,18 @@ class TwoStageShortFlashPeeler:
             d_sc.qpos[:] = self.env.data.qpos
             d_sc.qpos[qadr_b] = ik_b.q
             mujoco.mj_kinematics(self.env.model, d_sc)
-            _, det_b, *_ = self.ik.clearance_breakdown(d_sc, arm, allow_tank_contact=True)
+            _, det_b, *_ = self.ik.clearance_breakdown(
+                d_sc, arm, allow_tank_contact=True
+            )
             nh_clr = float(det_b["d_tank_non_hand"])
-            score = min(float(ik_b.min_clearance_m), nh_clr) - 2.0 * float(ik_b.pos_err_m)
-            if ik_b.pos_err_m <= 0.012 and ik_b.min_clearance_m >= 0.008 and nh_clr >= 0.014:
+            score = min(float(ik_b.min_clearance_m), nh_clr) - 2.0 * float(
+                ik_b.pos_err_m
+            )
+            if (
+                ik_b.pos_err_m <= 0.012
+                and ik_b.min_clearance_m >= 0.008
+                and nh_clr >= 0.014
+            ):
                 score += 1.0
             ranked.append((score, xy, p_s, n_s, rot_b))
         ranked.sort(key=lambda item: item[0], reverse=True)
@@ -960,7 +1028,9 @@ class TwoStageShortFlashPeeler:
                 # starts directly above the flat crown with zero joint flip over the tank!
                 p_hov = p_s.copy()
                 p_hov[2] = max(float(p_s[2]) + 0.15, th + 0.44)
-                q_seed_hov = self.ik._best_wrist_seed(arm, rot_b, site_kind, use_scratch_qpos=False)
+                q_seed_hov = self.ik._best_wrist_seed(
+                    arm, rot_b, site_kind, use_scratch_qpos=False
+                )
                 ik_hov = self.ik.solve_arm_ik(
                     arm,
                     p_hov,
@@ -1058,12 +1128,32 @@ class TwoStageShortFlashPeeler:
         for attempt in range(max_retries + 1):
             verts = task.flex_vertices_world(flash_side).reshape(nv, nu, 3)
             verts_sub = verts.reshape(-1, 3)[::2]
-            if (not first_approach) and (0 in active_r0) and (4 in active_r0) and attempt == 0:
+            if (
+                (not first_approach)
+                and (0 in active_r0)
+                and (4 in active_r0)
+                and attempt == 0
+            ):
                 cand_cols = (col_order[0],)
             else:
-                cand_cols = (col_order[0], col_order[1]) if attempt == 0 else (col_order[min(attempt, 1)],)
+                cand_cols = (
+                    (col_order[0], col_order[1])
+                    if attempt == 0
+                    else (col_order[min(attempt, 1)],)
+                )
 
-            best_plan: tuple[float, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+            best_plan: (
+                tuple[
+                    float,
+                    int,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                ]
+                | None
+            ) = None
             for c_idx, col_c in enumerate(cand_cols):
                 p_lip_c = verts[nv - 1, col_c].copy()
                 p_r5_c = verts[nv - 2, col_c].copy()
@@ -1108,12 +1198,16 @@ class TwoStageShortFlashPeeler:
                     d_sc.qpos[qadr] = ik_bite_c.q
                     mujoco.mj_kinematics(self.env.model, d_sc)
                     s_bite = self._self_min_clearance(d_sc, arm)
-                    _, det_b, *_ = self.ik.clearance_breakdown(d_sc, arm, allow_tank_contact=False)
+                    _, det_b, *_ = self.ik.clearance_breakdown(
+                        d_sc, arm, allow_tank_contact=False
+                    )
                     d_sc.qpos[qadr] = ik_pre_c.q
                     mujoco.mj_kinematics(self.env.model, d_sc)
                     s_pre = self._self_min_clearance(d_sc, arm)
                     f_pre = self._hand_flex_clearance(d_sc, arm, verts_sub)
-                    _, det_p, *_ = self.ik.clearance_breakdown(d_sc, arm, allow_tank_contact=False)
+                    _, det_p, *_ = self.ik.clearance_breakdown(
+                        d_sc, arm, allow_tank_contact=False
+                    )
 
                     min_tbl = min(float(det_b["d_table"]), float(det_p["d_table"]))
                     min_clr = min(
@@ -1125,13 +1219,23 @@ class TwoStageShortFlashPeeler:
                     )
                     max_err = max(ik_bite_c.pos_err_m, ik_pre_c.pos_err_m)
                     pref_bonus = 0.015 if (c_idx == 0 and a_idx == 0) else 0.0
-                    score = min_clr + 0.4 * min(f_pre, 0.025) - 3.0 * max_err + pref_bonus
+                    score = (
+                        min_clr + 0.4 * min(f_pre, 0.025) - 3.0 * max_err + pref_bonus
+                    )
                     if min(s_bite, s_pre) < 0.015:
                         score -= 2.0
                     if max_err <= 0.008 and min_clr >= 0.008 and f_pre >= 0.006:
                         score += 1.0
                     if best_plan is None or score > best_plan[0]:
-                        best_plan = (score, col_c, z_ax_c, rot_c, p_pre_c, p_bite_c, ik_pre_c.q.copy())
+                        best_plan = (
+                            score,
+                            col_c,
+                            z_ax_c,
+                            rot_c,
+                            p_pre_c,
+                            p_bite_c,
+                            ik_pre_c.q.copy(),
+                        )
                     if max_err <= 0.006 and min_clr >= 0.012 and f_pre >= 0.010:
                         break
                 if best_plan is not None and best_plan[0] >= 1.015:
@@ -1287,7 +1391,11 @@ class TwoStageShortFlashPeeler:
             n1_f, n2_f = int(jaw["jaw1_contacts"]), int(jaw["jaw2_contacts"])
             min_accept_fn = 165.0 if attempt < max_retries else 65.0
             min_contacts = 12 if attempt < max_retries else 4
-            if bool(jaw["straddled"]) and float(jaw["total_force_n"]) >= min_accept_fn and (n1_f + n2_f) >= min_contacts:
+            if (
+                bool(jaw["straddled"])
+                and float(jaw["total_force_n"]) >= min_accept_fn
+                and (n1_f + n2_f) >= min_contacts
+            ):
                 return True, q_arm, open_frac
 
             if attempt < max_retries:
@@ -1316,7 +1424,11 @@ class TwoStageShortFlashPeeler:
                 d_sc.qpos[qadr] = ik_pb.q
                 mujoco.mj_kinematics(self.env.model, d_sc)
                 if self._self_min_clearance(d_sc, arm) < 0.020:
-                    p_back = p_back - 0.06 * u_left + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                    p_back = (
+                        p_back
+                        - 0.06 * u_left
+                        + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                    )
                 q_arm = _move_cartesian_guarded(
                     self.env,
                     self.ik,
@@ -1471,7 +1583,9 @@ class TwoStageShortFlashPeeler:
                 if attempt <= 1
                 else ranked_cols[min(attempt - 1, len(ranked_cols) - 1)]
             )
-            col_try_order = [primary_col] + [c for c in ranked_cols if c != primary_col][:4]
+            col_try_order = [primary_col] + [
+                c for c in ranked_cols if c != primary_col
+            ][:4]
 
             # Proven camera-up tangential pinch candidates: (toe_deg, pitch_deg, cam_up_deg).
             # Primary (50, 10, 35) & (55, 10, 35) deliver 210-250 N wide straddle patches
@@ -1484,11 +1598,35 @@ class TwoStageShortFlashPeeler:
                 (46.0, 10.0, 32.0),
             )
 
-            best_plan: tuple[float, float, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+            best_plan: (
+                tuple[
+                    float,
+                    float,
+                    int,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                ]
+                | None
+            ) = None
             for col_c in col_try_order:
                 p_lip_c = verts[nv - 1, col_c].copy()
                 p_r5_c = verts[nv - 2, col_c].copy()
-                col_best: tuple[float, float, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+                col_best: (
+                    tuple[
+                        float,
+                        float,
+                        int,
+                        np.ndarray,
+                        np.ndarray,
+                        np.ndarray,
+                        np.ndarray,
+                        np.ndarray,
+                    ]
+                    | None
+                ) = None
                 for idx_a, (toe_d, pitch_d, cam_u) in enumerate(angle_cands):
                     rot_c = self._cam_up_forehand_rot("L", toe_d, pitch_d, cam_u)
                     z_ax_c = rot_c[:, 2]
@@ -1499,7 +1637,11 @@ class TwoStageShortFlashPeeler:
                     p_pre_c = p_lip_c - pre_standoff * z_ax_c
                     p_pre_c[2] = max(float(p_pre_c[2]) + dz_corr, eff_min_pre_z)
 
-                    q_seed_c = self.ik.ergo_seed[arm] if (attempt == 0 and first_approach) else q_arm
+                    q_seed_c = (
+                        self.ik.ergo_seed[arm]
+                        if (attempt == 0 and first_approach)
+                        else q_arm
+                    )
                     ik_bite_c = self.ik.solve_arm_ik(
                         arm,
                         p_bite_c,
@@ -1532,15 +1674,21 @@ class TwoStageShortFlashPeeler:
                     d_sc.qpos[qadr] = ik_bite_c.q
                     mujoco.mj_kinematics(self.env.model, d_sc)
                     s_bite = self._self_min_clearance(d_sc, arm)
-                    _, det_b, *_ = self.ik.clearance_breakdown(d_sc, arm, allow_tank_contact=False)
+                    _, det_b, *_ = self.ik.clearance_breakdown(
+                        d_sc, arm, allow_tank_contact=False
+                    )
                     d_sc.qpos[qadr] = ik_pre_c.q
                     mujoco.mj_kinematics(self.env.model, d_sc)
                     s_pre = self._self_min_clearance(d_sc, arm)
                     f_pre = self._hand_flex_clearance(d_sc, arm, verts_sub)
-                    _, det_p, *_ = self.ik.clearance_breakdown(d_sc, arm, allow_tank_contact=False)
+                    _, det_p, *_ = self.ik.clearance_breakdown(
+                        d_sc, arm, allow_tank_contact=False
+                    )
 
                     min_tbl = min(float(det_b["d_table"]), float(det_p["d_table"]))
-                    min_other = min(float(det_b["d_other_arm"]), float(det_p["d_other_arm"]))
+                    min_other = min(
+                        float(det_b["d_other_arm"]), float(det_p["d_other_arm"])
+                    )
                     min_clr = min(
                         ik_bite_c.min_clearance_m,
                         ik_pre_c.min_clearance_m,
@@ -1551,17 +1699,40 @@ class TwoStageShortFlashPeeler:
                     )
                     max_err = max(ik_bite_c.pos_err_m, ik_pre_c.pos_err_m)
                     pref_bonus = 0.015 if idx_a == 0 else 0.0
-                    score = min_clr + 0.4 * min(f_pre, 0.025) - 3.0 * max_err + pref_bonus
+                    score = (
+                        min_clr + 0.4 * min(f_pre, 0.025) - 3.0 * max_err + pref_bonus
+                    )
                     if min(s_bite, s_pre) < 0.015:
                         score -= 2.0
-                    if max_err <= 0.008 and min_clr >= 0.006 and min_tbl >= 0.016 and f_pre >= 0.005:
+                    if (
+                        max_err <= 0.008
+                        and min_clr >= 0.006
+                        and min_tbl >= 0.016
+                        and f_pre >= 0.005
+                    ):
                         score += 1.0
                     pre_env_clr = float(ik_pre_c.min_clearance_m)
                     if col_best is None or score > col_best[0]:
-                        col_best = (score, pre_env_clr, col_c, z_ax_c, rot_c, p_pre_c, p_bite_c, ik_pre_c.q.copy())
-                    if max_err <= 0.006 and min_clr >= 0.008 and min_tbl >= 0.020 and f_pre >= 0.008:
+                        col_best = (
+                            score,
+                            pre_env_clr,
+                            col_c,
+                            z_ax_c,
+                            rot_c,
+                            p_pre_c,
+                            p_bite_c,
+                            ik_pre_c.q.copy(),
+                        )
+                    if (
+                        max_err <= 0.006
+                        and min_clr >= 0.008
+                        and min_tbl >= 0.020
+                        and f_pre >= 0.008
+                    ):
                         break
-                if col_best is not None and (best_plan is None or col_best[0] > best_plan[0]):
+                if col_best is not None and (
+                    best_plan is None or col_best[0] > best_plan[0]
+                ):
                     best_plan = col_best
                 # Accept the primary ranked column immediately unless its pre-grasp standoff
                 # pose itself penetrates a rigid obstacle (> 5 mm inside tank/table/conveyor).
@@ -1574,7 +1745,11 @@ class TwoStageShortFlashPeeler:
             if best_pre_clr < -0.005:
                 return False, q_arm, open_frac
 
-            ph = SkillPhase.APPROACH if (attempt == 0 and first_approach) else SkillPhase.RECOVERY
+            ph = (
+                SkillPhase.APPROACH
+                if (attempt == 0 and first_approach)
+                else SkillPhase.RECOVERY
+            )
             if attempt == 0:
                 # Universal IK-verified side-entry transit in BOTH MIT_PHASE4 & POSITION_FF:
                 # arrive 55 mm HIGH above p_pre with final wrist orientation already aligned,
@@ -1747,7 +1922,11 @@ class TwoStageShortFlashPeeler:
             n1_f, n2_f = int(jaw["jaw1_contacts"]), int(jaw["jaw2_contacts"])
             min_accept_fn = 105.0 if attempt < max_retries else 50.0
             min_contacts = 10 if attempt == 0 else 4
-            if bool(jaw["straddled"]) and float(jaw["total_force_n"]) >= min_accept_fn and (n1_f + n2_f) >= min_contacts:
+            if (
+                bool(jaw["straddled"])
+                and float(jaw["total_force_n"]) >= min_accept_fn
+                and (n1_f + n2_f) >= min_contacts
+            ):
                 return True, q_arm, open_frac
 
             if attempt < max_retries:
@@ -1780,7 +1959,11 @@ class TwoStageShortFlashPeeler:
                 d_sc.qpos[qadr] = ik_pb.q
                 mujoco.mj_kinematics(self.env.model, d_sc)
                 if self._self_min_clearance(d_sc, arm) < 0.020:
-                    p_back = p_back + 0.06 * u_left + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                    p_back = (
+                        p_back
+                        + 0.06 * u_left
+                        + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                    )
                 q_arm = _move_cartesian_guarded(
                     self.env,
                     self.ik,
@@ -1818,7 +2001,9 @@ class TwoStageShortFlashPeeler:
                 else:
                     extra_bite = min(0.036, extra_bite + 0.007)
                     dz_corr = float(
-                        np.clip(dz_corr + (0.005 if at_floor else -0.005), -0.018, 0.020)
+                        np.clip(
+                            dz_corr + (0.005 if at_floor else -0.005), -0.018, 0.020
+                        )
                     )
 
         return False, q_arm, open_frac
@@ -1895,11 +2080,21 @@ class TwoStageShortFlashPeeler:
 
             # Proactive mid-sheet tear guard in Stage 1 (pos_y tears at span > 0.34 m).
             if arm == "R" and broken >= 7:
-                frenet_chk = self.env.get_crack_tip_frenet("pos_y", from_end=from_end, col_offset=0)
+                frenet_chk = self.env.get_crack_tip_frenet(
+                    "pos_y", from_end=from_end, col_offset=0
+                )
                 p_tcp_chk, _ = self.env.get_site_pose(self.env.tcp_site_id[arm])
-                tear_dmg_s1 = float(getattr(self.env.task, "_pos_y_sheet_tear_damage", 0.0))
+                tear_dmg_s1 = float(
+                    getattr(self.env.task, "_pos_y_sheet_tear_damage", 0.0)
+                )
                 if (
-                    float(np.linalg.norm(p_tcp_chk - np.asarray(frenet_chk["pos_3"], dtype=np.float64))) >= 0.325
+                    float(
+                        np.linalg.norm(
+                            p_tcp_chk
+                            - np.asarray(frenet_chk["pos_3"], dtype=np.float64)
+                        )
+                    )
+                    >= 0.325
                     or tear_dmg_s1 >= 0.14
                 ):
                     return True, q_arm, open_frac, regrasps
@@ -1910,7 +2105,9 @@ class TwoStageShortFlashPeeler:
             else:
                 stall_ticks += 1
 
-            frenet = self.env.get_crack_tip_frenet("pos_y", from_end=from_end, col_offset=0)
+            frenet = self.env.get_crack_tip_frenet(
+                "pos_y", from_end=from_end, col_offset=0
+            )
             p_tip = np.asarray(frenet["pos_3"], dtype=np.float64)
             t_seam = _normalize(frenet["t_seam"], np.array([-1.0, 0.0, 0.0]))
             n_sheet = _normalize(frenet["n_sheet"], np.array([0.0, 0.0, 1.0]))
@@ -1942,8 +2139,14 @@ class TwoStageShortFlashPeeler:
             if f_mag_chk0 >= 42.0 and stall_ticks >= 4:
                 high_resist_ticks += 1
             stiff_alpha = float(np.clip(high_resist_ticks / 12.0, 0.0, 1.0))
-            f_soft = self.cfg.f_soft_base_n + (self.cfg.f_soft_stiff_n - self.cfg.f_soft_base_n) * stiff_alpha
-            f_cap = self.cfg.f_cap_base_n + (self.cfg.f_cap_stiff_n - self.cfg.f_cap_base_n) * stiff_alpha
+            f_soft = (
+                self.cfg.f_soft_base_n
+                + (self.cfg.f_soft_stiff_n - self.cfg.f_soft_base_n) * stiff_alpha
+            )
+            f_cap = (
+                self.cfg.f_cap_base_n
+                + (self.cfg.f_cap_stiff_n - self.cfg.f_cap_base_n) * stiff_alpha
+            )
             if tear_dmg > 0.02:
                 f_tear_safe = 21.0
             else:
@@ -1958,8 +2161,14 @@ class TwoStageShortFlashPeeler:
                 and f_mag_chk0 >= 15.0
             )
             if allow_regrasps <= 0:
-                stall_lim = 240 if (broken == 0 and straddled and fn_jaw >= 110.0) else 185
-                need_regrasp = low_force_ticks >= 24 or unstraddled_loaded or stall_ticks >= stall_lim
+                stall_lim = (
+                    240 if (broken == 0 and straddled and fn_jaw >= 110.0) else 185
+                )
+                need_regrasp = (
+                    low_force_ticks >= 24
+                    or unstraddled_loaded
+                    or stall_ticks >= stall_lim
+                )
             else:
                 # Never voluntarily drop a strong live straddle clamp on a post-pop healing
                 # tear_dmg transient (f_mag < f_tear_safe) or on the final far-right cols 0..2
@@ -1997,7 +2206,9 @@ class TwoStageShortFlashPeeler:
                 flip_accum = 0.0
 
                 # Slacken briefly before opening so regrasp never triggers unclamped breaks.
-                q_arm = self._slacken_peel_tension(arm, q_arm, open_frac, step_cb, brace_target_n)
+                q_arm = self._slacken_peel_tension(
+                    arm, q_arm, open_frac, step_cb, brace_target_n
+                )
                 for _ in range(16):
                     open_frac = min(1.0, open_frac + 0.18)
                     self.env.command_arm(arm, q_arm)
@@ -2077,12 +2288,16 @@ class TwoStageShortFlashPeeler:
                     # cross-tank strip clears R_elbow_yaw_link with ample vertical & lateral margin.
                     if 0 in active_set:
                         peel_dir = _normalize(
-                            np.array([0.0, 0.0, 0.90]) + 0.44 * u_left + 0.16 * out_robot,
+                            np.array([0.0, 0.0, 0.90])
+                            + 0.44 * u_left
+                            + 0.16 * out_robot,
                             np.array([0.0, 0.0, 1.0]),
                         )
                     else:
                         peel_dir = _normalize(
-                            np.array([0.0, 0.0, 0.90]) - 0.18 * t_seam + 0.16 * out_robot,
+                            np.array([0.0, 0.0, 0.90])
+                            - 0.18 * t_seam
+                            + 0.16 * out_robot,
                             np.array([0.0, 0.0, 1.0]),
                         )
                 elif float(p_tcp[2]) < th + 0.22:
@@ -2116,7 +2331,9 @@ class TwoStageShortFlashPeeler:
                     ):
                         peel_clean = peel_dir - v_right * u_right
                         peel_clean[2] = max(float(peel_clean[2]), 0.84)
-                        peel_dir = _normalize(peel_clean + 0.28 * out_robot, np.array([0.0, 0.0, 1.0]))
+                        peel_dir = _normalize(
+                            peel_clean + 0.28 * out_robot, np.array([0.0, 0.0, 1.0])
+                        )
                 # Prevent L from pulling backward (-u_fwd) into L_shoulder_roll_link on ultra-close poses.
                 fwd_sh_l = float(np.dot(p_tcp - p_sh, u_fwd))
                 if fwd_sh_l < 0.30:
@@ -2147,7 +2364,9 @@ class TwoStageShortFlashPeeler:
                     )
                     # Never pull backward along -u_fwd (prevents jaws unsliding off lip & torso hits).
                     fwd_comp = float(np.dot(peel_dir, u_fwd))
-                    min_fwd_c = 0.08 if float(np.dot(p_tcp - p_sh, u_fwd)) < 0.38 else -0.02
+                    min_fwd_c = (
+                        0.08 if float(np.dot(p_tcp - p_sh, u_fwd)) < 0.38 else -0.02
+                    )
                     if fwd_comp < min_fwd_c:
                         peel_dir = peel_dir + (min_fwd_c - fwd_comp) * u_fwd
                     if peel_dir[2] < 0.65:
@@ -2157,13 +2376,17 @@ class TwoStageShortFlashPeeler:
             if f_mag <= f_soft:
                 v_target = 1.0
             elif f_mag < f_cap:
-                v_target = max(0.18, 1.0 - 0.82 * (f_mag - f_soft) / max(f_cap - f_soft, 1.0))
+                v_target = max(
+                    0.18, 1.0 - 0.82 * (f_mag - f_soft) / max(f_cap - f_soft, 1.0)
+                )
             else:
                 v_target = -0.32 * min(1.0, (f_mag - f_cap) / 10.0)
 
             tau_soft = 17.5
             if t_mag > tau_soft:
-                v_target = min(v_target, max(0.20, 1.0 - 0.78 * (t_mag - tau_soft) / 3.0))
+                v_target = min(
+                    v_target, max(0.20, 1.0 - 0.78 * (t_mag - tau_soft) / 3.0)
+                )
             if tilt_deg > 1.7:
                 v_target = min(v_target, 0.15)
             # Keep Stage-2 sheet tension below tear threshold when span > 0.31 m.
@@ -2179,7 +2402,9 @@ class TwoStageShortFlashPeeler:
             if arm == "R" and broken == 0 and (not straddled) and low_force_ticks >= 3:
                 v_target = min(v_target, 0.0)
 
-            v_scale = 0.55 * v_scale_prev + 0.45 * v_target if v_target >= 0.0 else v_target
+            v_scale = (
+                0.55 * v_scale_prev + 0.45 * v_target if v_target >= 0.0 else v_target
+            )
             v_scale_prev = v_scale
 
             if v_scale >= 0.0:
@@ -2191,7 +2416,9 @@ class TwoStageShortFlashPeeler:
                     else:
                         speed_boost = 0.80
                 else:
-                    speed_boost = 1.20 if intact <= 2 else (1.10 if intact <= 4 else 1.0)
+                    speed_boost = (
+                        1.20 if intact <= 2 else (1.10 if intact <= 4 else 1.0)
+                    )
                 v_cmd = (v_base * speed_boost * v_scale) * peel_dir
             else:
                 v_cmd = _overload_unload_velocity(
@@ -2287,7 +2514,12 @@ class TwoStageShortFlashPeeler:
             step_cb(SkillPhase.RECOVERY if v_scale < 0.0 else SkillPhase.SEAM_PEEL)
 
         seam_end = self.env.get_seam_state("pos_y")
-        return int(seam_end["broken"]) > int(seam_init["broken"]), q_arm, open_frac, regrasps
+        return (
+            int(seam_end["broken"]) > int(seam_init["broken"]),
+            q_arm,
+            open_frac,
+            regrasps,
+        )
 
     def _slacken_peel_tension(
         self,
@@ -2367,9 +2599,13 @@ class TwoStageShortFlashPeeler:
         seam_rel = self.env.get_seam_state("pos_y")
         intact_rel = int(seam_rel["intact"])
         other_arm = "R" if arm == "L" else "L"
-        q_other_hold = self.env.get_arm_qpos(other_arm).copy() if not self.brace.active else None
+        q_other_hold = (
+            self.env.get_arm_qpos(other_arm).copy() if not self.brace.active else None
+        )
         if intact_rel > 0:
-            q_arm = self._slacken_peel_tension(arm, q_arm, open_frac, step_cb, brace_target_n)
+            q_arm = self._slacken_peel_tension(
+                arm, q_arm, open_frac, step_cb, brace_target_n
+            )
         else:
             # All 21/21 seams detached: hold live qpos stationary (zero snap) before opening jaws.
             q_arm = self.env.get_arm_qpos(arm).copy()
@@ -2435,10 +2671,13 @@ class TwoStageShortFlashPeeler:
             p_cur, r_cur = self.env.get_site_pose(self.env.tcp_site_id[arm])
             z_cur = r_cur[:, 2]
             back_axis = _normalize(
-                np.array([float(z_cur[0]), float(z_cur[1]), 0.0], dtype=np.float64), u_fwd
+                np.array([float(z_cur[0]), float(z_cur[1]), 0.0], dtype=np.float64),
+                u_fwd,
             )
             dist_back = 0.105 if backoff_step == 0 else 0.075
-            p_clear = p_cur - dist_back * back_axis + 0.055 * side_out + 0.015 * out_robot
+            p_clear = (
+                p_cur - dist_back * back_axis + 0.055 * side_out + 0.015 * out_robot
+            )
             if arm == "R":
                 r_cur_proj = float(np.dot(p_cur - base_pos, u_right))
                 r_clr_proj = float(np.dot(p_clear - base_pos, u_right))
@@ -2453,7 +2692,10 @@ class TwoStageShortFlashPeeler:
             # if fwd_off < 0.31, deflect sideways (+side_out) rather than +u_fwd.
             fwd_off = float(np.dot(p_clear - p_sh, u_fwd))
             if fwd_off < 0.31:
-                if backoff_step >= 1 and float(np.linalg.norm(_ext_wrench_world(self.env, arm)[0])) < 3.0:
+                if (
+                    backoff_step >= 1
+                    and float(np.linalg.norm(_ext_wrench_world(self.env, arm)[0])) < 3.0
+                ):
                     break
                 deficit = 0.31 - fwd_off
                 p_clear = p_clear + 0.55 * deficit * u_fwd + 0.85 * deficit * side_out
@@ -2476,7 +2718,11 @@ class TwoStageShortFlashPeeler:
             d_sc_r.qpos[self.ik.arm_qpos_idx[arm]] = ik_clr_chk.q
             mujoco.mj_kinematics(self.env.model, d_sc_r)
             if self._self_min_clearance(d_sc_r, arm) < 0.025:
-                p_clear = p_clear + 0.06 * side_out + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                p_clear = (
+                    p_clear
+                    + 0.06 * side_out
+                    + np.array([0.0, 0.0, 0.04], dtype=np.float64)
+                )
             q_arm = _move_cartesian_guarded(
                 self.env,
                 self.ik,
@@ -2501,7 +2747,9 @@ class TwoStageShortFlashPeeler:
             f_w_chk, _ = _ext_wrench_world(self.env, arm)
             p_chk, _ = self.env.get_site_pose(self.env.tcp_site_id[arm])
             verts_chk = self.env.task.flex_vertices_world("pos_y")
-            min_flash_d = float(np.min(np.linalg.norm(verts_chk - p_chk[None, :], axis=1)))
+            min_flash_d = float(
+                np.min(np.linalg.norm(verts_chk - p_chk[None, :], axis=1))
+            )
             if float(np.linalg.norm(f_w_chk)) < 0.8 and min_flash_d >= 0.095:
                 break
 
@@ -2510,8 +2758,12 @@ class TwoStageShortFlashPeeler:
 
         # 3. Lift straight up into high open air (z >= th + 0.48 m).
         p_tcp2, r_tcp2 = self.env.get_site_pose(self.env.tcp_site_id[arm])
-        z_lift = max(float(p_tcp2[2]) + 0.20, self._max_pos_y_flap_z() + 0.18, th + 0.48)
-        p_lift = np.array([float(p_tcp2[0]), float(p_tcp2[1]), z_lift], dtype=np.float64)
+        z_lift = max(
+            float(p_tcp2[2]) + 0.20, self._max_pos_y_flap_z() + 0.18, th + 0.48
+        )
+        p_lift = np.array(
+            [float(p_tcp2[0]), float(p_tcp2[1]), z_lift], dtype=np.float64
+        )
         if arm == "R":
             r_tcp2_proj = float(np.dot(p_tcp2 - base_pos, u_right))
             r_lift_lim = max(r_tcp2_proj, 0.32)
@@ -2570,13 +2822,16 @@ class TwoStageShortFlashPeeler:
         step_cb: Callable[[SkillPhase], None],
     ) -> Callable[[SkillPhase], None]:
         """Wrap ``step_cb`` so every command is float32-quantized before stepping."""
-        if getattr(step_cb, "_f32_wrapped", False):
+        if getattr(step_cb, "_f32_wrapped", False) or getattr(
+            step_cb, "_f32_quantized", False
+        ):
             return step_cb
 
         def _wrapped(phase: SkillPhase) -> None:
             self._quantize_commands_f32()
             step_cb(phase)
 
+        _wrapped._f32_quantized = True  # type: ignore[attr-defined]
         _wrapped._f32_wrapped = True  # type: ignore[attr-defined]
         return _wrapped
 
@@ -2795,14 +3050,20 @@ class TwoStageShortFlashPeeler:
                     "brace_f_s1",
                     meta.get(
                         "brace_f",
-                        np.clip(spec.brace_force_target_n, 30.0, self.cfg.brace_force_s1_max_n),
+                        np.clip(
+                            spec.brace_force_target_n,
+                            30.0,
+                            self.cfg.brace_force_s1_max_n,
+                        ),
                     ),
                 )
             )
             brace_f_s2 = float(
                 meta.get(
                     "brace_f_s2",
-                    np.clip(spec.brace_force_target_n, 30.0, self.cfg.brace_force_s2_max_n),
+                    np.clip(
+                        spec.brace_force_target_n, 30.0, self.cfg.brace_force_s2_max_n
+                    ),
                 )
             )
             if "brace_state" in meta:
@@ -2970,7 +3231,10 @@ class TwoStageShortFlashPeeler:
                 if need_fwd_shoulder_clear:
                     q_L = self.env.get_arm_qpos("L").copy()
                     for _ in range(3):
-                        if float(np.linalg.norm(_ext_wrench_world(self.env, "L")[0])) < 14.0:
+                        if (
+                            float(np.linalg.norm(_ext_wrench_world(self.env, "L")[0]))
+                            < 14.0
+                        ):
                             break
                         self.env.command_arm("L", q_L)
                         self.env.command_gripper("L", open_L)
@@ -3000,7 +3264,9 @@ class TwoStageShortFlashPeeler:
                         p_tcp_L
                         + self.cfg.carry_fwd_m * u_fwd
                         + self.cfg.carry_left_m * u_left
-                        + np.array([0.0, 0.0, self.cfg.carry_lift_z_m], dtype=np.float64)
+                        + np.array(
+                            [0.0, 0.0, self.cfg.carry_lift_z_m], dtype=np.float64
+                        )
                     )
                     # Stay clear of torso/L_shoulder_roll and left_conv_rail_right; when the
                     # detached strip is already airborne (not heavy_adhesion_drag), push further
@@ -3053,7 +3319,9 @@ class TwoStageShortFlashPeeler:
 
         seam_final = self.env.get_seam_state("pos_y")
         if int(seam_final["intact"]) > 0:
-            failure_reason = f"incomplete_short_peel:{seam_final['broken']}/{seam_final['total']}"
+            failure_reason = (
+                f"incomplete_short_peel:{seam_final['broken']}/{seam_final['total']}"
+            )
         return self._finish(
             spec,
             steps,
@@ -3081,9 +3349,12 @@ class TwoStageShortFlashPeeler:
         metrics["align_improvement_m"] = 0.0
         metrics["episode_steps_50hz"] = len(steps)
         metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", False))
+        safety_ok = bool(metrics.get("safety_envelope_ok", True))
+        if (not failure_reason) and (not safety_ok):
+            failure_reason = _format_safety_envelope_failure(metrics)
         return RolloutResult(
             spec=spec,
-            success=bool((not failure_reason) and metrics.get("safety_envelope_ok", True)),
+            success=bool((not failure_reason) and safety_ok),
             steps=steps,
             init_qpos=init_qpos,
             init_qvel=init_qvel,

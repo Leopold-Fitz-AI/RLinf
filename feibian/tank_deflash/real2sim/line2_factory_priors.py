@@ -33,7 +33,9 @@ DEFAULT_CHART_PATH = (
 )
 
 
-def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dict[str, Any]:
+def _analyze_one_mcap(
+    args: tuple[dict[str, str], dict[str, Any] | None],
+) -> dict[str, Any]:
     """Worker-safe per-episode force, impulse, torque, and tracking feature extractor."""
     rec, ft_calib = args
     ep = load_real_episode(rec["path"], load_video_bytes=False)
@@ -54,7 +56,10 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
         ft_w_s = ep.ft_wrench[side]
         if ft_calib is not None:
             q_at_ft = np.column_stack(
-                [np.interp(ft_t_s, ep.state_t, ep.state_q[:, j]) for j in range(ep.state_q.shape[1])]
+                [
+                    np.interp(ft_t_s, ep.state_t, ep.state_q[:, j])
+                    for j in range(ep.state_q.shape[1])
+                ]
             )
             ft_net_6, did_comp = compensate_real_ft_gravity(
                 ft_t_s,
@@ -82,9 +87,7 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
     imp15_r = float(np.sum(np.maximum(0.0, dfr - 15.0)) * dt_r)
     imp40_l = float(np.sum(np.maximum(0.0, dfl - 40.0)) * dt_l)
     imp40_r = float(np.sum(np.maximum(0.0, dfr - 40.0)) * dt_r)
-    dur_over_50 = float(
-        max(np.sum(dfl > 50.0) * dt_l, np.sum(dfr > 50.0) * dt_r)
-    )
+    dur_over_50 = float(max(np.sum(dfl > 50.0) * dt_l, np.sum(dfr > 50.0) * dt_r))
 
     # Joint torque & tracking error (arms 4..17; wrists are cols 5,6 and 12,13)
     arm_tau = np.abs(ep.state_tau[:, list(ARM_IDS)])
@@ -94,7 +97,9 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
     p95_wrist_tau = float(np.percentile(wrist_tau, 95))
 
     if len(ep.cmd_t) >= 5:
-        q_cmd_s = np.column_stack([np.interp(ep.state_t, ep.cmd_t, ep.cmd_q[:, j]) for j in range(14)])
+        q_cmd_s = np.column_stack(
+            [np.interp(ep.state_t, ep.cmd_t, ep.cmd_q[:, j]) for j in range(14)]
+        )
         q_err = np.abs(q_cmd_s - ep.state_q[:, list(ARM_IDS)])
         track_err_p95 = float(np.percentile(q_err, 95))
         track_err_max = float(np.max(q_err))
@@ -103,9 +108,7 @@ def _analyze_one_mcap(args: tuple[dict[str, str], dict[str, Any] | None]) -> dic
         track_err_max = 0.0
 
     # Wrist orientation excursion -> conservative gravity-leak bound when uncompensated (~2.0 kg tool)
-    wrist_ang_span = float(
-        np.max(np.ptp(ep.state_q[:, [9, 10, 16, 17]], axis=0))
-    )
+    wrist_ang_span = float(np.max(np.ptp(ep.state_q[:, [9, 10, 16, 17]], axis=0)))
     grav_leak_est_n = (
         0.0
         if ft_comp_ok
@@ -154,12 +157,20 @@ def calibrate_deterministic_safety_rules(rows: list[dict[str, Any]]) -> dict[str
     """Evaluate simple interpretable failure/overload rules against Line-2 可用 vs 不可用 labels."""
     valid = [r for r in rows if r.get("valid") and r["status"] in ("可用", "不可用")]
 
-    def _eval_subset(sub: list[dict[str, Any]], f_th: float, imp40_th: float, err_th: float) -> dict[str, float]:
-        y_true = np.array([1 if r["status"] == "不可用" else 0 for r in sub], dtype=np.int32)
+    def _eval_subset(
+        sub: list[dict[str, Any]], f_th: float, imp40_th: float, err_th: float
+    ) -> dict[str, float]:
+        y_true = np.array(
+            [1 if r["status"] == "不可用" else 0 for r in sub], dtype=np.int32
+        )
         y_pred = np.array(
             [
                 1
-                if (r["max_F_N"] >= f_th or r["max_imp40_Ns"] >= imp40_th or r["track_err_max_rad"] >= err_th)
+                if (
+                    r["max_F_N"] >= f_th
+                    or r["max_imp40_Ns"] >= imp40_th
+                    or r["track_err_max_rad"] >= err_th
+                )
                 else 0
                 for r in sub
             ],
@@ -272,7 +283,11 @@ def audit_factory_photometry(records: list[dict[str, str]]) -> dict[str, Any]:
         picks.extend(cands[:: max(1, len(cands) // 4)][:4])
     picks = picks[:15]
 
-    cam_stats: dict[str, list[dict[str, float]]] = {"head_cam": [], "L_wrist_cam": [], "R_wrist_cam": []}
+    cam_stats: dict[str, list[dict[str, float]]] = {
+        "head_cam": [],
+        "L_wrist_cam": [],
+        "R_wrist_cam": [],
+    }
     for r in picks:
         ep = load_real_episode(r["path"], load_video_bytes=True)
         if ep.cam_h264 is None:
@@ -291,10 +306,7 @@ def audit_factory_photometry(records: list[dict[str, str]]) -> dict[str, Any]:
             continue
         real_summary[cname] = {
             "n_frames": len(items),
-            **{
-                k: round(float(np.median([x[k] for x in items])), 4)
-                for k in items[0]
-            },
+            **{k: round(float(np.median([x[k] for x in items])), 4) for k in items[0]},
             "lum_mean_p10_p90": [
                 round(float(np.percentile([x["lum_mean"] for x in items], 10)), 1),
                 round(float(np.percentile([x["lum_mean"] for x in items], 90)), 1),
@@ -315,7 +327,9 @@ def audit_factory_photometry(records: list[dict[str, str]]) -> dict[str, Any]:
                 continue
             rend.update_scene(data, camera=cid)
             rgb = rend.render()
-            sim_summary[cname] = {k: round(v, 4) for k, v in _img_photometry(rgb).items()}
+            sim_summary[cname] = {
+                k: round(v, 4) for k, v in _img_photometry(rgb).items()
+            }
         rend.close()
     except Exception as e:
         sim_summary["error"] = str(e)
@@ -354,9 +368,16 @@ def plot_summary(rows: list[dict[str, Any]], chart_path: Path) -> None:
     # Panel 1: Peak force distributions by batch & status
     ax = axes[0]
     labels, data_box, colors = [], [], []
-    for batch, short_lbl in (("长飞边", "Long1"), ("长", "Long2"), ("短飞边", "Short1"), ("短", "Short2")):
+    for batch, short_lbl in (
+        ("长飞边", "Long1"),
+        ("长", "Long2"),
+        ("短飞边", "Short1"),
+        ("短", "Short2"),
+    ):
         for st, tag, col in (("可用", "OK", "#2ca02c"), ("不可用", "Fail", "#d62728")):
-            vals = [r["max_F_N"] for r in valid if r["batch"] == batch and r["status"] == st]
+            vals = [
+                r["max_F_N"] for r in valid if r["batch"] == batch and r["status"] == st
+            ]
             if vals:
                 labels.append(f"{short_lbl}\n{tag}\n(n={len(vals)})")
                 data_box.append(vals)
@@ -365,7 +386,9 @@ def plot_summary(rows: list[dict[str, Any]], chart_path: Path) -> None:
     for patch, col in zip(bp["boxes"], colors):
         patch.set_facecolor(col)
         patch.set_alpha(0.55)
-    ax.axhline(75.0, color="black", linestyle="--", lw=1.2, label="75 N Safety Envelope")
+    ax.axhline(
+        75.0, color="black", linestyle="--", lw=1.2, label="75 N Safety Envelope"
+    )
     ax.set_ylabel("Peak |ΔF_ft| (N, raw tared)")
     ax.set_title("307 Factory MCAPs: Peak Force (OK vs Fail)")
     ax.legend(fontsize=8)
@@ -373,7 +396,10 @@ def plot_summary(rows: list[dict[str, Any]], chart_path: Path) -> None:
 
     # Panel 2: Sustained overload impulse (>40 N) vs Peak force scatter (Short flash)
     ax = axes[1]
-    for st, lbl, col, mk in (("可用", "OK", "#2ca02c", "o"), ("不可用", "Fail", "#d62728", "x")):
+    for st, lbl, col, mk in (
+        ("可用", "OK", "#2ca02c", "o"),
+        ("不可用", "Fail", "#d62728", "x"),
+    ):
         sub = [r for r in valid if r["batch"] in ("短飞边", "短") and r["status"] == st]
         ax.scatter(
             [r["max_F_N"] for r in sub],
@@ -431,14 +457,20 @@ def main() -> None:
     )
 
     records = discover_deduplicated_line2_mcaps(DATA_ROOT)
-    assert len(records) == 307, f"Expected 307 deduplicated Line-2 MCAPs, got {len(records)}"
-    print(f"[W2] Processing all {len(records)} deduplicated Line-2 MCAPs with {args.workers} workers...")
+    assert len(records) == 307, (
+        f"Expected 307 deduplicated Line-2 MCAPs, got {len(records)}"
+    )
+    print(
+        f"[W2] Processing all {len(records)} deduplicated Line-2 MCAPs with {args.workers} workers..."
+    )
 
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         rows = list(pool.map(_analyze_one_mcap, [(r, ft_calib) for r in records]))
 
     valid_rows = [r for r in rows if r.get("valid")]
-    print(f"[W2] Processed {len(rows)} files ({len(valid_rows)} valid, {len(rows) - len(valid_rows)} short/empty)")
+    print(
+        f"[W2] Processed {len(rows)} files ({len(valid_rows)} valid, {len(rows) - len(valid_rows)} short/empty)"
+    )
 
     # Aggregate by batch & status
     by_batch: dict[str, Any] = {}
@@ -463,9 +495,21 @@ def main() -> None:
     photometry = audit_factory_photometry(records)
 
     # Derive wide hot-HDPE DR recommendations for Line-1 tank_deflash_task.py
-    ok_long = [r["max_F_N"] for r in valid_rows if r["batch"] in ("长飞边", "长") and r["status"] == "可用"]
-    ok_short = [r["max_F_N"] for r in valid_rows if r["batch"] in ("短飞边", "短") and r["status"] == "可用"]
-    fail_short = [r["max_F_N"] for r in valid_rows if r["batch"] in ("短飞边", "短") and r["status"] == "不可用"]
+    ok_long = [
+        r["max_F_N"]
+        for r in valid_rows
+        if r["batch"] in ("长飞边", "长") and r["status"] == "可用"
+    ]
+    ok_short = [
+        r["max_F_N"]
+        for r in valid_rows
+        if r["batch"] in ("短飞边", "短") and r["status"] == "可用"
+    ]
+    fail_short = [
+        r["max_F_N"]
+        for r in valid_rows
+        if r["batch"] in ("短飞边", "短") and r["status"] == "不可用"
+    ]
 
     fail_all = [r["max_F_N"] for r in valid_rows if r["status"] == "不可用"]
 
@@ -515,13 +559,21 @@ def main() -> None:
         "dr_recommendations": dr_recommendations,
         "factory_photometry": photometry,
     }
-    PRIORS_JSON.write_text(json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    PRIORS_JSON.write_text(
+        json.dumps(output, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     plot_summary(valid_rows, args.chart)
     print(f"[W2] Saved priors JSON: {PRIORS_JSON}")
     print(f"[W2] Saved summary chart: {args.chart}")
-    print("[W2] DR recommendations:", json.dumps(dr_recommendations, ensure_ascii=False, indent=2))
+    print(
+        "[W2] DR recommendations:",
+        json.dumps(dr_recommendations, ensure_ascii=False, indent=2),
+    )
     print("[W2] Safety rules:", json.dumps(safety_rules, ensure_ascii=False, indent=2))
-    print("[W2] Photometry:", json.dumps(photometry["recommended_filament_dr"], ensure_ascii=False, indent=2))
+    print(
+        "[W2] Photometry:",
+        json.dumps(photometry["recommended_filament_dr"], ensure_ascii=False, indent=2),
+    )
     print("[W2] ALL WORKSTREAM 2 GATES PASSED.")
 
 

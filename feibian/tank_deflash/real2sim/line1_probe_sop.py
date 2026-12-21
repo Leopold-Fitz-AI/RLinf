@@ -10,7 +10,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-import cv2
 import mujoco
 import numpy as np
 from scipy.optimize import least_squares
@@ -20,9 +19,17 @@ from feibian.tank_deflash.real2sim.mcap_loader import REAL_JOINT_NAMES
 from feibian.tank_deflash.real2sim.mit_controller import DEFAULT_ROBOT_XML
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SIM_TANK_OBJ = REPO_ROOT / "feibian" / "tank_deflash" / "assets" / "tank" / "tank_body.obj"
+SIM_TANK_OBJ = (
+    REPO_ROOT / "feibian" / "tank_deflash" / "assets" / "tank" / "tank_body.obj"
+)
 CAD_G426_STL = (
-    REPO_ROOT / "feibian" / "数采数据" / "deflashing" / "assets" / "fuel_tank" / "G426_tank_shell_viz.stl"
+    REPO_ROOT
+    / "feibian"
+    / "数采数据"
+    / "deflashing"
+    / "assets"
+    / "fuel_tank"
+    / "G426_tank_shell_viz.stl"
 )
 CALIB_DIR = Path(__file__).resolve().parent / "calib"
 
@@ -69,7 +76,6 @@ def audit_g426_cad_vs_sim(
     scale_ratios = ext_sim_sorted / np.maximum(1e-9, ext_cad_sorted)
 
     # Align both meshes to principal axes (centered at bbox center) and compute nearest-surface RMS
-    rng = np.random.default_rng(42)
     pts_sim, _ = trimesh.sample.sample_surface(m_sim, n_samples, seed=42)
     pts_cad, _ = trimesh.sample.sample_surface(m_cad, n_samples, seed=43)
     pts_sim = pts_sim - pts_sim.mean(axis=0)
@@ -132,7 +138,9 @@ def solve_ft_gravity_and_frame(
     g_mag: float = 9.81,
 ) -> dict[str, Any]:
     """Identify tool mass, CoM, 6-axis bias, and exact sensor->MuJoCo-site rotation from >=6 static poses."""
-    assert len(q_20_poses) >= 6, f"Need >= 6 diverse static poses, got {len(q_20_poses)}"
+    assert len(q_20_poses) >= 6, (
+        f"Need >= 6 diverse static poses, got {len(q_20_poses)}"
+    )
     model = mujoco.MjModel.from_xml_path(str(robot_xml))
     data = mujoco.MjData(model)
     qadr = [
@@ -174,6 +182,8 @@ def solve_ft_gravity_and_frame(
     m_init = float(np.mean(S))
 
     # Step 2: Nonlinear SO(3)-constrained refinement on (rotvec_3, m_tool, f_bias_3)
+    import cv2
+
     rvec_init, _ = cv2.Rodrigues(R_init)
     x0 = np.concatenate([rvec_init.reshape(3), [m_init], f_bias])
 
@@ -197,7 +207,9 @@ def solve_ft_gravity_and_frame(
     Yt = ft_wrench_6[:, 3:6].reshape(-1)
     for i, fg in enumerate(fg_s):
         fx, fy, fz = fg
-        skew_neg = np.array([[0.0, fz, -fy], [-fz, 0.0, fx], [fy, -fx, 0.0]], dtype=np.float64)
+        skew_neg = np.array(
+            [[0.0, fz, -fy], [-fz, 0.0, fx], [fy, -fx, 0.0]], dtype=np.float64
+        )
         At[3 * i : 3 * i + 3, :3] = skew_neg
         At[3 * i : 3 * i + 3, 3:6] = np.eye(3)
     tt, *_ = np.linalg.lstsq(At, Yt, rcond=None)
@@ -214,7 +226,9 @@ def solve_ft_gravity_and_frame(
         "com_sensor_m": [round(float(x), 4) for x in com_sensor],
         "f_bias_N": [round(float(x), 3) for x in f_bias_opt],
         "t_bias_Nm": [round(float(x), 4) for x in t_bias],
-        "R_sensor_from_mjsite": [[round(float(v), 5) for v in row] for row in R_s_from_mj],
+        "R_sensor_from_mjsite": [
+            [round(float(v), 5) for v in row] for row in R_s_from_mj
+        ],
         "force_res_p50_N": round(float(np.median(f_res_n)), 3),
         "force_res_max_N": round(float(np.max(f_res_n)), 3),
         "torque_res_p50_Nm": round(float(np.median(t_res_nm)), 4),
@@ -245,7 +259,9 @@ def solve_table_friction(
 
     # Kinetic friction during steady motion (displacement velocity > 20% of peak velocity)
     v_disp = np.gradient(disp)
-    moving = (np.arange(len(disp)) > k_slip + 3) & (v_disp > 0.25 * float(np.max(v_disp)))
+    moving = (np.arange(len(disp)) > k_slip + 3) & (
+        v_disp > 0.25 * float(np.max(v_disp))
+    )
     if int(np.sum(moving)) < 5:
         moving = np.arange(len(disp)) > k_slip + 3
     mu_kinetic = float(np.median(f_tan[moving] / f_norm[moving]))
@@ -314,6 +330,8 @@ def solve_joint_coulomb_viscous_friction(
 
 def generate_printable_charuco_a4(out_png: Path) -> Path:
     """Generate a ready-to-print A4 7x5 ChArUco board (35 mm squares, 26 mm ArUco DICT_5X5_100)."""
+    import cv2
+
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_100)
     board = cv2.aruco.CharucoBoard((7, 5), 0.035, 0.026, dictionary)
     img = board.generateImage((2480, 1754), marginSize=80, borderBits=1)
@@ -325,7 +343,10 @@ def generate_printable_charuco_a4(out_png: Path) -> Path:
 def run_self_test() -> dict[str, Any]:
     """Run real G426 CAD audit plus synthetic recovery assertions for all 4 probe solvers."""
     cad_audit = audit_g426_cad_vs_sim()
-    print("[W3] G426 CAD vs Sim Tank Audit:", json.dumps(cad_audit, ensure_ascii=False, indent=2))
+    print(
+        "[W3] G426 CAD vs Sim Tank Audit:",
+        json.dumps(cad_audit, ensure_ascii=False, indent=2),
+    )
 
     rng = np.random.default_rng(123)
 
@@ -356,6 +377,8 @@ def run_self_test() -> dict[str, Any]:
         q_poses[i, 9] = wp
         q_poses[i, 10] = wr
 
+    import cv2
+
     true_rvec = np.deg2rad([15.0, -25.0, 90.0])
     R_true, _ = cv2.Rodrigues(true_rvec)
     m_true = 1.85
@@ -374,13 +397,21 @@ def run_self_test() -> dict[str, Any]:
         g_site = R_ws.T @ np.array([0.0, 0.0, -9.81])
         fg_s = m_true * (R_true @ g_site)
         f_samples = fg_s[None, :] + fb_true[None, :] + rng.normal(0, 0.25, size=(50, 3))
-        t_samples = np.cross(com_true, fg_s)[None, :] + tb_true[None, :] + rng.normal(0, 0.02, size=(50, 3))
+        t_samples = (
+            np.cross(com_true, fg_s)[None, :]
+            + tb_true[None, :]
+            + rng.normal(0, 0.02, size=(50, 3))
+        )
         ft_syn[i, :3] = np.mean(f_samples, axis=0)
         ft_syn[i, 3:6] = np.mean(t_samples, axis=0)
 
     ft_sol = solve_ft_gravity_and_frame(q_poses, ft_syn, side="L")
     R_est = np.asarray(ft_sol["R_sensor_from_mjsite"], dtype=np.float64)
-    rot_err_deg = float(np.rad2deg(np.arccos(np.clip((np.trace(R_est.T @ R_true) - 1.0) * 0.5, -1.0, 1.0))))
+    rot_err_deg = float(
+        np.rad2deg(
+            np.arccos(np.clip((np.trace(R_est.T @ R_true) - 1.0) * 0.5, -1.0, 1.0))
+        )
+    )
     mass_err_pct = abs(ft_sol["m_tool_kg"] - m_true) / m_true * 100.0
     assert mass_err_pct <= 2.0, f"F/T mass recovery error {mass_err_pct:.2f}% > 2%"
     assert rot_err_deg <= 0.5, f"F/T rotation error {rot_err_deg:.3f} deg > 0.5 deg"
@@ -391,7 +422,9 @@ def run_self_test() -> dict[str, Any]:
     mu_s_true, mu_k_true = 0.34, 0.27
     disp_x = np.where(t < 1.0, 0.0, 0.12 * (t - 1.0))
     fx = np.where(t < 1.0, mu_s_true * m_tank * 9.81 * t, mu_k_true * m_tank * 9.81)
-    ft_w = np.column_stack([fx, np.zeros_like(fx), np.zeros_like(fx)]) + rng.normal(0, 0.3, size=(len(t), 3))
+    ft_w = np.column_stack([fx, np.zeros_like(fx), np.zeros_like(fx)]) + rng.normal(
+        0, 0.3, size=(len(t), 3)
+    )
     disp_xy = np.column_stack([disp_x, np.zeros_like(disp_x)])
     tab_sol = solve_table_friction(ft_w, disp_xy, tank_mass_kg=m_tank)
     mu_s_err = abs(tab_sol["mu_static"] - mu_s_true) / mu_s_true * 100.0
@@ -411,7 +444,12 @@ def run_self_test() -> dict[str, Any]:
     # 4. Synthetic joint Coulomb + viscous friction test
     dq_syn = np.concatenate([np.linspace(-0.8, -0.05, 80), np.linspace(0.05, 0.8, 80)])
     fc_true, b_true = 3.2, 1.4
-    tau_syn = fc_true * np.sign(dq_syn) + b_true * dq_syn + 0.35 + rng.normal(0, 0.15, size=len(dq_syn))
+    tau_syn = (
+        fc_true * np.sign(dq_syn)
+        + b_true * dq_syn
+        + 0.35
+        + rng.normal(0, 0.15, size=len(dq_syn))
+    )
     fric_sol = solve_joint_coulomb_viscous_friction(dq_syn, tau_syn)
     assert abs(fric_sol["frictionloss_Nm"] - fc_true) / fc_true * 100.0 <= 5.0
     assert abs(fric_sol["damping_Nms_per_rad"] - b_true) / b_true * 100.0 <= 5.0
@@ -433,8 +471,13 @@ def run_self_test() -> dict[str, Any]:
         },
     }
     out_json = CALIB_DIR / "line1_cad_and_probe_audit.json"
-    out_json.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("[W3] Self-test summary:", json.dumps(summary["self_test"], ensure_ascii=False, indent=2))
+    out_json.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(
+        "[W3] Self-test summary:",
+        json.dumps(summary["self_test"], ensure_ascii=False, indent=2),
+    )
     print("[W3] ALL WORKSTREAM 3 GATES PASSED.")
     return summary
 

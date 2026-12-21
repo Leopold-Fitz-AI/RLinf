@@ -31,7 +31,7 @@ from typing import Any, Callable
 import mujoco
 import numpy as np
 
-from .config import EpisodeSpec, RecoveryKind, SkillKind, SkillPhase
+from .config import EpisodeSpec, QualityGateSpec, RecoveryKind, SkillKind, SkillPhase
 from .ik_solver import (
     UPRIGHT_ERGO_SEED,
     GuardedDiffIK,
@@ -67,6 +67,48 @@ def _ext_wrench_world(env: Any, arm: str) -> tuple[np.ndarray, np.ndarray]:
     _, r_ft = env.get_site_pose(env.ft_site_id[arm])
     f_world = r_ft @ w[:3]
     return f_world, w[3:6]
+
+
+def _format_safety_envelope_failure(metrics: dict[str, Any]) -> str:
+    """Summarize which safety metrics exceeded limits when ``safety_envelope_ok`` is False."""
+    gate = QualityGateSpec()
+    violations: list[str] = []
+    peak_ext = float(metrics.get("peak_ext_force_max", 0.0) or 0.0)
+    if peak_ext > gate.max_single_arm_ext_force_n:
+        violations.append(f"peak_ext={peak_ext:.1f}N")
+    peak_brace = float(metrics.get("peak_brace_force", 0.0) or 0.0)
+    if peak_brace > gate.max_brace_force_n:
+        violations.append(f"peak_brace={peak_brace:.1f}N")
+    wrist_tau = max(
+        float(metrics.get("peak_wrist_j4_j6_torque_nm", 0.0) or 0.0),
+        float(metrics.get("peak_wrist_torque_nm", 0.0) or 0.0),
+    )
+    if wrist_tau > gate.max_wrist_torque_nm:
+        violations.append(f"wrist_j4_j6={wrist_tau:.1f}Nm")
+    tilt_deg = float(metrics.get("max_tank_tilt_deg", 0.0) or 0.0)
+    if tilt_deg > gate.max_tank_tilt_deg:
+        violations.append(f"tilt={tilt_deg:.2f}deg")
+    raw_cam = metrics.get("camera_flash_peak_n", 0.0)
+    if isinstance(raw_cam, dict):
+        cam_flash = max((float(v) for v in raw_cam.values()), default=0.0)
+    else:
+        cam_flash = float(raw_cam or 0.0)
+    if cam_flash > gate.max_camera_flash_peak_n:
+        violations.append(f"cam_flash={cam_flash:.1f}N")
+    for key, label, limit in (
+        ("robot_table_contacts", "tbl", gate.max_robot_table_contacts),
+        ("robot_conveyor_contacts", "conv", gate.max_robot_conveyor_contacts),
+        ("robot_plc_contacts", "plc", gate.max_robot_plc_contacts),
+        ("robot_self_contacts", "self", gate.max_robot_self_contacts),
+        ("metal_tank_contacts", "met", gate.max_metal_tank_contacts),
+        ("non_hand_tank_contacts", "nh", gate.max_non_hand_tank_contacts),
+    ):
+        cnt = int(metrics.get(key, 0) or 0)
+        if cnt > limit:
+            violations.append(f"{label}={cnt}")
+    if not violations:
+        violations.append("unknown")
+    return f"safety_envelope_violated({','.join(violations)})"
 
 
 def _move_cartesian_guarded(
@@ -132,7 +174,9 @@ def _move_cartesian_guarded(
         if abs(float(tgt_p[2] - p_ref[2])) < 0.035:
             dz_err = float(tgt_p[2] - p_live[2])
             if dz_err > 0.0:
-                err_int[2] = float(np.clip(err_int[2] + 0.16 * min(dz_err, 0.020), 0.0, 0.026))
+                err_int[2] = float(
+                    np.clip(err_int[2] + 0.16 * min(dz_err, 0.020), 0.0, 0.026)
+                )
             else:
                 err_int[2] = max(0.0, err_int[2] + 0.10 * max(dz_err, -0.015))
         err_p = (tgt_p + err_int) - p_ref
@@ -308,7 +352,9 @@ def _untuck_arms_to_ready(
     q_prev = {s: q_start[s].copy() for s in ("L", "R")}
     for st_idx in range(n_stages):
         q_next_wp = {s: wps_arm[s][st_idx] for s in ("L", "R")}
-        max_dq = max(float(np.max(np.abs(q_next_wp[s] - q_prev[s]))) for s in ("L", "R"))
+        max_dq = max(
+            float(np.max(np.abs(q_next_wp[s] - q_prev[s]))) for s in ("L", "R")
+        )
         n_steps = max(24, int(math.ceil(max_dq / 0.032)))
         for k in range(1, n_steps + 1):
             a = _q5(k / float(n_steps))
@@ -323,9 +369,14 @@ def _untuck_arms_to_ready(
             env.command_arm(s, q_prev[s])
             env.command_gripper(s, 1.0)
         step_cb(SkillPhase.APPROACH)
-        if k_set >= 4 and max(
-            float(np.max(np.abs(env.get_arm_qpos(s) - q_prev[s]))) for s in ("L", "R")
-        ) < 0.0012:
+        if (
+            k_set >= 4
+            and max(
+                float(np.max(np.abs(env.get_arm_qpos(s) - q_prev[s])))
+                for s in ("L", "R")
+            )
+            < 0.0012
+        ):
             break
 
 
@@ -439,7 +490,10 @@ def _safe_move_joint_guarded(
         qs = q_prev.copy()
         delta = wp - qs
         n_steps = max(
-            12, int(math.ceil(float(np.max(np.abs(delta))) / max(max_step_rad * 0.85, 1e-3)))
+            12,
+            int(
+                math.ceil(float(np.max(np.abs(delta))) / max(max_step_rad * 0.85, 1e-3))
+            ),
         )
         for k in range(1, n_steps + 1):
             qk = qs + delta * _q5(k / float(n_steps))
@@ -480,7 +534,9 @@ def _choose_exposed_lip_frenet(
     picks the front-most exposed lip facing the robot so the open jaws never collide
     with protruding apron rows on approach.
     """
-    base = env.get_crack_tip_frenet(flash_side, from_end=from_end, col_offset=col_offset)
+    base = env.get_crack_tip_frenet(
+        flash_side, from_end=from_end, col_offset=col_offset
+    )
     task = getattr(env, "task", None)
     if task is None or flash_side not in getattr(task, "flex_sides", {}):
         return base
@@ -493,7 +549,10 @@ def _choose_exposed_lip_frenet(
 
     # Live robot base forward direction in world frame (equivariant across South & West).
     base_pos, robot_fwd, _, _ = env.get_base_frame()
-    p_base = np.array([float(base_pos[0]), float(base_pos[1]), env.station_spec.table_height_m], dtype=np.float64)
+    p_base = np.array(
+        [float(base_pos[0]), float(base_pos[1]), env.station_spec.table_height_m],
+        dtype=np.float64,
+    )
 
     # Search nearby columns toward the remaining seam (staying close to the active crack tip).
     # For neg_y, interior nodes carry 2.5x shielding so staying within delta <= 1 of tip_col
@@ -526,7 +585,9 @@ def _choose_exposed_lip_frenet(
     c_lo = max(0, best_col - 1)
     c_hi = min(nu - 1, best_col + 1)
     lip_tan = verts[nv - 1, c_hi] - verts[nv - 1, c_lo]
-    n_sheet = _normalize(np.cross(lip_tan, n_out), np.asarray(base["n_sheet"], dtype=np.float64))
+    n_sheet = _normalize(
+        np.cross(lip_tan, n_out), np.asarray(base["n_sheet"], dtype=np.float64)
+    )
     if n_sheet[2] < 0.0:
         n_sheet = -n_sheet
 
@@ -658,7 +719,9 @@ class BimanualBrace:
         target_local_xy: tuple[float, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, bool]:
         """Select a raycasted collision-hull brace point well separated from the peel arm."""
-        if target_local_xy is not None and hasattr(self.env, "raycast_tank_surface_local"):
+        if target_local_xy is not None and hasattr(
+            self.env, "raycast_tank_surface_local"
+        ):
             hit = self.env.raycast_tank_surface_local(
                 float(target_local_xy[0]), float(target_local_xy[1]), normal_out=True
             )
@@ -688,17 +751,24 @@ class BimanualBrace:
                 p_w, n_w = hit
                 if float(np.linalg.norm(p_w - p_sh)) > 0.82:
                     continue
-                if peel_lip_pos is not None and float(np.linalg.norm(p_w[:2] - peel_lip_pos[:2])) < 0.18:
+                if (
+                    peel_lip_pos is not None
+                    and float(np.linalg.norm(p_w[:2] - peel_lip_pos[:2])) < 0.18
+                ):
                     continue
                 return p_w, n_w, True
 
-        bt = self.env.get_brace_target(flash_side, np.asarray(crack_pos, dtype=np.float64))
+        bt = self.env.get_brace_target(
+            flash_side, np.asarray(crack_pos, dtype=np.float64)
+        )
         if not bt.get("valid", False):
             return np.zeros(3), np.array([0.0, 0.0, 1.0]), False
         p_tgt = np.asarray(bt["pos_3"], dtype=np.float64)
         n_surf = _normalize(bt["normal_3"], np.array([0.0, 0.0, 1.0]))
         if hasattr(self.env, "raycast_tank_surface"):
-            hit = self.env.raycast_tank_surface((float(p_tgt[0]), float(p_tgt[1])), normal_out=True)
+            hit = self.env.raycast_tank_surface(
+                (float(p_tgt[0]), float(p_tgt[1])), normal_out=True
+            )
             if hit is not None:
                 p_tgt, n_surf = hit
         return p_tgt, n_surf, True
@@ -720,7 +790,9 @@ class BimanualBrace:
     ) -> bool:
         """Approach raycasted tank brace zone via high-air transit and ramp impedance preload."""
         if press_mode not in ("flat_pad", "silicone_back"):
-            raise ValueError(f"Expected press_mode in ('flat_pad', 'silicone_back'), got {press_mode!r}")
+            raise ValueError(
+                f"Expected press_mode in ('flat_pad', 'silicone_back'), got {press_mode!r}"
+            )
         self.arm = arm
         self.flash_side = flash_side
         self.press_mode = press_mode
@@ -774,7 +846,9 @@ class BimanualBrace:
         p_hover[2] = z_hov
         p_pre = p_site_tgt + 0.032 * n_surf
 
-        q_seed = self.ik._best_wrist_seed(arm, rot_tgt, self.site_kind, use_scratch_qpos=False)
+        q_seed = self.ik._best_wrist_seed(
+            arm, rot_tgt, self.site_kind, use_scratch_qpos=False
+        )
         ik_hover = self.ik.solve_arm_ik(
             arm,
             p_hover,
@@ -842,13 +916,19 @@ class BimanualBrace:
             if max(f_n, f_mag, tfn) >= 6.0:
                 touched = True
                 break
-            err_tan = (p_site_tgt - p_site) - float(np.dot(p_site_tgt - p_site, n_surf)) * n_surf
+            err_tan = (p_site_tgt - p_site) - float(
+                np.dot(p_site_tgt - p_site, n_surf)
+            ) * n_surf
             v_tan = np.clip(1.8 * err_tan, -0.025, 0.025)
             v_desc = -0.042 if max(f_n, f_mag) < 2.0 else -0.020
             v_cmd = v_tan + v_desc * n_surf
             w_cmd = 2.2 * rotmat_to_rotvec(rot_tgt @ r_site.T)
-            _, det_td, *_ = self.ik.clearance_breakdown(self.env.data, arm, allow_tank_contact=True)
-            clr_hard = min(float(det_td["d_tank_metal"]), float(det_td["d_tank_non_hand"]))
+            _, det_td, *_ = self.ik.clearance_breakdown(
+                self.env.data, arm, allow_tank_contact=True
+            )
+            clr_hard = min(
+                float(det_td["d_tank_metal"]), float(det_td["d_tank_non_hand"])
+            )
             q_next = self.ik.step_differential_ik(
                 arm,
                 v_cmd,
@@ -879,7 +959,9 @@ class BimanualBrace:
         self._contact_q = q_td.copy()
         self._wrist_lock_q = q_td[4:7].copy()
         self._anchor_local_3 = R_tk.T @ (p_site_td - p_tk)
-        self._normal_local_3 = _normalize(R_tk.T @ n_surf, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        self._normal_local_3 = _normalize(
+            R_tk.T @ n_surf, np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        )
         self._tank_xy0 = p_tk[:2].copy()
         self._force_cmd_n = 10.0
         self._prev_active_welds = int(np.sum(self.env.data.eq_active > 0.5))
@@ -927,12 +1009,18 @@ class BimanualBrace:
 
         p_tk = d.xpos[self.env.task.tank_body]
         R_tk = self.env.task.tank_rotmat()
-        if self._contact_q is None or self._anchor_local_3 is None or self._tank_xy0 is None:
+        if (
+            self._contact_q is None
+            or self._anchor_local_3 is None
+            or self._tank_xy0 is None
+        ):
             # Lazily initialize impedance anchor if a caller mutated active=True directly.
             self._contact_q = q_live.copy()
             self._wrist_lock_q = q_live[4:7].copy()
             self._anchor_local_3 = R_tk.T @ (p_site - p_tk)
-            self._normal_local_3 = _normalize(R_tk.T @ self.normal, np.array([0.0, 0.0, 1.0]))
+            self._normal_local_3 = _normalize(
+                R_tk.T @ self.normal, np.array([0.0, 0.0, 1.0])
+            )
             self._tank_xy0 = p_tk[:2].copy()
             self._force_cmd_n = float(self.target_force_n)
             self._prev_active_welds = int(np.sum(d.eq_active > 0.5))
@@ -948,7 +1036,9 @@ class BimanualBrace:
         # 1. Peel-to-brace snap-unload feedforward: detect weld break or sharp tension drop
         # (dF_peel/dt < -200 N/s) and immediately shed 12 N normal preload for 4-6 ticks (~0.10 s).
         eq_welds = int(np.sum(d.eq_active > 0.5))
-        eq_dropped = self._prev_active_welds is not None and eq_welds < self._prev_active_welds
+        eq_dropped = (
+            self._prev_active_welds is not None and eq_welds < self._prev_active_welds
+        )
         self._prev_active_welds = eq_welds
         caller_dropped = False
         if active_welds is not None:
@@ -961,7 +1051,10 @@ class BimanualBrace:
         peel_snapped = False
         if peel_force_n is not None:
             pf_cur = float(peel_force_n)
-            if self._prev_peel_force_n is not None and (pf_cur - self._prev_peel_force_n) / 0.02 < -200.0:
+            if (
+                self._prev_peel_force_n is not None
+                and (pf_cur - self._prev_peel_force_n) / 0.02 < -200.0
+            ):
                 peel_snapped = True
             self._prev_peel_force_n = pf_cur
 
@@ -1021,7 +1114,11 @@ class BimanualBrace:
             f_tan = np.zeros(3, dtype=np.float64)
         else:
             drift_3 = np.array(
-                [float(p_tk[0] - self._tank_xy0[0]), float(p_tk[1] - self._tank_xy0[1]), 0.0],
+                [
+                    float(p_tk[0] - self._tank_xy0[0]),
+                    float(p_tk[1] - self._tank_xy0[1]),
+                    0.0,
+                ],
                 dtype=np.float64,
             )
             drift_tan = drift_3 - float(np.dot(drift_3, n_live)) * n_live
@@ -1033,8 +1130,13 @@ class BimanualBrace:
                 fp_w = np.asarray(peel_force_vec_world, dtype=np.float64).reshape(3)
                 fp_tan = fp_w - float(np.dot(fp_w, n_live)) * n_live
                 f_tan = f_tan - 0.85 * fp_tan
-            elif oppose_dir_xy is not None and (peel_force_n is not None and float(peel_force_n) > 6.0):
-                od = np.array([float(oppose_dir_xy[0]), float(oppose_dir_xy[1]), 0.0], dtype=np.float64)
+            elif oppose_dir_xy is not None and (
+                peel_force_n is not None and float(peel_force_n) > 6.0
+            ):
+                od = np.array(
+                    [float(oppose_dir_xy[0]), float(oppose_dir_xy[1]), 0.0],
+                    dtype=np.float64,
+                )
                 od_tan = od - float(np.dot(od, n_live)) * n_live
                 od_n = float(np.linalg.norm(od_tan))
                 if od_n > 1e-6:
@@ -1085,18 +1187,24 @@ class BimanualBrace:
         w_lim = float(self.max_wrist_torque_nm)
         lo_dq_w = (-w_lim - tau_g_w) / kp[4:7]
         hi_dq_w = (w_lim - tau_g_w) / kp[4:7]
-        q_desired[4:7] = q_live[4:7] + np.clip(q_desired[4:7] - q_live[4:7], lo_dq_w, hi_dq_w)
+        q_desired[4:7] = q_live[4:7] + np.clip(
+            q_desired[4:7] - q_live[4:7], lo_dq_w, hi_dq_w
+        )
 
         max_step = (
             0.012
             if in_air_gap
             else (0.045 if (self._snap_shed_rem > 0 or f_eff > 37.5) else 0.018)
         )
-        q_next = np.clip(self.q_cmd + np.clip(q_desired - self.q_cmd, -max_step, max_step), lo, hi)
+        q_next = np.clip(
+            self.q_cmd + np.clip(q_desired - self.q_cmd, -max_step, max_step), lo, hi
+        )
 
         # Final reactive bleed if contact force approaches hard ceiling.
         if f_eff > 40.5 or f_mag > 43.0:
-            bleed = float(np.clip(0.45 + 0.08 * max(f_eff - 40.5, f_mag - 43.0), 0.45, 0.85))
+            bleed = float(
+                np.clip(0.45 + 0.08 * max(f_eff - 40.5, f_mag - 43.0), 0.45, 0.85)
+            )
             q_next = q_next + bleed * (q_live - q_next)
 
         self.q_cmd = q_next
@@ -1117,7 +1225,9 @@ class BimanualBrace:
             return False
         if float(self.env.data.time) - self._last_reposition_time < 3.0:
             return False
-        bt = self.env.get_brace_target(flash_side, np.asarray(crack_pos, dtype=np.float64))
+        bt = self.env.get_brace_target(
+            flash_side, np.asarray(crack_pos, dtype=np.float64)
+        )
         if not bt.get("valid", False):
             return False
         p_new = np.asarray(bt["pos_3"], dtype=np.float64)
@@ -1128,7 +1238,9 @@ class BimanualBrace:
         rot_new = (
             self.ik.silicone_back_brace_orientation(n_new, self.arm)
             if self.press_mode == "silicone_back"
-            else self.ik.pad_brace_orientation(n_new, self.arm, jaw_lift_rad=self.jaw_lift_rad)
+            else self.ik.pad_brace_orientation(
+                n_new, self.arm, jaw_lift_rad=self.jaw_lift_rad
+            )
         )
         ik_chk = self.ik.solve_arm_ik(
             self.arm,
@@ -1161,7 +1273,9 @@ class BimanualBrace:
             check_clearance=True,
             allow_tank_contact=True,
         )
-        self._move_arm_smooth(ik_up.q, SkillPhase.BRACE_PRESS, _cb, max_step_rad=0.045, min_steps=6)
+        self._move_arm_smooth(
+            ik_up.q, SkillPhase.BRACE_PRESS, _cb, max_step_rad=0.045, min_steps=6
+        )
         return self.engage(
             self.arm,
             flash_side,
@@ -1201,7 +1315,9 @@ class BimanualBrace:
             check_clearance=True,
             allow_tank_contact=True,
         )
-        self._move_arm_smooth(ik_up.q, SkillPhase.RETREAT, _cb, max_step_rad=0.055, min_steps=8)
+        self._move_arm_smooth(
+            ik_up.q, SkillPhase.RETREAT, _cb, max_step_rad=0.055, min_steps=8
+        )
         self.active = False
         self._contact_q = None
         self._wrist_lock_q = None
@@ -1227,8 +1343,12 @@ class BimanualBrace:
             "q_cmd": self.q_cmd.copy(),
             "grip_open_frac": self.grip_open_frac,
             "contact_q": None if self._contact_q is None else self._contact_q.copy(),
-            "wrist_lock_q": None if self._wrist_lock_q is None else self._wrist_lock_q.copy(),
-            "anchor_local_3": None if self._anchor_local_3 is None else self._anchor_local_3.copy(),
+            "wrist_lock_q": None
+            if self._wrist_lock_q is None
+            else self._wrist_lock_q.copy(),
+            "anchor_local_3": None
+            if self._anchor_local_3 is None
+            else self._anchor_local_3.copy(),
             "normal_local_3": self._normal_local_3.copy(),
             "tank_xy0": None if self._tank_xy0 is None else self._tank_xy0.copy(),
             "force_cmd_n": float(self._force_cmd_n),
@@ -1253,19 +1373,27 @@ class BimanualBrace:
         self.q_cmd = np.asarray(state["q_cmd"], dtype=np.float64).copy()
         self.grip_open_frac = float(state["grip_open_frac"])
         self._contact_q = (
-            None if state.get("contact_q") is None else np.asarray(state["contact_q"], dtype=np.float64).copy()
+            None
+            if state.get("contact_q") is None
+            else np.asarray(state["contact_q"], dtype=np.float64).copy()
         )
         self._wrist_lock_q = (
-            None if state.get("wrist_lock_q") is None else np.asarray(state["wrist_lock_q"], dtype=np.float64).copy()
+            None
+            if state.get("wrist_lock_q") is None
+            else np.asarray(state["wrist_lock_q"], dtype=np.float64).copy()
         )
         self._anchor_local_3 = (
-            None if state.get("anchor_local_3") is None else np.asarray(state["anchor_local_3"], dtype=np.float64).copy()
+            None
+            if state.get("anchor_local_3") is None
+            else np.asarray(state["anchor_local_3"], dtype=np.float64).copy()
         )
         self._normal_local_3 = np.asarray(
             state.get("normal_local_3", [0.0, 0.0, 1.0]), dtype=np.float64
         ).copy()
         self._tank_xy0 = (
-            None if state.get("tank_xy0") is None else np.asarray(state["tank_xy0"], dtype=np.float64).copy()
+            None
+            if state.get("tank_xy0") is None
+            else np.asarray(state["tank_xy0"], dtype=np.float64).copy()
         )
         self._force_cmd_n = float(state.get("force_cmd_n", self.target_force_n))
         self._prev_active_welds = state.get("prev_active_welds")
@@ -1352,7 +1480,11 @@ class CrackTipPeel:
         z_ent = _normalize(-0.68 * lip_e + 0.52 * dir_e + np.array([0.0, 0.0, -0.45]))
         rot_e = tool_rot(z_ent, np.array([0.0, 0.0, 1.0]))
 
-        p_eb = 0.30 * ve[3, 1] + 0.70 * ve[min(5, nv_e - 1), 1] + np.array([0.0, 0.0, 0.008])
+        p_eb = (
+            0.30 * ve[3, 1]
+            + 0.70 * ve[min(5, nv_e - 1), 1]
+            + np.array([0.0, 0.0, 0.008])
+        )
         p_eb[2] = max(float(p_eb[2]), self.env.station_spec.table_height_m + 0.075)
         p_ep = p_eb - 0.085 * z_ent + np.array([0.0, 0.0, 0.015])
         p_sh_arm = self.env.data.xpos[self.ik.shoulder_body_id[arm]]
@@ -1400,7 +1532,11 @@ class CrackTipPeel:
             safe_margin=0.014,
             allow_reseed=False,
         )
-        if ik_ep.pos_err_m > 0.035 or ik_eh.pos_err_m > 0.08 or ik_ep.min_clearance_m < 0.004:
+        if (
+            ik_ep.pos_err_m > 0.035
+            or ik_eh.pos_err_m > 0.08
+            or ik_ep.min_clearance_m < 0.004
+        ):
             return False
 
         # 1. Transit cleanly to hover -> pre-bite -> ear bite.
@@ -1637,7 +1773,9 @@ class CrackTipPeel:
             # Gentle horizontal entry (4.5 deg on neg_y, 3 deg on pos_y) so jaw1 (lower)
             # cleanly slides UNDER the flash lip and jaw2 (upper) cleanly slides OVER it.
             pitch_rad = 0.08 if flash_side == "neg_y" else 0.05
-            rot_clamp = self.ik.clamp_orientation(n_out, n_sheet, arm, pitch_into_sheet_rad=pitch_rad)
+            rot_clamp = self.ik.clamp_orientation(
+                n_out, n_sheet, arm, pitch_into_sheet_rad=pitch_rad
+            )
             z_ax = rot_clamp[:, 2]
 
             offset = np.zeros(3, dtype=np.float64)
@@ -1649,7 +1787,12 @@ class CrackTipPeel:
             # Pre-bite sits straight back along -z_ax at lip height (+4 mm) so horizontal
             # slide-in straddles the lip cleanly without the lower jaw landing on top of the sheet.
             pre_backoff = 0.105 if flash_side == "pos_y" else 0.095
-            p_pre = p_lip - pre_backoff * z_ax + offset + np.array([0.0, 0.0, dz_corr + 0.004])
+            p_pre = (
+                p_lip
+                - pre_backoff * z_ax
+                + offset
+                + np.array([0.0, 0.0, dz_corr + 0.004])
+            )
             p_pre[2] = max(float(p_pre[2]), min_tcp_z + 0.006)
             # Hover straight above p_pre (never pulling backward into shoulder_roll_link!).
             _, u_fwd, _, _ = self.env.get_base_frame()
@@ -1767,7 +1910,12 @@ class CrackTipPeel:
                 fn = float(jaw["total_force_n"])
                 g_meas = float(self.env.read_gripper_open_frac()[arm_idx])
 
-                if straddled and fn >= target_fn and open_frac <= 0.25 and g_meas <= 0.38:
+                if (
+                    straddled
+                    and fn >= target_fn
+                    and open_frac <= 0.25
+                    and g_meas <= 0.38
+                ):
                     if fn > max_fn:
                         open_frac = min(1.0, open_frac + 0.020)
                         self.env.command_arm(arm, q_arm)
@@ -1776,7 +1924,12 @@ class CrackTipPeel:
                         step_cb(SkillPhase.CLAMP)
                     break
 
-                if (not straddled) and (n1 > 0 or n2 > 0) and fn >= 8.0 and attempt < max_retries:
+                if (
+                    (not straddled)
+                    and (n1 > 0 or n2 > 0)
+                    and fn >= 8.0
+                    and attempt < max_retries
+                ):
                     one_sided_ticks += 1
                     if one_sided_ticks >= 4:
                         break
@@ -1868,7 +2021,12 @@ class CrackTipPeel:
                 dz_corr = float(np.clip(dz_corr, -0.028, 0.028))
 
         jaw = self.env.get_jaw_straddle(arm, flash_side)
-        return bool(jaw["straddled"] and float(jaw["total_force_n"]) >= 40.0), q_arm, open_frac, frenet
+        return (
+            bool(jaw["straddled"] and float(jaw["total_force_n"]) >= 40.0),
+            q_arm,
+            open_frac,
+            frenet,
+        )
 
     def peel_loop(
         self,
@@ -1896,7 +2054,9 @@ class CrackTipPeel:
             f_cap = 58.0 if is_cooled else 54.0
         # On neg_y, keeping out-of-plane angle >= 72 deg unlocks CAD Omega clips cleanly at < 68 N.
         min_theta_deg = 72.0 if flash_side == "neg_y" else 50.0
-        base_theta_rad = math.radians(float(np.clip(spec.peel_angle_deg, min_theta_deg, 76.0)))
+        base_theta_rad = math.radians(
+            float(np.clip(spec.peel_angle_deg, min_theta_deg, 76.0))
+        )
         speed_scale = float(np.clip(spec.peel_speed_scale, 0.75, 1.30))
 
         regrasps = 0
@@ -1956,7 +2116,12 @@ class CrackTipPeel:
                     f_reb, _ = _ext_wrench_world(self.env, arm)
                     if float(np.linalg.norm(f_reb)) > 28.0:
                         break
-                    if self.ik.min_clearance(self.env.data, arm, allow_tank_contact=False) < 0.018:
+                    if (
+                        self.ik.min_clearance(
+                            self.env.data, arm, allow_tank_contact=False
+                        )
+                        < 0.018
+                    ):
                         break
                     q_arm = self.ik.step_differential_ik(
                         arm,
@@ -1976,7 +2141,11 @@ class CrackTipPeel:
                     step_cb(SkillPhase.REGRASP)
                 for _ in range(28):
                     jaw_r = self.env.get_jaw_straddle(arm, flash_side)
-                    if bool(jaw_r["straddled"]) and float(jaw_r["total_force_n"]) >= 185.0 and open_frac <= 0.22:
+                    if (
+                        bool(jaw_r["straddled"])
+                        and float(jaw_r["total_force_n"]) >= 185.0
+                        and open_frac <= 0.22
+                    ):
                         break
                     open_frac = max(0.0, open_frac - 0.045)
                     self.env.command_arm(arm, q_arm)
@@ -2032,7 +2201,10 @@ class CrackTipPeel:
             if need_regrasp:
                 # Re-check seam count in case momentum finished target_seams during slip.
                 seam_now = self.env.get_seam_state(flash_side)
-                if int(seam_now["broken"]) >= target_seams or int(seam_now["intact"]) == 0:
+                if (
+                    int(seam_now["broken"]) >= target_seams
+                    or int(seam_now["intact"]) == 0
+                ):
                     break
                 if regrasps >= max_regrasps:
                     break
@@ -2154,11 +2326,7 @@ class CrackTipPeel:
             else:
                 t_weight = math.cos(theta)
 
-            dir_raw = (
-                t_weight * t_horiz
-                + math.sin(theta) * n_up
-                + 0.24 * n_away
-            )
+            dir_raw = t_weight * t_horiz + math.sin(theta) * n_up + 0.24 * n_away
             if sticky_adapt:
                 wiggle = 0.16 * math.sin(0.25 * tick)
                 dir_raw = dir_raw + wiggle * n_away
@@ -2272,7 +2440,12 @@ class CrackTipPeel:
                     step_cb(SkillPhase.RECOVERY)
 
         seam_end = self.env.get_seam_state(flash_side)
-        return int(seam_end["broken"]) > int(seam_init["broken"]), q_arm, open_frac, regrasps
+        return (
+            int(seam_end["broken"]) > int(seam_init["broken"]),
+            q_arm,
+            open_frac,
+            regrasps,
+        )
 
     def drop_and_retreat(
         self,
@@ -2385,36 +2558,58 @@ class TankSlideAlign:
         q_ready = {s: self.env.get_arm_qpos(s).copy() for s in ("L", "R")}
         np.array([0.0, 1.0, 0.12], dtype=np.float64)
 
-        def _wall_frames() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        def _wall_frames() -> tuple[
+            np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]:
             cx, cy, cyaw, _ = self.env.get_tank_pose_se2()
             c_y, s_y = math.cos(cyaw), math.sin(cyaw)
-            R_t = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            R_t = np.array(
+                [[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+            )
             p_t = np.array([cx, cy, th], dtype=np.float64)
             sgn = 1.0 if float(R_t[0, 0]) >= 0.0 else -1.0
             # Exact raycasted vertical sidewall faces of the asymmetric SX12-2 tank with
             # swept maximum-clearance pad orientations (L: 20 mm clr; R: 29 mm clr -> met=0!).
-            p_wl = p_t + R_t @ np.array([-0.228 * sgn, -0.24 * sgn, 0.22], dtype=np.float64)
+            p_wl = p_t + R_t @ np.array(
+                [-0.228 * sgn, -0.24 * sgn, 0.22], dtype=np.float64
+            )
             n_wl = _normalize(R_t @ np.array([-1.0 * sgn, 0.0, 0.0], dtype=np.float64))
-            p_wr = p_t + R_t @ np.array([0.215 * sgn, -0.24 * sgn, 0.18], dtype=np.float64)
+            p_wr = p_t + R_t @ np.array(
+                [0.215 * sgn, -0.24 * sgn, 0.18], dtype=np.float64
+            )
             n_wr = _normalize(R_t @ np.array([1.0 * sgn, 0.0, 0.0], dtype=np.float64))
             fwd_l = _normalize(R_t @ np.array([0.0, 1.0 * sgn, 0.0], dtype=np.float64))
-            fwd_r = _normalize(R_t @ np.array([0.0, 0.707 * sgn, -0.707], dtype=np.float64))
-            rot_l = pad_brace_orientation(n_wl, "L", forward_hint=fwd_l, jaw_lift_rad=0.22)
-            rot_r = pad_brace_orientation(n_wr, "R", forward_hint=fwd_r, jaw_lift_rad=0.42)
+            fwd_r = _normalize(
+                R_t @ np.array([0.0, 0.707 * sgn, -0.707], dtype=np.float64)
+            )
+            rot_l = pad_brace_orientation(
+                n_wl, "L", forward_hint=fwd_l, jaw_lift_rad=0.22
+            )
+            rot_r = pad_brace_orientation(
+                n_wr, "R", forward_hint=fwd_r, jaw_lift_rad=0.42
+            )
             return p_wl, n_wl, rot_l, p_wr, n_wr, rot_r
 
-        def _front_wall_frame(arm: str = "R") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        def _front_wall_frame(
+            arm: str = "R",
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             cx, cy, cyaw, _ = self.env.get_tank_pose_se2()
             c_y, s_y = math.cos(cyaw), math.sin(cyaw)
-            R_t = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            R_t = np.array(
+                [[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+            )
             p_t = np.array([cx, cy, th], dtype=np.float64)
             sgn = 1.0 if float(R_t[1, 1]) >= 0.0 else -1.0
             # At x=-0.04, z=0.21 the front vertical nose face sits cleanly at y=-0.455.
             x_loc = -0.04 * sgn
             p_wf = p_t + R_t @ np.array([x_loc, -0.455 * sgn, 0.21], dtype=np.float64)
             n_wf = _normalize(R_t @ np.array([0.0, -1.0 * sgn, 0.0], dtype=np.float64))
-            fwd_f = _normalize(R_t @ np.array([-1.0 * sgn if arm == "R" else 1.0 * sgn, 0.0, 0.0]))
-            rot_f = pad_brace_orientation(n_wf, arm, forward_hint=fwd_f, jaw_lift_rad=0.38)
+            fwd_f = _normalize(
+                R_t @ np.array([-1.0 * sgn if arm == "R" else 1.0 * sgn, 0.0, 0.0])
+            )
+            rot_f = pad_brace_orientation(
+                n_wf, arm, forward_hint=fwd_f, jaw_lift_rad=0.38
+            )
             return p_wf, n_wf, rot_f
 
         def _single_wall_push(
@@ -2438,7 +2633,9 @@ class TankSlideAlign:
                 p_hov,
                 rot_w,
                 site_kind="pad",
-                q_init=self.ik._best_wrist_seed(push_arm, rot_w, "pad", use_scratch_qpos=False),
+                q_init=self.ik._best_wrist_seed(
+                    push_arm, rot_w, "pad", use_scratch_qpos=False
+                ),
                 rot_weight=0.35,
                 max_iters=32,
                 check_clearance=True,
@@ -2488,7 +2685,9 @@ class TankSlideAlign:
             for _ in range(85):
                 if done_fn():
                     break
-                tfn = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(push_arm, 0.0))
+                tfn = float(
+                    getattr(self.env.task, "_filtered_tank_fn", {}).get(push_arm, 0.0)
+                )
                 f_w, _ = _ext_wrench_world(self.env, push_arm)
                 if tfn >= 8.0 or float(np.linalg.norm(f_w)) >= 22.0:
                     break
@@ -2498,7 +2697,9 @@ class TankSlideAlign:
                 v_tan = np.clip(3.2 * err_tan, -0.04, 0.04)
                 v_cmd = -0.065 * n_w + v_tan
                 w_cmd = 2.0 * rotmat_to_rotvec(rot_w @ r_pad.T)
-                live_clr = self.ik.min_clearance(self.env.data, push_arm, allow_tank_contact=True)
+                live_clr = self.ik.min_clearance(
+                    self.env.data, push_arm, allow_tank_contact=True
+                )
                 q_push = self.ik.step_differential_ik(
                     push_arm,
                     v_cmd,
@@ -2540,7 +2741,9 @@ class TankSlideAlign:
                 v_tan = np.clip(3.2 * err_tan, -0.04, 0.04)
                 v_cmd = -v_in * n_w + v_tan
                 w_cmd = 2.0 * rotmat_to_rotvec(rot_w @ r_pad.T)
-                live_clr = self.ik.min_clearance(self.env.data, push_arm, allow_tank_contact=True)
+                live_clr = self.ik.min_clearance(
+                    self.env.data, push_arm, allow_tank_contact=True
+                )
                 q_push = self.ik.step_differential_ik(
                     push_arm,
                     v_cmd,
@@ -2666,7 +2869,9 @@ class TankSlideAlign:
                 p_wl + 0.075 * n_wl,
                 rot_l,
                 site_kind="pad",
-                q_init=self.ik._best_wrist_seed("L", rot_l, "pad", use_scratch_qpos=False),
+                q_init=self.ik._best_wrist_seed(
+                    "L", rot_l, "pad", use_scratch_qpos=False
+                ),
                 rot_weight=0.35,
                 max_iters=30,
                 check_clearance=True,
@@ -2679,7 +2884,9 @@ class TankSlideAlign:
                 p_wr + 0.075 * n_wr,
                 rot_r,
                 site_kind="pad",
-                q_init=self.ik._best_wrist_seed("R", rot_r, "pad", use_scratch_qpos=False),
+                q_init=self.ik._best_wrist_seed(
+                    "R", rot_r, "pad", use_scratch_qpos=False
+                ),
                 rot_weight=0.35,
                 max_iters=30,
                 check_clearance=True,
@@ -2688,12 +2895,30 @@ class TankSlideAlign:
                 allow_reseed=True,
             )
             q_l = _safe_move_joint_guarded(
-                self.env, self.ik, "L", ik_l.q, 0.0, SkillPhase.APPROACH, step_cb,
-                max_step_rad=0.055, allow_tank_contact=False, avoid_flash_zone=True, hold_other_arm_q=q_ready["R"],
+                self.env,
+                self.ik,
+                "L",
+                ik_l.q,
+                0.0,
+                SkillPhase.APPROACH,
+                step_cb,
+                max_step_rad=0.055,
+                allow_tank_contact=False,
+                avoid_flash_zone=True,
+                hold_other_arm_q=q_ready["R"],
             )
             q_r = _safe_move_joint_guarded(
-                self.env, self.ik, "R", ik_r.q, 0.0, SkillPhase.APPROACH, step_cb,
-                max_step_rad=0.055, allow_tank_contact=False, avoid_flash_zone=True, hold_other_arm_q=q_l,
+                self.env,
+                self.ik,
+                "R",
+                ik_r.q,
+                0.0,
+                SkillPhase.APPROACH,
+                step_cb,
+                max_step_rad=0.055,
+                allow_tank_contact=False,
+                avoid_flash_zone=True,
+                hold_other_arm_q=q_l,
             )
             squeeze_target = 36.0
             for _ in range(55):
@@ -2710,13 +2935,33 @@ class TankSlideAlign:
                     q_s = q_l if s == "L" else q_r
                     p_pad, r_pad = self.env.get_site_pose(self.env.pad_site_id[s])
                     f_mag_s = float(np.linalg.norm(f_vec))
-                    v_n = 0.03 if f_mag_s > 40.0 else (-0.060 if fn_s < 4.0 else -min(0.032, 0.0022 * max(0.0, squeeze_target - fn_s)))
+                    v_n = (
+                        0.03
+                        if f_mag_s > 40.0
+                        else (
+                            -0.060
+                            if fn_s < 4.0
+                            else -min(0.032, 0.0022 * max(0.0, squeeze_target - fn_s))
+                        )
+                    )
                     v_z = float(np.clip(3.0 * (p_w[2] - p_pad[2]), -0.03, 0.03))
                     q_s = self.ik.step_differential_ik(
-                        s, v_n * n_w + np.array([0.0, 0.0, v_z]), 2.0 * rotmat_to_rotvec(rot_w @ r_pad.T),
-                        site_kind="pad", dt=0.02, max_dq_rad=0.026,
-                        check_clearance=(self.ik.min_clearance(self.env.data, s, allow_tank_contact=True) < 0.014),
-                        allow_tank_contact=True, q_cur=q_s, rot_weight=0.30, safe_margin=0.012,
+                        s,
+                        v_n * n_w + np.array([0.0, 0.0, v_z]),
+                        2.0 * rotmat_to_rotvec(rot_w @ r_pad.T),
+                        site_kind="pad",
+                        dt=0.02,
+                        max_dq_rad=0.026,
+                        check_clearance=(
+                            self.ik.min_clearance(
+                                self.env.data, s, allow_tank_contact=True
+                            )
+                            < 0.014
+                        ),
+                        allow_tank_contact=True,
+                        q_cur=q_s,
+                        rot_weight=0.30,
+                        safe_margin=0.012,
                     )
                     if s == "L":
                         q_l = q_s
@@ -2735,20 +2980,49 @@ class TankSlideAlign:
                 p_wl, n_wl, rot_l, p_wr, n_wr, rot_r = _wall_frames()
                 fl_w, _ = _ext_wrench_world(self.env, "L")
                 fr_w, _ = _ext_wrench_world(self.env, "R")
-                f_max_pair = max(float(np.linalg.norm(fl_w)), float(np.linalg.norm(fr_w)))
-                v_y = 0.0 if (f_max_pair > max_force_n + 2.0 or tilt_deg > 1.7) else -min(0.085, max(0.045, 1.3 * abs(ty_t - cy)))
-                for s, n_w, rot_w, p_w, f_vec in (("L", n_wl, rot_l, p_wl, fl_w), ("R", n_wr, rot_r, p_wr, fr_w)):
+                f_max_pair = max(
+                    float(np.linalg.norm(fl_w)), float(np.linalg.norm(fr_w))
+                )
+                v_y = (
+                    0.0
+                    if (f_max_pair > max_force_n + 2.0 or tilt_deg > 1.7)
+                    else -min(0.085, max(0.045, 1.3 * abs(ty_t - cy)))
+                )
+                for s, n_w, rot_w, p_w, f_vec in (
+                    ("L", n_wl, rot_l, p_wl, fl_w),
+                    ("R", n_wr, rot_r, p_wr, fr_w),
+                ):
                     q_s = q_l if s == "L" else q_r
                     p_pad, r_pad = self.env.get_site_pose(self.env.pad_site_id[s])
                     fn_s = abs(float(np.dot(f_vec, n_w)))
                     f_mag_s = float(np.linalg.norm(f_vec))
-                    v_n = min(0.06, 0.005 * max(fn_s - 36.0, f_mag_s - 40.0)) if (fn_s > 39.0 or f_mag_s > max_force_n) else -float(np.clip(0.0022 * (squeeze_target - fn_s), -0.03, 0.03))
-                    v_z = float(np.clip(2.5 * ((p_w[2] + 0.015) - p_pad[2]), -0.02, 0.03))
+                    v_n = (
+                        min(0.06, 0.005 * max(fn_s - 36.0, f_mag_s - 40.0))
+                        if (fn_s > 39.0 or f_mag_s > max_force_n)
+                        else -float(
+                            np.clip(0.0022 * (squeeze_target - fn_s), -0.03, 0.03)
+                        )
+                    )
+                    v_z = float(
+                        np.clip(2.5 * ((p_w[2] + 0.015) - p_pad[2]), -0.02, 0.03)
+                    )
                     q_s = self.ik.step_differential_ik(
-                        s, v_n * n_w + np.array([0.0, v_y, v_z]), 2.0 * rotmat_to_rotvec(rot_w @ r_pad.T),
-                        site_kind="pad", dt=0.02, max_dq_rad=0.026,
-                        check_clearance=(self.ik.min_clearance(self.env.data, s, allow_tank_contact=True) < 0.014),
-                        allow_tank_contact=True, q_cur=q_s, rot_weight=0.30, safe_margin=0.012,
+                        s,
+                        v_n * n_w + np.array([0.0, v_y, v_z]),
+                        2.0 * rotmat_to_rotvec(rot_w @ r_pad.T),
+                        site_kind="pad",
+                        dt=0.02,
+                        max_dq_rad=0.026,
+                        check_clearance=(
+                            self.ik.min_clearance(
+                                self.env.data, s, allow_tank_contact=True
+                            )
+                            < 0.014
+                        ),
+                        allow_tank_contact=True,
+                        q_cur=q_s,
+                        rot_weight=0.30,
+                        safe_margin=0.012,
                     )
                     if s == "L":
                         q_l = q_s
@@ -2766,9 +3040,17 @@ class TankSlideAlign:
                     q_s = q_l if s == "L" else q_r
                     _, r_pad = self.env.get_site_pose(self.env.pad_site_id[s])
                     q_s = self.ik.step_differential_ik(
-                        s, 0.14 * n_w + np.array([0.0, 0.0, 0.08]), 1.8 * rotmat_to_rotvec(rot_w @ r_pad.T),
-                        site_kind="pad", dt=0.02, max_dq_rad=0.038, check_clearance=True, allow_tank_contact=True,
-                        q_cur=q_s, rot_weight=0.25, safe_margin=0.014,
+                        s,
+                        0.14 * n_w + np.array([0.0, 0.0, 0.08]),
+                        1.8 * rotmat_to_rotvec(rot_w @ r_pad.T),
+                        site_kind="pad",
+                        dt=0.02,
+                        max_dq_rad=0.038,
+                        check_clearance=True,
+                        allow_tank_contact=True,
+                        q_cur=q_s,
+                        rot_weight=0.25,
+                        safe_margin=0.014,
                     )
                     if s == "L":
                         q_l = q_s
@@ -2783,7 +3065,9 @@ class TankSlideAlign:
         xf, yf, _, _ = self.env.get_tank_pose_se2()
         err_f = math.hypot(tx_t - xf, ty_t - yf)
         improvement = err0 - err_f
-        return bool(err_f <= pos_tol_m + 0.015 or improvement >= 0.02), float(improvement)
+        return bool(err_f <= pos_tol_m + 0.015 or improvement >= 0.02), float(
+            improvement
+        )
 
 
 class SkillExecutor:
@@ -2845,98 +3129,118 @@ class SkillExecutor:
         capture_branch_snapshot: bool = False,
     ) -> RolloutResult:
         """Run PlanarSE2Funnel into target feasible basin and seamlessly continue into peeling."""
-        self.env.reset_episode(spec)
-        init_qpos = self.env.data.qpos.copy()
-        init_qvel = self.env.data.qvel.copy()
-        init_eq_active = self.env.data.eq_active.astype(np.uint8).copy()
-        steps: list[dict[str, Any]] = []
+        prev_vel_ff = bool(getattr(self.env, "use_vel_ff", False))
+        if hasattr(self.env, "set_use_vel_ff"):
+            self.env.set_use_vel_ff(True)
+        elif hasattr(self.env, "use_vel_ff"):
+            self.env.use_vel_ff = True
+        try:
+            self.env.reset_episode(spec)
+            init_qpos = self.env.data.qpos.copy()
+            init_qvel = self.env.data.qvel.copy()
+            init_eq_active = self.env.data.eq_active.astype(np.uint8).copy()
+            steps: list[dict[str, Any]] = []
 
-        def _step_cb(phase: SkillPhase) -> None:
-            steps.append(self.env.step_control(n_substeps=10, phase=phase))
+            def _raw_step_cb(phase: SkillPhase) -> None:
+                steps.append(self.env.step_control(n_substeps=10, phase=phase))
 
-        for _ in range(2):
-            _step_cb(SkillPhase.IDLE)
+            funnel = self._get_funnel()
+            _step_cb = (
+                funnel._wrap_f32_step_cb(_raw_step_cb)
+                if hasattr(funnel, "_wrap_f32_step_cb")
+                else _raw_step_cb
+            )
 
-        from .funnel_align import _untuck_arms_equivariant
+            for _ in range(2):
+                _step_cb(SkillPhase.IDLE)
 
-        _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
-        basin = self.env.station_spec.get_basin(spec.skill)
-        funnel_info = self._get_funnel().align_to_basin(basin, _step_cb, max_cycles=4)
+            from .funnel_align import _untuck_arms_equivariant
 
-        funnel_metrics: dict[str, Any] = {
-            "funnel_in_basin": bool(funnel_info["in_basin"]),
-            "align_improvement_m": float(funnel_info["improvement_m"]),
-            "err_xy_init_m": float(funnel_info["err_xy_init_m"]),
-            "err_xy_final_m": float(funnel_info["err_xy_final_m"]),
-            "err_yaw_init_deg": float(funnel_info["err_yaw_init_deg"]),
-            "err_yaw_final_deg": float(funnel_info["err_yaw_final_deg"]),
-            "strokes_used": int(funnel_info["strokes_used"]),
-        }
+            _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
+            basin = self.env.station_spec.get_basin(spec.skill)
+            funnel_info = funnel.align_to_basin(basin, _step_cb, max_cycles=4)
 
-        if not funnel_info["in_basin"]:
+            funnel_metrics: dict[str, Any] = {
+                "funnel_in_basin": bool(funnel_info["in_basin"]),
+                "align_improvement_m": float(funnel_info["improvement_m"]),
+                "err_xy_init_m": float(funnel_info["err_xy_init_m"]),
+                "err_xy_final_m": float(funnel_info["err_xy_final_m"]),
+                "err_yaw_init_deg": float(funnel_info["err_yaw_init_deg"]),
+                "err_yaw_final_deg": float(funnel_info["err_yaw_final_deg"]),
+                "strokes_used": int(funnel_info["strokes_used"]),
+            }
+
+            if not funnel_info["in_basin"]:
+                metrics = dict(self.env.get_safety_metrics())
+                metrics.update(funnel_metrics)
+                metrics["regrasps"] = 0
+                metrics["episode_steps_50hz"] = len(steps)
+                metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", True))
+                return RolloutResult(
+                    spec=spec,
+                    success=False,
+                    steps=steps,
+                    init_qpos=init_qpos,
+                    init_qvel=init_qvel,
+                    init_eq_active=init_eq_active,
+                    metrics=metrics,
+                    branch_snapshot=None,
+                    failure_reason=(
+                        f"chained_funnel_out_of_basin(xy={funnel_info['err_xy_final_m'] * 1000:.1f}mm,"
+                        f"yaw={funnel_info['err_yaw_final_deg']:.1f}deg)"
+                    ),
+                    regrasps=0,
+                    align_improvement_m=float(funnel_info["improvement_m"]),
+                )
+
+            peeler = self._get_short_peeler() if is_west else self._get_long_peeler()
+            if hasattr(peeler, "continue_on_current_state"):
+                res = peeler.continue_on_current_state(
+                    spec=spec,
+                    steps=steps,
+                    step_cb=_step_cb,
+                    init_qpos=init_qpos,
+                    init_qvel=init_qvel,
+                    init_eq_active=init_eq_active,
+                    capture_branch_snapshot=capture_branch_snapshot,
+                    untuck_first=True,
+                )
+                res.metrics.update(funnel_metrics)
+                res.align_improvement_m = float(funnel_info["improvement_m"])
+                return res
+
+            # Fallback if TwoStageLongFlashPeeler exposes only run_episode (should be rare).
+            _untuck_arms_to_ready(self.env, self.ik, _step_cb)
+            ok, branch_snap, regrasps, failure_reason = self._execute_peel_skill(
+                spec,
+                "pos_y" if is_west else "neg_y",
+                "neg_x" if is_west else "pos_x",
+                steps,
+                capture_branch_snapshot=capture_branch_snapshot,
+            )
             metrics = dict(self.env.get_safety_metrics())
             metrics.update(funnel_metrics)
-            metrics["regrasps"] = 0
+            metrics["regrasps"] = int(regrasps)
             metrics["episode_steps_50hz"] = len(steps)
+            metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", True))
             return RolloutResult(
                 spec=spec,
-                success=False,
+                success=bool(ok and metrics.get("safety_envelope_ok", True)),
                 steps=steps,
                 init_qpos=init_qpos,
                 init_qvel=init_qvel,
                 init_eq_active=init_eq_active,
                 metrics=metrics,
-                branch_snapshot=None,
-                failure_reason=(
-                    f"chained_funnel_out_of_basin(xy={funnel_info['err_xy_final_m']*1000:.1f}mm,"
-                    f"yaw={funnel_info['err_yaw_final_deg']:.1f}deg)"
-                ),
-                regrasps=0,
+                branch_snapshot=branch_snap,
+                failure_reason=failure_reason,
+                regrasps=regrasps,
                 align_improvement_m=float(funnel_info["improvement_m"]),
             )
-
-        peeler = self._get_short_peeler() if is_west else self._get_long_peeler()
-        if hasattr(peeler, "continue_on_current_state"):
-            res = peeler.continue_on_current_state(
-                spec=spec,
-                steps=steps,
-                step_cb=_step_cb,
-                init_qpos=init_qpos,
-                init_qvel=init_qvel,
-                init_eq_active=init_eq_active,
-                capture_branch_snapshot=capture_branch_snapshot,
-                untuck_first=True,
-            )
-            res.metrics.update(funnel_metrics)
-            res.align_improvement_m = float(funnel_info["improvement_m"])
-            return res
-
-        # Fallback if TwoStageLongFlashPeeler exposes only run_episode (should be rare).
-        _untuck_arms_to_ready(self.env, self.ik, _step_cb)
-        ok, branch_snap, regrasps, failure_reason = self._execute_peel_skill(
-            spec,
-            "pos_y" if is_west else "neg_y",
-            "neg_x" if is_west else "pos_x",
-            steps,
-            capture_branch_snapshot=capture_branch_snapshot,
-        )
-        metrics = dict(self.env.get_safety_metrics())
-        metrics.update(funnel_metrics)
-        metrics["regrasps"] = int(regrasps)
-        metrics["episode_steps_50hz"] = len(steps)
-        return RolloutResult(
-            spec=spec,
-            success=bool(ok and metrics.get("safety_envelope_ok", True)),
-            steps=steps,
-            init_qpos=init_qpos,
-            init_qvel=init_qvel,
-            init_eq_active=init_eq_active,
-            metrics=metrics,
-            branch_snapshot=branch_snap,
-            failure_reason=failure_reason,
-            regrasps=regrasps,
-            align_improvement_m=float(funnel_info["improvement_m"]),
-        )
+        finally:
+            if hasattr(self.env, "set_use_vel_ff"):
+                self.env.set_use_vel_ff(prev_vel_ff)
+            elif hasattr(self.env, "use_vel_ff"):
+                self.env.use_vel_ff = prev_vel_ff
 
     def _execute_peel_skill(
         self,
@@ -3013,8 +3317,12 @@ class SkillExecutor:
                 "open_frac": float(open_frac),
                 "brace_state": self.brace.snapshot_controller_state(),
                 "prefix_steps": list(steps),
-                "init_qpos": steps[0]["qpos"].copy() if steps else self.env.data.qpos.copy(),
-                "init_qvel": steps[0]["qvel"].copy() if steps else self.env.data.qvel.copy(),
+                "init_qpos": steps[0]["qpos"].copy()
+                if steps
+                else self.env.data.qpos.copy(),
+                "init_qvel": steps[0]["qvel"].copy()
+                if steps
+                else self.env.data.qvel.copy(),
                 "init_eq_active": (
                     steps[0]["eq_active"].copy()
                     if steps

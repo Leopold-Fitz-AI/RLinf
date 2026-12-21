@@ -16,6 +16,12 @@ import mujoco
 import numpy as np
 import pytest
 
+from feibian.tank_deflash.batch_datagen.config import (
+    DEFAULT_CALIB_DIR,
+    QualityGateSpec,
+    StationKind,
+    load_vla_contract_config,
+)
 from feibian.tank_deflash.real2sim import mcap_loader
 from feibian.tank_deflash.real2sim import station_deploy_6214 as deploy
 from feibian.tank_deflash.real2sim.mit_controller import (
@@ -26,10 +32,10 @@ from feibian.tank_deflash.real2sim.mit_controller import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-BATCH_CALIB_DIR = REPO_ROOT / "feibian" / "tank_deflash" / "batch_datagen" / "calib"
-STEREO_6214_JSON = BATCH_CALIB_DIR / "stereo_params.json"
-STEREO_0980_JSON = BATCH_CALIB_DIR / "stereo_params_0980.json"
-WRIST_6214_JSON = BATCH_CALIB_DIR / "wrist_intrinsics_6214.json"
+CANONICAL_CALIB_DIR = DEFAULT_CALIB_DIR
+STEREO_6214_JSON = CANONICAL_CALIB_DIR / "stereo_params.json"
+STEREO_0980_JSON = CANONICAL_CALIB_DIR / "stereo_params_0980.json"
+WRIST_6214_JSON = CANONICAL_CALIB_DIR / "wrist_intrinsics_6214.json"
 
 
 def _valid_handshake(**overrides: Any) -> dict[str, Any]:
@@ -51,7 +57,9 @@ def _valid_handshake(**overrides: Any) -> dict[str, Any]:
     return hs
 
 
-def _install_fake_ros2(monkeypatch: pytest.MonkeyPatch, *, spin_side_effect: Any = None):
+def _install_fake_ros2(
+    monkeypatch: pytest.MonkeyPatch, *, spin_side_effect: Any = None
+):
     """Install minimal fake ROS2 modules at the rclpy boundary for hardware-free unit tests."""
     subscriptions: dict[str, dict[str, Any]] = {}
     publishers: dict[str, list[Any]] = {}
@@ -92,11 +100,15 @@ def _install_fake_ros2(monkeypatch: pytest.MonkeyPatch, *, spin_side_effect: Any
             self.name = name
             self.destroyed = False
 
-        def create_subscription(self, msg_type: Any, topic: str, cb: Any, qos: Any) -> Any:
+        def create_subscription(
+            self, msg_type: Any, topic: str, cb: Any, qos: Any
+        ) -> Any:
             subscriptions[topic] = {"msg_type": msg_type, "cb": cb, "qos": qos}
             return subscriptions[topic]
 
-        def create_publisher(self, msg_type: Any, topic: str, qos: Any) -> _FakePublisher:
+        def create_publisher(
+            self, msg_type: Any, topic: str, qos: Any
+        ) -> _FakePublisher:
             _ = msg_type, qos
             return _FakePublisher(topic)
 
@@ -219,7 +231,9 @@ def _install_fake_ros2(monkeypatch: pytest.MonkeyPatch, *, spin_side_effect: Any
     return subscriptions, publishers, state, ReliabilityPolicy
 
 
-def _make_wrench_msg(fx: float, fy: float, fz: float, tx: float = 0.0, ty: float = 0.0, tz: float = 0.0) -> Any:
+def _make_wrench_msg(
+    fx: float, fy: float, fz: float, tx: float = 0.0, ty: float = 0.0, tz: float = 0.0
+) -> Any:
     return types.SimpleNamespace(
         wrench=types.SimpleNamespace(
             force=types.SimpleNamespace(x=fx, y=fy, z=fz),
@@ -270,7 +284,9 @@ def test_ros2_spin_thread_crash_sets_reason_and_halts(
         def __init__(self, url: str, timeout_s: float = 2.0) -> None:
             _ = url, timeout_s
 
-        def connect(self, *, validate_6214: bool = True, expected_hz: int = 25) -> dict[str, Any]:
+        def connect(
+            self, *, validate_6214: bool = True, expected_hz: int = 25
+        ) -> dict[str, Any]:
             hs = _valid_handshake(control_hz=expected_hz)
             if validate_6214:
                 deploy.validate_server_handshake(hs, expected_control_hz=expected_hz)
@@ -389,7 +405,10 @@ def test_estop_qos_best_effort_and_fail_closed_watchdog(
     )
     try:
         # E-stop subscription MUST use BEST_EFFORT QoS by default to match RDAP publisher.
-        assert subs["/emb/estop_key_state"]["qos"].reliability == ReliabilityPolicy.BEST_EFFORT
+        assert (
+            subs["/emb/estop_key_state"]["qos"].reliability
+            == ReliabilityPolicy.BEST_EFFORT
+        )
 
         # Fail-closed before any heartbeat arrives.
         assert io.estop_active is True
@@ -400,7 +419,9 @@ def test_estop_qos_best_effort_and_fail_closed_watchdog(
 
         # Feed fresh valid heartbeats on all required streams EXCEPT estop first -> wait_ready MUST time out!
         subs["/robot/topic/rdap/mc/whole_body/state"]["cb"](
-            types.SimpleNamespace(states=[types.SimpleNamespace(id=4, q=0.0, dq=0.0, tau=0.0)])
+            types.SimpleNamespace(
+                states=[types.SimpleNamespace(id=4, q=0.0, dq=0.0, tau=0.0)]
+            )
         )
         subs["/robot/topic/rdap/left_hand_ft"]["cb"](_make_wrench_msg(0.0, 0.0, 0.0))
         subs["/robot/topic/rdap/right_hand_ft"]["cb"](_make_wrench_msg(0.0, 0.0, 0.0))
@@ -466,7 +487,9 @@ def test_slow_rpc_true_dt_stall_impulse_and_timeout_streak(
         def __init__(self, url: str, timeout_s: float = 2.0) -> None:
             _ = url, timeout_s
 
-        def connect(self, *, validate_6214: bool = True, expected_hz: int = 25) -> dict[str, Any]:
+        def connect(
+            self, *, validate_6214: bool = True, expected_hz: int = 25
+        ) -> dict[str, Any]:
             hs = _valid_handshake(control_hz=expected_hz)
             if validate_6214:
                 deploy.validate_server_handshake(hs, expected_control_hz=expected_hz)
@@ -555,13 +578,21 @@ def test_slow_rpc_true_dt_stall_impulse_and_timeout_streak(
     )
     assert r_ok.safe is True and guard._timeout_streak == 0
 
-    # End-to-end verification in run_station_episode: 3 slow replans spaced across chunk reuse
-    # MUST trip E_INFER_TIMEOUT(streak=3) at step 10 (not reset streak on reused steps 1..4, 6..9).
+    # End-to-end verification in run_station_episode: slow replans MUST NOT commit rejected
+    # chunks (preventing execution of stale chunk[1..]), tripping E_INFER_TIMEOUT(streak=3)
+    # after 3 consecutive slow replans (steps 0, 1, 2).
     class _SlowReplanClient:
         def __init__(self, url: str, timeout_s: float = 2.0) -> None:
             _ = url, timeout_s
 
-        def connect(self, *, validate_6214: bool = True, expected_hz: int = 25) -> dict[str, Any]:
+        def connect(
+            self,
+            *,
+            validate_6214: bool = True,
+            expected_hz: int = 25,
+            expected_contract_version: str | None = None,
+        ) -> dict[str, Any]:
+            _ = expected_contract_version
             hs = _valid_handshake(control_hz=expected_hz)
             if validate_6214:
                 deploy.validate_server_handshake(hs, expected_control_hz=expected_hz)
@@ -574,10 +605,10 @@ def test_slow_rpc_true_dt_stall_impulse_and_timeout_streak(
         def infer(self, **kwargs: Any) -> tuple[np.ndarray, float, dict[str, Any]]:
             _ = kwargs
             fake_clock["t"] += 0.18
-            return np.zeros((5, 16), dtype=np.float32), 180.0, {"ok": True}
+            return np.full((5, 16), 0.25, dtype=np.float32), 180.0, {"ok": True}
 
-        def close(self) -> None:
-            pass
+        def close(self, *, send_stop: bool = True) -> None:
+            _ = send_stop
 
     monkeypatch.setattr(deploy, "MsgPackPolicyClient", _SlowReplanClient)
     rec_to = deploy.run_station_episode(
@@ -590,14 +621,18 @@ def test_slow_rpc_true_dt_stall_impulse_and_timeout_streak(
         mock_ros=True,
     )
     assert rec_to["soft_stopped"] is True
-    assert rec_to["steps_executed"] == 11  # steps 0 (streak 1), 1..4 reuse, 5 (streak 2), 6..9 reuse, 10 (streak 3 -> trip)
+    assert (
+        rec_to["steps_executed"] == 3
+    )  # steps 0, 1, 2 slow -> never commits rejected chunk
     assert rec_to["safety_trips"][0]["reason"].startswith("E_INFER_TIMEOUT(streak=3")
 
 
 # ---------------------------------------------------------------------------
 # 5. Pre-motion handshake validation (missing backend / inference_sha256)
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("missing_key", ["backend", "inference_sha256", "weights_sha256"])
+@pytest.mark.parametrize(
+    "missing_key", ["backend", "inference_sha256", "weights_sha256"]
+)
 def test_handshake_missing_required_fields_aborts_before_motion(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing_key: str
 ) -> None:
@@ -613,9 +648,13 @@ def test_handshake_missing_required_fields_aborts_before_motion(
         def __init__(self, url: str, timeout_s: float = 2.0) -> None:
             _ = url, timeout_s
 
-        def connect(self, *, validate_6214: bool = True, expected_hz: int = 25) -> dict[str, Any]:
+        def connect(
+            self, *, validate_6214: bool = True, expected_hz: int = 25
+        ) -> dict[str, Any]:
             if validate_6214:
-                deploy.validate_server_handshake(bad_hs, expected_control_hz=expected_hz)
+                deploy.validate_server_handshake(
+                    bad_hs, expected_control_hz=expected_hz
+                )
             return bad_hs
 
         def close(self) -> None:
@@ -695,11 +734,17 @@ def test_stereo_camR_0980_fov_and_d405_undistortion() -> None:
     assert raw_0980["camL"]["width"] == 1920 and raw_0980["camL"]["height"] == 1536
     assert raw_0980["camR"]["width"] == 1920 and raw_0980["camR"]["height"] == 1536
     assert raw_0980["camL"]["fy"] == pytest.approx(1016.0127589689, rel=1e-9)
-    assert raw_0980["publish_params"]["fy"] == pytest.approx(767.2204080459876, rel=1e-9)
+    assert raw_0980["publish_params"]["fy"] == pytest.approx(
+        767.2204080459876, rel=1e-9
+    )
 
     # 7b. camR undistortion uses camR intrinsics/distortion (distinct from camL!) on BOTH loaders
-    u_r_mcap = mcap_loader.StereoLeftUndistorter.from_json(STEREO_6214_JSON, cam_key="camR")
-    u_l_mcap = mcap_loader.StereoLeftUndistorter.from_json(STEREO_6214_JSON, cam_key="camL")
+    u_r_mcap = mcap_loader.StereoLeftUndistorter.from_json(
+        STEREO_6214_JSON, cam_key="camR"
+    )
+    u_l_mcap = mcap_loader.StereoLeftUndistorter.from_json(
+        STEREO_6214_JSON, cam_key="camL"
+    )
     u_default_6214 = mcap_loader.StereoLeftUndistorter.from_json(STEREO_6214_JSON)
     assert u_default_6214.cam_key == "camR"  # 6214 Probe-4 proven swapped intrinsics
     assert not np.allclose(u_r_mcap.dist, u_l_mcap.dist)
@@ -717,7 +762,10 @@ def test_stereo_camR_0980_fov_and_d405_undistortion() -> None:
     )
     out_r = u_r_mcap.undistort(grid_rgb)
     out_l = u_l_mcap.undistort(grid_rgb)
-    assert float(np.mean(np.abs(out_r.astype(np.float32) - out_l.astype(np.float32)))) > 2.0
+    assert (
+        float(np.mean(np.abs(out_r.astype(np.float32) - out_l.astype(np.float32))))
+        > 2.0
+    )
 
     # Same camR vs camL distinction in station_deploy_6214.StereoLeftStationUndistorter
     st_r = deploy.StereoLeftStationUndistorter(STEREO_6214_JSON, cam_key="camR")
@@ -726,14 +774,26 @@ def test_stereo_camR_0980_fov_and_d405_undistortion() -> None:
     assert st_def.cam_key == "camR"
     assert st_r.dist is not None and st_l.dist is not None
     assert not np.allclose(st_r.dist, st_l.dist)
-    assert float(np.mean(np.abs(st_r.process(grid_rgb).astype(np.float32) - st_l.process(grid_rgb).astype(np.float32)))) > 1.0
+    assert (
+        float(
+            np.mean(
+                np.abs(
+                    st_r.process(grid_rgb).astype(np.float32)
+                    - st_l.process(grid_rgb).astype(np.float32)
+                )
+            )
+        )
+        > 1.0
+    )
 
     # 7c. 0980 rectified stream: 1920x1536, 90.06 deg FOV, ZERO double-undistortion!
     u_0980_rect = mcap_loader.StereoLeftUndistorter.from_json(STEREO_0980_JSON)
     assert u_0980_rect.raw_size == (1920, 1536)
     assert u_0980_rect.input_is_rectified is True
     assert u_0980_rect.full_fovy_deg == pytest.approx(90.06, abs=0.05)
-    img_0980 = np.random.default_rng(7).integers(0, 255, size=(1536, 1920, 3), dtype=np.uint8)
+    img_0980 = np.random.default_rng(7).integers(
+        0, 255, size=(1536, 1920, 3), dtype=np.uint8
+    )
     np.testing.assert_array_equal(u_0980_rect.undistort(img_0980), img_0980)
 
     st_0980_rect = deploy.StereoLeftStationUndistorter(
@@ -746,19 +806,28 @@ def test_stereo_camR_0980_fov_and_d405_undistortion() -> None:
 
     # 7d. 0980 raw distorted stream with use_publish_params_fov=True matches 90.06 deg (not 74.17 deg)
     u_0980_raw = mcap_loader.StereoLeftUndistorter.from_json(
-        STEREO_0980_JSON, cam_key="camR", input_is_rectified=False, use_publish_params_fov=True
+        STEREO_0980_JSON,
+        cam_key="camR",
+        input_is_rectified=False,
+        use_publish_params_fov=True,
     )
     assert u_0980_raw.cam_key == "camR"
     assert u_0980_raw.raw_size == (1920, 1536)
     assert u_0980_raw.full_fovy_deg == pytest.approx(90.06, abs=0.05)
 
     # 7e. Optional D405 wrist camera undistorter from wrist_intrinsics_6214.json
-    d405_l = mcap_loader.D405WristUndistorter.from_json(WRIST_6214_JSON, cam_name="L_wrist_cam")
-    d405_r = mcap_loader.D405WristUndistorter.from_json(WRIST_6214_JSON, cam_name="R_wrist_cam")
+    d405_l = mcap_loader.D405WristUndistorter.from_json(
+        WRIST_6214_JSON, cam_name="L_wrist_cam"
+    )
+    d405_r = mcap_loader.D405WristUndistorter.from_json(
+        WRIST_6214_JSON, cam_name="R_wrist_cam"
+    )
     assert d405_l.raw_size == (640, 480)
     assert d405_l.full_fovy_deg == pytest.approx(62.82, abs=0.1)
     assert d405_r.full_fovy_deg == pytest.approx(62.82, abs=0.1)
-    wrist_img = np.random.default_rng(11).integers(0, 255, size=(480, 640, 3), dtype=np.uint8)
+    wrist_img = np.random.default_rng(11).integers(
+        0, 255, size=(480, 640, 3), dtype=np.uint8
+    )
     undist_w = d405_l.undistort(wrist_img)
     assert undist_w.shape == (480, 640, 3)
     assert undist_w.dtype == np.uint8
@@ -772,8 +841,20 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
 ) -> None:
     q_outstretched = np.array(
         [
-            0.85, -0.35, 0.15, -0.55, 0.0, -0.20, 0.0,
-            -0.85, -0.35, -0.15, -0.55, 0.0, 0.20, 0.0,
+            0.85,
+            -0.35,
+            0.15,
+            -0.55,
+            0.0,
+            -0.20,
+            0.0,
+            -0.85,
+            -0.35,
+            -0.15,
+            -0.55,
+            0.0,
+            0.20,
+            0.0,
         ],
         dtype=np.float64,
     )
@@ -782,8 +863,12 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
     tau_analytical = deploy.compute_arm_gravity_ff(q_outstretched, use_mujoco=False)
     tau_mujoco = deploy.compute_arm_gravity_ff(q_outstretched, use_mujoco=True)
     np.testing.assert_allclose(tau_analytical, tau_mujoco, atol=1e-3)
-    assert float(np.max(np.abs(tau_analytical))) > 5.0  # non-trivial shoulder/elbow gravity load
-    assert np.all(np.abs(tau_analytical) <= np.asarray(deploy.PHASE4_ARM_TORQUE_LIMIT_14) + 1e-9)
+    assert (
+        float(np.max(np.abs(tau_analytical))) > 5.0
+    )  # non-trivial shoulder/elbow gravity load
+    assert np.all(
+        np.abs(tau_analytical) <= np.asarray(deploy.PHASE4_ARM_TORQUE_LIMIT_14) + 1e-9
+    )
 
     # Full MuJoCo dynamic settle test at kp=150: tau=0 (>130 mm droop) vs tau_ff (<15 mm droop).
     params = SysIdParams(
@@ -807,7 +892,9 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
         g_torso = d.qfrc_bias.copy()
         for jid, aid in b.non_arm_act_id.items():
             kp_t = max(float(m.actuator_gainprm[aid, 0]), 1.0)
-            d.ctrl[aid] = float(d.qpos[b.joint_qadr[jid]] + g_torso[b.joint_vadr[jid]] / kp_t)
+            d.ctrl[aid] = float(
+                d.qpos[b.joint_qadr[jid]] + g_torso[b.joint_vadr[jid]] / kp_t
+            )
         tcp_l0 = d.site_xpos[b.tcp_site_id["L"]].copy()
         tcp_r0 = d.site_xpos[b.tcp_site_id["R"]].copy()
         for _ in range(750):
@@ -821,7 +908,9 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
                 if use_ff
                 else np.zeros(14, dtype=np.float64)
             )
-            d.ctrl[b.arm_act_id] = np.clip(kp * (q_outstretched - q) - kd * dq + tau_ff, -lim, lim)
+            d.ctrl[b.arm_act_id] = np.clip(
+                kp * (q_outstretched - q) - kd * dq + tau_ff, -lim, lim
+            )
             mujoco.mj_step2(m, d)
         return (
             float(np.linalg.norm(d.site_xpos[b.tcp_site_id["L"]] - tcp_l0)) * 1000.0,
@@ -836,10 +925,14 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
     # Smooth clamped finite-diff dq: active in free air, cleanly zeroed when contact force >= 4 N.
     q_prev = q_outstretched.copy()
     q_next = q_outstretched + 0.08
-    dq_free = deploy.compute_smooth_clamped_dq(q_next, q_prev, dt_s=0.04, ft_l_norm_n=1.0, ft_r_norm_n=1.0)
+    dq_free = deploy.compute_smooth_clamped_dq(
+        q_next, q_prev, dt_s=0.04, ft_l_norm_n=1.0, ft_r_norm_n=1.0
+    )
     np.testing.assert_allclose(dq_free, np.full(14, 2.0), atol=1e-6)
 
-    dq_contact_l = deploy.compute_smooth_clamped_dq(q_next, q_prev, dt_s=0.04, ft_l_norm_n=4.5, ft_r_norm_n=1.0)
+    dq_contact_l = deploy.compute_smooth_clamped_dq(
+        q_next, q_prev, dt_s=0.04, ft_l_norm_n=4.5, ft_r_norm_n=1.0
+    )
     np.testing.assert_allclose(dq_contact_l[:7], np.zeros(7))
     np.testing.assert_allclose(dq_contact_l[7:], np.full(7, 2.0), atol=1e-6)
 
@@ -865,7 +958,9 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
     )
     try:
         cmd16 = np.concatenate([q_next, [0.5, 0.5]]).astype(np.float32)
-        io.publish_cmd(cmd16, prev_cmd_14=q_prev, dt_s=0.04, ft_l_norm_n=0.5, ft_r_norm_n=5.0)
+        io.publish_cmd(
+            cmd16, prev_cmd_14=q_prev, dt_s=0.04, ft_l_norm_n=0.5, ft_r_norm_n=5.0
+        )
         arm_msgs = pubs["/robot/topic/rdap/mc/whole_body/cmd"]
         assert len(arm_msgs) == 1
         sent_tau = np.array([j.tau for j in arm_msgs[0].cmds], dtype=np.float64)
@@ -887,19 +982,18 @@ def test_gravity_ff_reduces_droop_plus_vel_ff_and_joint_clamps(
 
 
 # ---------------------------------------------------------------------------
-# 9. Clean lazy imports in .venv-sim across all 6 touched real2sim/ modules + flexcomp F/T
+# 9. Clean lazy imports in .venv-sim across ALL 17 real2sim/ modules + flexcomp F/T
 # ---------------------------------------------------------------------------
-def test_all_six_real2sim_modules_import_cleanly_and_use_flexcomp_ft() -> None:
-    modules = (
-        "feibian.tank_deflash.real2sim.station_deploy_6214",
-        "feibian.tank_deflash.real2sim.mcap_loader",
-        "feibian.tank_deflash.real2sim.eval_policy_closed_loop",
-        "feibian.tank_deflash.real2sim.run_compliant_contact_calib",
-        "feibian.tank_deflash.real2sim.run_contact_and_visual_check",
-        "feibian.tank_deflash.real2sim.run_visual_closure",
+def test_all_seventeen_real2sim_modules_import_cleanly_and_use_flexcomp_ft() -> None:
+    real2sim_dir = REPO_ROOT / "feibian" / "tank_deflash" / "real2sim"
+    mod_names = sorted(
+        f"feibian.tank_deflash.real2sim.{p.stem}"
+        for p in real2sim_dir.glob("*.py")
+        if p.name != "__init__.py"
     )
+    assert len(mod_names) == 17, f"Expected 17 real2sim modules, found {len(mod_names)}"
     loaded = {}
-    for mod_name in modules:
+    for mod_name in mod_names:
         loaded[mod_name] = importlib.import_module(mod_name)
         assert loaded[mod_name] is not None
 
@@ -921,3 +1015,262 @@ def test_all_six_real2sim_modules_import_cleanly_and_use_flexcomp_ft() -> None:
         assert np.all(np.isfinite(st))
         assert ft_max < 2.0
         assert wrist_tau >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# 10. Batch 1 P0 regressions: TaskConfig 77cm, station crops, deploy safety, rigid XML
+# ---------------------------------------------------------------------------
+def test_batch1_p0_regressions_task_config_crops_and_rigid_xml(tmp_path: Path) -> None:
+    from feibian.tank_deflash.real2sim.run_sysid import (
+        build_mass_compensated_rigid_tank_xml,
+    )
+    from feibian.tank_deflash.tank_deflash_task import TaskConfig
+
+    # 1. TaskConfig("lpg300_77cm_front") resolves 77cm scene & enables momentum-conserving adhesion.
+    cfg77 = TaskConfig(gripper_mode="lpg300_77cm_front")
+    assert cfg77.scene_xml.endswith("scene_77cm_front/tank_deflash_77cm_front.xml")
+    assert cfg77.table_friction_range == (0.11, 0.18)
+    assert cfg77.adhesion_momentum_conserving is True
+
+    # 2. Single calib dir & station-isolated crop fracs + real_sensor_env_on_tool canonical frame.
+    assert not (
+        REPO_ROOT / "feibian" / "tank_deflash" / "batch_datagen" / "calib"
+    ).exists()
+    vla77 = load_vla_contract_config(station=StationKind.FRONT_77CM)
+    vla95 = load_vla_contract_config(station=StationKind.FRONT_95CM)
+    assert (
+        vla77.stereo_top_crop_frac,
+        vla77.stereo_bottom_crop_frac,
+        vla77.stereo_side_crop_frac,
+    ) == (
+        0.28,
+        0.0,
+        0.298,
+    )
+    assert (
+        vla95.stereo_top_crop_frac,
+        vla95.stereo_bottom_crop_frac,
+        vla95.stereo_side_crop_frac,
+    ) == (
+        0.15,
+        0.10,
+        0.0,
+    )
+    assert vla77.ft_canonical_frame == "real_sensor_env_on_tool"
+    assert vla95.ft_canonical_frame == "real_sensor_env_on_tool"
+
+    # 3. 0980 StereoLeftStationUndistorter preserves 5:3 landscape aspect with bottom_crop_frac=0.10.
+    und0980 = deploy.StereoLeftStationUndistorter(
+        STEREO_0980_JSON, top_crop_frac=0.15, bottom_crop_frac=0.10, side_crop_frac=0.0
+    )
+    raw0980 = np.zeros((1536, 1920, 3), dtype=np.uint8)
+    cropped = und0980.process(raw0980)
+    assert cropped.shape == (1152, 1920, 3)
+
+    # 4. build_mass_compensated_rigid_tank_xml compiles 95cm_front & 77cm_front with 9.1 kg tank.
+    for rel in (
+        "feibian/tank_deflash/assets/scene_95cm_front/tank_deflash_95cm_front.xml",
+        "feibian/tank_deflash/assets/scene_77cm_front/tank_deflash_77cm_front.xml",
+    ):
+        src = REPO_ROOT / rel
+        dst = tmp_path / f"rigid_{src.name}"
+        build_mass_compensated_rigid_tank_xml(src, dst)
+        m = mujoco.MjModel.from_xml_path(str(dst))
+        assert abs(float(m.body("tank").mass[0]) - 9.1) < 1e-3
+
+
+def test_batch1_deploy_shoulder_elbow_limits_and_async_estop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Shoulder/elbow torque limits + distinct E_ESTOP_HEARTBEAT_STALE vs E_PHYSICAL_ESTOP.
+    guard = deploy.HardwareSafetyGuard(deploy.StationSafetyConfig())
+    st = np.zeros(56, dtype=np.float32)
+    act = np.zeros(16, dtype=np.float32)
+    prev = np.zeros(16, dtype=np.float32)
+
+    st_sh = st.copy()
+    st_sh[28] = 55.0
+    res_sh = guard.check_and_filter(
+        state_56=st_sh, raw_action_16=act, prev_cmd_16=prev, dt_s=0.04
+    )
+    assert not res_sh.safe and "SHOULDER" in res_sh.reason
+
+    guard.reset()
+    st_el = st.copy()
+    st_el[30] = 48.0
+    res_el = guard.check_and_filter(
+        state_56=st_el, raw_action_16=act, prev_cmd_16=prev, dt_s=0.04
+    )
+    assert not res_el.safe and "ELBOW" in res_el.reason
+
+    guard.reset()
+    res_stale = guard.check_and_filter(
+        state_56=st,
+        raw_action_16=act,
+        prev_cmd_16=prev,
+        dt_s=0.04,
+        physical_estop=True,
+        estop_heartbeat_ok=False,
+    )
+    assert not res_stale.safe and res_stale.reason == "E_ESTOP_HEARTBEAT_STALE"
+
+    # 2. Unified 2.1-batch-datagen (28D) handshake accepted, mismatched combos rejected.
+    hs21 = _valid_handshake(
+        contract_version="2.1-batch-datagen",
+        state_dim=28,
+        cameras=["cam_high", "wrist_left", "wrist_right"],
+    )
+    deploy.validate_server_handshake(hs21, expected_control_hz=25)
+    with pytest.raises(deploy.HandshakeMismatchError):
+        deploy.validate_server_handshake(
+            _valid_handshake(contract_version="2.1-batch-datagen", state_dim=56),
+            expected_control_hz=25,
+        )
+
+    # 3. Non-blocking async RPC catches physical E-stop during a 1.0 s hanging server in < 200 ms.
+    import threading
+
+    stop_evt = threading.Event()
+    t0 = time.monotonic()
+
+    class _HangingClient:
+        def __init__(self, url: str, timeout_s: float = 2.0) -> None:
+            _ = url, timeout_s
+
+        def connect(
+            self,
+            *,
+            validate_6214: bool = True,
+            expected_hz: int = 25,
+            expected_contract_version: str | None = None,
+        ) -> dict[str, Any]:
+            _ = validate_6214, expected_contract_version
+            return _valid_handshake(control_hz=expected_hz)
+
+        def reset(self, episode_id: str, task_prompt: str = "") -> dict[str, Any]:
+            _ = episode_id, task_prompt
+            return {"ok": True}
+
+        def infer(self, **kwargs: Any) -> tuple[np.ndarray, float, dict[str, Any]]:
+            _ = kwargs
+            stop_evt.wait(timeout=1.0)
+            return np.zeros((5, 16), dtype=np.float32), 1000.0, {"ok": True}
+
+        def close(self, *, send_stop: bool = True) -> None:
+            _ = send_stop
+            stop_evt.set()
+
+    class _EstopDuringHangIO(deploy.MockStationIO):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.hold_calls = 0
+
+        def check_health(self, now: float | None = None) -> dict[str, Any]:
+            h = super().check_health(now=now)
+            if (time.monotonic() - t0) >= 0.035:
+                h["estop_active"] = True
+            return h
+
+        def hold_current_pose(self) -> None:
+            self.hold_calls += 1
+            super().hold_current_pose()
+
+    io_ref: list[_EstopDuringHangIO] = []
+
+    def _make_io(*args: Any, **kwargs: Any) -> _EstopDuringHangIO:
+        inst = _EstopDuringHangIO(*args, **kwargs)
+        io_ref.append(inst)
+        return inst
+
+    monkeypatch.setattr(deploy, "MsgPackPolicyClient", _HangingClient)
+    monkeypatch.setattr(deploy, "MockStationIO", _make_io)
+    t_start = time.monotonic()
+    rec = deploy.run_station_episode(
+        server_url="ws://fake",
+        mode="shadow",
+        out_dir=tmp_path,
+        episode_id="ep_async_hang_estop",
+        max_steps=20,
+        replan_interval=5,
+        mock_ros=True,
+    )
+    elapsed_s = time.monotonic() - t_start
+    assert rec["soft_stopped"] is True
+    assert rec["safety_trips"][0]["reason"] == "E_PHYSICAL_ESTOP"
+    assert elapsed_s < 0.4, f"Blocking RPC delayed E-stop reaction: {elapsed_s:.3f}s"
+    assert io_ref[0].hold_calls == 1
+
+
+def test_batch1_orchestrator_custom_gate_and_branch_merge() -> None:
+    from feibian.tank_deflash.batch_datagen.orchestrator import (
+        _compute_safety_envelope_ok,
+        _merge_branch_rollout,
+    )
+
+    # Custom gate spec (85 N) respected by _compute_safety_envelope_ok.
+    fake_tape = types.SimpleNamespace(
+        sim_time=np.array([0.02, 0.04], dtype=np.float64),
+        ft_ext_L=np.zeros((2, 6), dtype=np.float32),
+        ft_ext_R=np.zeros((2, 6), dtype=np.float32),
+        tau_arm=np.zeros((2, 14), dtype=np.float32),
+        spec_json="",
+        spec=types.SimpleNamespace(skill="peel_long_fixed"),
+    )
+    metrics = {
+        "peak_ext_force_max": 80.0,
+        "peak_brace_force_n": 30.0,
+        "peak_tank_tilt_deg": 0.5,
+    }
+    assert (
+        _compute_safety_envelope_ok(
+            fake_tape, metrics, QualityGateSpec(max_single_arm_ext_force_n=75.0)
+        )
+        is False
+    )
+    assert (
+        _compute_safety_envelope_ok(
+            fake_tape, metrics, QualityGateSpec(max_single_arm_ext_force_n=85.0)
+        )
+        is True
+    )
+    assert (
+        _compute_safety_envelope_ok(
+            fake_tape,
+            {**metrics, "peak_ext_force_max": 30.0, "camera_flash_peak_n": 4.5},
+            QualityGateSpec(max_camera_flash_peak_n=3.0),
+        )
+        is False
+    )
+
+    # _merge_branch_rollout prefers base_result init_qpos/qvel/eq_active.
+    base_res = types.SimpleNamespace(
+        success=True,
+        steps=[{"s": 0}],
+        metrics={"k": 1},
+        init_qpos=np.array([1.0]),
+        init_qvel=np.array([2.0]),
+        init_eq_active=np.array([1]),
+        init_snapshot=None,
+        init_state_pre0=None,
+        failure_reason="",
+        branch_snapshot=None,
+    )
+    branch_res = types.SimpleNamespace(
+        success=True,
+        steps=[{"s": 1}],
+        metrics={"k": 2},
+        init_qpos=np.array([9.0]),
+        init_qvel=np.array([8.0]),
+        init_eq_active=np.array([0]),
+        init_snapshot=None,
+        init_state_pre0=None,
+        failure_reason="",
+        branch_snapshot=None,
+    )
+    branch_spec = types.SimpleNamespace(
+        episode_id=101, parent_episode_id=100, branch_index=1
+    )
+    merged = _merge_branch_rollout(base_res, branch_res, branch_spec)
+    np.testing.assert_array_equal(merged["init_qpos"], np.array([1.0]))
+    np.testing.assert_array_equal(merged["init_qvel"], np.array([2.0]))
+    np.testing.assert_array_equal(merged["init_eq_active"], np.array([1]))

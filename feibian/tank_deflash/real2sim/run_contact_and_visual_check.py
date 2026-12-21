@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import json
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -34,42 +33,14 @@ from feibian.tank_deflash.real2sim.replay_align import (
     DEFAULT_MCAP_DIR,
     DEFAULT_OUT_DIR,
 )
+from feibian.tank_deflash.real2sim.run_sysid import (
+    build_mass_compensated_rigid_tank_xml,
+)
 
 
 def build_rigid_tank_scene_xml(src_xml: Path, dst_xml: Path) -> Path:
-    """Create a fast rigid-tank scene XML (drops flexcomp/seam connect for 50x faster contact SysID)."""
-    tree = ET.parse(src_xml)
-    root = tree.getroot()
-    # Fix include path to absolute or relative to dst_xml (put dst_xml in same dir or rewrite meshdir/include)
-    # Easiest: write temp XML right in src_xml.parent or use MjSpec! Actually we can keep src_xml clean by writing in scratch & adjusting file paths,
-    # OR simply delete flex/equality in MjSpec! Let's check: ET rewrite with absolute asset paths is 10 lines and leaves assets dir untouched.
-    src_dir = src_xml.parent.resolve()
-    for inc in root.findall(".//include"):
-        f = inc.attrib.get("file", "")
-        if f and not Path(f).is_absolute():
-            inc.attrib["file"] = str((src_dir / f).resolve())
-    for comp in root.findall(".//compiler"):
-        for attr in ("meshdir", "texturedir"):
-            if attr in comp.attrib and not Path(comp.attrib[attr]).is_absolute():
-                comp.attrib[attr] = str((src_dir / comp.attrib[attr]).resolve())
-    for mesh in root.findall(".//asset/mesh"):
-        f = mesh.attrib.get("file", "")
-        if f and not Path(f).is_absolute():
-            mesh.attrib["file"] = str((src_dir / f).resolve())
-    for tex in root.findall(".//asset/texture"):
-        f = tex.attrib.get("file", "")
-        if f and not Path(f).is_absolute():
-            tex.attrib["file"] = str((src_dir / f).resolve())
-    # Remove flexcomp and equality (seam connects) for fast rigid-tank contact benchmark
-    wb = root.find("worldbody")
-    if wb is not None:
-        for fc in list(wb.findall("flexcomp")):
-            wb.remove(fc)
-    for eq in list(root.findall("equality")):
-        root.remove(eq)
-    dst_xml.parent.mkdir(parents=True, exist_ok=True)
-    tree.write(dst_xml, encoding="utf-8")
-    return dst_xml
+    """Create a fast rigid-tank scene XML preserving gross 9.100 kg tank + flexcomp mass."""
+    return build_mass_compensated_rigid_tank_xml(src_xml, dst_xml)
 
 
 def replay_with_tank_contact(
@@ -133,7 +104,9 @@ def replay_with_tank_contact(
                 while gc_idx[side] < len(gct) and gct[gc_idx[side]] <= t_sim:
                     grip_target[side] = float(ep.grip_cmd_pos[side][gc_idx[side]])
                     gc_idx[side] += 1
-                qf = map_real_grip_to_finger_q(grip_target[side], b.finger_open, b.finger_closed)
+                qf = map_real_grip_to_finger_q(
+                    grip_target[side], b.finger_open, b.finger_closed
+                )
                 data.ctrl[b.finger_act[side][0]] = qf
                 data.ctrl[b.finger_act[side][1]] = qf
 
@@ -146,7 +119,9 @@ def replay_with_tank_contact(
                 + ep.cmd_tau[cmd_idx]
                 + tau_bias_14
             )
-            data.ctrl[arm_act] = np.clip(tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT)
+            data.ctrl[arm_act] = np.clip(
+                tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT
+            )
             mujoco.mj_step2(model, data)
             t_sim += dt
 
@@ -175,7 +150,11 @@ def replay_with_tank_contact(
     ft_out = {}
     for side in ("L", "R"):
         rn, sn = real_ft_net[side], sim_ft_net[side]
-        r_corr = float(np.corrcoef(rn, sn)[0, 1]) if np.std(rn) > 1e-6 and np.std(sn) > 1e-6 else 0.0
+        r_corr = (
+            float(np.corrcoef(rn, sn)[0, 1])
+            if np.std(rn) > 1e-6 and np.std(sn) > 1e-6
+            else 0.0
+        )
         r_pk, s_pk = float(np.max(rn)), float(np.max(sn))
         r_p95, s_p95 = float(np.percentile(rn, 95)), float(np.percentile(sn, 95))
         ft_out[side] = {
@@ -210,9 +189,13 @@ def replay_with_tank_contact(
 
 def main() -> None:
     calib = json.loads(
-        (Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json").read_text(encoding="utf-8")
+        (
+            Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
+        ).read_text(encoding="utf-8")
     )
-    rigid_xml = build_rigid_tank_scene_xml(DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / "rigid_tank_scene.xml")
+    rigid_xml = build_mass_compensated_rigid_tank_xml(
+        DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / "rigid_tank_scene.xml"
+    )
     print(f"Built fast rigid-tank XML: {rigid_xml}")
 
     mcaps = sorted(DEFAULT_MCAP_DIR.glob("*.mcap"))
@@ -248,8 +231,12 @@ def main() -> None:
         sweep_res.append({k: v for k, v in r.items() if k != "series"})
 
     # Pick best base_x by max mean F/T correlation + realistic contact force
-    best_bx = max(sweep_res, key=lambda x: x["ft"]["L"]["corr_r"] + x["ft"]["R"]["corr_r"])["base_x"]
-    print(f"\nSelected best base_x = {best_bx:+.2f} m; evaluating BLIND on ep001 & ep002...")
+    best_bx = max(
+        sweep_res, key=lambda x: x["ft"]["L"]["corr_r"] + x["ft"]["R"]["corr_r"]
+    )["base_x"]
+    print(
+        f"\nSelected best base_x = {best_bx:+.2f} m; evaluating BLIND on ep001 & ep002..."
+    )
 
     p_best = SysIdParams(
         controller_mode="mit_phase4",
@@ -281,27 +268,82 @@ def main() -> None:
     s = r1["series"]
     fig, axes = plt.subplots(3, 1, figsize=(13, 9.5), dpi=130, sharex=True)
     # Panel 1: Joint tracking (L_shoulder_pitch, L_elbow_roll, R_elbow_roll)
-    axes[0].plot(s["t"], s["q_real"][:, 0], color="#1f77b4", lw=1.6, label="Real L_sh_pit")
-    axes[0].plot(s["t"], s["q_sim"][:, 0], color="#1f77b4", lw=1.3, ls="--", label="Sim  L_sh_pit")
-    axes[0].plot(s["t"], s["q_real"][:, 3], color="#d62728", lw=1.6, label="Real L_elb_rol")
-    axes[0].plot(s["t"], s["q_sim"][:, 3], color="#d62728", lw=1.3, ls="--", label="Sim  L_elb_rol")
-    axes[0].plot(s["t"], s["q_real"][:, 10], color="#2ca02c", lw=1.6, label="Real R_elb_rol")
-    axes[0].plot(s["t"], s["q_sim"][:, 10], color="#2ca02c", lw=1.3, ls="--", label="Sim  R_elb_rol")
+    axes[0].plot(
+        s["t"], s["q_real"][:, 0], color="#1f77b4", lw=1.6, label="Real L_sh_pit"
+    )
+    axes[0].plot(
+        s["t"],
+        s["q_sim"][:, 0],
+        color="#1f77b4",
+        lw=1.3,
+        ls="--",
+        label="Sim  L_sh_pit",
+    )
+    axes[0].plot(
+        s["t"], s["q_real"][:, 3], color="#d62728", lw=1.6, label="Real L_elb_rol"
+    )
+    axes[0].plot(
+        s["t"],
+        s["q_sim"][:, 3],
+        color="#d62728",
+        lw=1.3,
+        ls="--",
+        label="Sim  L_elb_rol",
+    )
+    axes[0].plot(
+        s["t"], s["q_real"][:, 10], color="#2ca02c", lw=1.6, label="Real R_elb_rol"
+    )
+    axes[0].plot(
+        s["t"],
+        s["q_sim"][:, 10],
+        color="#2ca02c",
+        lw=1.3,
+        ls="--",
+        label="Sim  R_elb_rol",
+    )
     axes[0].set_ylabel("Joint Angle (rad)")
-    axes[0].set_title(f"Stage-1 Real2Sim Blind Validation (ep001, base_x={best_bx:+.2f}m): Free-Space |q_sim-q_real| p50={r1['strict_free_q_p50_rad']:.4f}, p95={r1['strict_free_q_p95_rad']:.4f} rad")
+    axes[0].set_title(
+        f"Stage-1 Real2Sim Blind Validation (ep001, base_x={best_bx:+.2f}m): Free-Space |q_sim-q_real| p50={r1['strict_free_q_p50_rad']:.4f}, p95={r1['strict_free_q_p95_rad']:.4f} rad"
+    )
     axes[0].legend(ncol=3, fontsize=8)
     axes[0].grid(alpha=0.3)
 
     # Panel 2: Left hand F/T real vs sim
-    axes[1].plot(s["t"], s["real_ft_L"], color="#d62728", lw=1.5, label=f"Real Left |dF_ft| (peak={r1['ft']['L']['real_peak_n']}N)")
-    axes[1].plot(s["t"], s["sim_ft_L"], color="#ff7f0e", lw=1.3, alpha=0.85, label=f"Sim Left |dF_ft| (peak={r1['ft']['L']['sim_peak_n']}N, r={r1['ft']['L']['corr_r']:+.2f})")
+    axes[1].plot(
+        s["t"],
+        s["real_ft_L"],
+        color="#d62728",
+        lw=1.5,
+        label=f"Real Left |dF_ft| (peak={r1['ft']['L']['real_peak_n']}N)",
+    )
+    axes[1].plot(
+        s["t"],
+        s["sim_ft_L"],
+        color="#ff7f0e",
+        lw=1.3,
+        alpha=0.85,
+        label=f"Sim Left |dF_ft| (peak={r1['ft']['L']['sim_peak_n']}N, r={r1['ft']['L']['corr_r']:+.2f})",
+    )
     axes[1].set_ylabel("Left F/T Net (N)")
     axes[1].legend(fontsize=8)
     axes[1].grid(alpha=0.3)
 
     # Panel 3: Right hand F/T real vs sim
-    axes[2].plot(s["t"], s["real_ft_R"], color="#1f77b4", lw=1.5, label=f"Real Right |dF_ft| (peak={r1['ft']['R']['real_peak_n']}N)")
-    axes[2].plot(s["t"], s["sim_ft_R"], color="#17becf", lw=1.3, alpha=0.85, label=f"Sim Right |dF_ft| (peak={r1['ft']['R']['sim_peak_n']}N, r={r1['ft']['R']['corr_r']:+.2f})")
+    axes[2].plot(
+        s["t"],
+        s["real_ft_R"],
+        color="#1f77b4",
+        lw=1.5,
+        label=f"Real Right |dF_ft| (peak={r1['ft']['R']['real_peak_n']}N)",
+    )
+    axes[2].plot(
+        s["t"],
+        s["sim_ft_R"],
+        color="#17becf",
+        lw=1.3,
+        alpha=0.85,
+        label=f"Sim Right |dF_ft| (peak={r1['ft']['R']['sim_peak_n']}N, r={r1['ft']['R']['corr_r']:+.2f})",
+    )
     axes[2].set_xlabel("Episode Time (s)")
     axes[2].set_ylabel("Right F/T Net (N)")
     axes[2].legend(fontsize=8)
@@ -319,12 +361,14 @@ def main() -> None:
         "blind_ep002": {k: v for k, v in r2.items() if k != "series"},
         "plot_path": str(plot_path),
     }
-    (DEFAULT_OUT_DIR / "stage1_contact_results.json").write_text(json.dumps(out_data, indent=2), encoding="utf-8")
+    (DEFAULT_OUT_DIR / "stage1_contact_results.json").write_text(
+        json.dumps(out_data, indent=2), encoding="utf-8"
+    )
     calib["best_base_x_m"] = best_bx
     calib["wrist_cam_d405_fovy_deg"] = 58.0
-    (Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json").write_text(
-        json.dumps(calib, indent=2), encoding="utf-8"
-    )
+    (
+        Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
+    ).write_text(json.dumps(calib, indent=2), encoding="utf-8")
     print(f"Saved blind validation plot to {plot_path}")
 
 

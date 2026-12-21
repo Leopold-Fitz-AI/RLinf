@@ -64,6 +64,21 @@ from .tape import build_tape_from_rollout, evaluate_quality_gate
 _WORKER_ENV: CalibratedDeflashEnv | None = None
 _WORKER_IK: GuardedDiffIK | None = None
 _WORKER_EX: SkillExecutor | None = None
+_WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
+_CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.FUNNEL_SOUTH_DROP,
+    SkillKind.FUNNEL_WEST_ALIGN,
+    SkillKind.ALIGN_SOUTH_FIXED,
+)
+
+
+def _max_camera_flash_peak(raw: Any) -> tuple[float, str]:
+    if isinstance(raw, dict):
+        if not raw:
+            return 0.0, "-"
+        best_k, best_v = max(raw.items(), key=lambda kv: float(kv[1]))
+        return float(best_v), str(best_k)
+    return float(raw or 0.0), "-"
 
 
 def _init_worker(station_val: str, control_val: str) -> None:
@@ -81,113 +96,183 @@ def _find_first_violation(
     step_idx: int,
     phase: SkillPhase,
     tel: dict[str, Any],
+    gate: QualityGateSpec | None = None,
 ) -> dict[str, Any] | None:
     """Inspect live ``env.data.contact`` and telemetry for the first violation."""
+    g = gate if gate is not None else QualityGateSpec()
     m, d, t = env.model, env.data, env.task
-    metal_ids = t.metal_hand_geom_ids
-    nh_ids = t.robot_non_hand_geom_ids
-    tank_ids = t.tank_geom_ids
+    metal_ids = getattr(t, "metal_hand_geom_ids", None) or ()
+    nh_ids = getattr(t, "robot_non_hand_geom_ids", None) or ()
+    tank_ids = getattr(t, "tank_geom_ids", None) or ()
     table_ids = getattr(t, "table_geom_ids", None) or ()
-    robot_ids = t.robot_all_geom_ids
+    conveyor_ids = getattr(t, "conveyor_geom_ids", None) or ()
+    plc_ids = getattr(env, "_plc_chute_geom_ids", None) or ()
+    robot_ids = getattr(t, "robot_all_geom_ids", None) or ()
 
-    for k in range(d.ncon):
+    ft_l = np.asarray(tel["ft_ext_L_6"], dtype=np.float64).reshape(6)
+    ft_r = np.asarray(tel["ft_ext_R_6"], dtype=np.float64).reshape(6)
+    f_max = max(float(np.linalg.norm(ft_l[:3])), float(np.linalg.norm(ft_r[:3])))
+    ext_mom_max = max(
+        float(np.linalg.norm(ft_l[3:6])), float(np.linalg.norm(ft_r[3:6]))
+    )
+    tilt = float(env.get_tank_pose_se2()[3])
+    phase_name = SkillPhase(int(phase)).name
+    time_s = round(float(tel["sim_time"]), 3)
+
+    def _make_viol(
+        kind: str,
+        geom1: str,
+        geom2: str,
+        dist_mm: float,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "kind": kind,
+            "step": step_idx,
+            "time_s": time_s,
+            "phase": phase_name,
+            "geom1": geom1,
+            "geom2": geom2,
+            "dist_mm": round(dist_mm, 2),
+            "force_n": round(f_max, 1),
+            "tilt_deg": round(tilt, 2),
+        }
+        rec.update(extra)
+        return rec
+
+    def _contact_channel_tripped(attr_name: str, cap: int) -> bool:
+        cnt = int(getattr(env, attr_name, 0))
+        return cap == 0 or cnt > cap
+
+    for k in range(int(d.ncon)):
         c = d.contact[k]
         g1, g2 = int(c.geom1), int(c.geom2)
         if g1 < 0 or g2 < 0 or c.dist > 0.0005:
             continue
+        flex = getattr(c, "flex", (-1, -1))
+        is_flex = int(flex[0]) >= 0 or int(flex[1]) >= 0
         n1 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g1) or f"g{g1}"
         n2 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g2) or f"g{g2}"
-        # Table contact
-        if (g1 in table_ids and g2 in robot_ids) or (g2 in table_ids and g1 in robot_ids):
-            return {
-                "kind": "table",
-                "step": step_idx,
-                "time_s": round(float(tel["sim_time"]), 3),
-                "phase": SkillPhase(int(phase)).name,
-                "geom1": n1,
-                "geom2": n2,
-                "dist_mm": round(float(c.dist) * 1000.0, 2),
-                "force_n": round(
-                    max(
-                        float(np.linalg.norm(tel["ft_ext_L_6"][:3])),
-                        float(np.linalg.norm(tel["ft_ext_R_6"][:3])),
-                    ),
-                    1,
-                ),
-                "tilt_deg": round(float(env.get_tank_pose_se2()[3]), 2),
-            }
-        # Metal tank contact
-        if (g1 in metal_ids and g2 in tank_ids) or (g2 in metal_ids and g1 in tank_ids):
-            return {
-                "kind": "metal",
-                "step": step_idx,
-                "time_s": round(float(tel["sim_time"]), 3),
-                "phase": SkillPhase(int(phase)).name,
-                "geom1": n1,
-                "geom2": n2,
-                "dist_mm": round(float(c.dist) * 1000.0, 2),
-                "force_n": round(
-                    max(
-                        float(np.linalg.norm(tel["ft_ext_L_6"][:3])),
-                        float(np.linalg.norm(tel["ft_ext_R_6"][:3])),
-                    ),
-                    1,
-                ),
-                "tilt_deg": round(float(env.get_tank_pose_se2()[3]), 2),
-            }
-        # Non-hand tank contact
-        if (g1 in nh_ids and g2 in tank_ids) or (g2 in nh_ids and g1 in tank_ids):
-            return {
-                "kind": "non_hand",
-                "step": step_idx,
-                "time_s": round(float(tel["sim_time"]), 3),
-                "phase": SkillPhase(int(phase)).name,
-                "geom1": n1,
-                "geom2": n2,
-                "dist_mm": round(float(c.dist) * 1000.0, 2),
-                "force_n": round(
-                    max(
-                        float(np.linalg.norm(tel["ft_ext_L_6"][:3])),
-                        float(np.linalg.norm(tel["ft_ext_R_6"][:3])),
-                    ),
-                    1,
-                ),
-                "tilt_deg": round(float(env.get_tank_pose_se2()[3]), 2),
-            }
+        dist_mm = float(c.dist) * 1000.0
+        # 1. Table contact
+        if (
+            (g1 in table_ids and g2 in robot_ids)
+            or (g2 in table_ids and g1 in robot_ids)
+        ) and _contact_channel_tripped(
+            "_robot_table_contacts", g.max_robot_table_contacts
+        ):
+            return _make_viol("table", n1, n2, dist_mm)
+        # 2. Conveyor contact
+        if (
+            (g1 in conveyor_ids and g2 in robot_ids)
+            or (g2 in conveyor_ids and g1 in robot_ids)
+        ) and _contact_channel_tripped(
+            "_robot_conveyor_contacts", g.max_robot_conveyor_contacts
+        ):
+            return _make_viol("conveyor", n1, n2, dist_mm)
+        # 3. PLC / chute contact
+        if (
+            (g1 in plc_ids and g2 in robot_ids) or (g2 in plc_ids and g1 in robot_ids)
+        ) and _contact_channel_tripped("_robot_plc_contacts", g.max_robot_plc_contacts):
+            return _make_viol("plc", n1, n2, dist_mm)
+        # 4. Robot self contact
+        if (
+            not is_flex
+            and g1 in robot_ids
+            and g2 in robot_ids
+            and _contact_channel_tripped(
+                "_robot_self_contacts", g.max_robot_self_contacts
+            )
+        ):
+            return _make_viol("self", n1, n2, dist_mm)
+        # 5. Metal hand tank contact
+        if (
+            (g1 in metal_ids and g2 in tank_ids) or (g2 in metal_ids and g1 in tank_ids)
+        ) and _contact_channel_tripped(
+            "_metal_tank_contacts", g.max_metal_tank_contacts
+        ):
+            return _make_viol("metal", n1, n2, dist_mm)
+        # 6. Non-hand tank contact
+        if (
+            (g1 in nh_ids and g2 in tank_ids) or (g2 in nh_ids and g1 in tank_ids)
+        ) and _contact_channel_tripped(
+            "_non_hand_tank_contacts", g.max_non_hand_tank_contacts
+        ):
+            return _make_viol("non_hand", n1, n2, dist_mm)
 
-    f_max = max(
-        float(np.linalg.norm(tel["ft_ext_L_6"][:3])),
-        float(np.linalg.norm(tel["ft_ext_R_6"][:3])),
+    # Substep-counter fallback for all 6 contact channels when contact occurred mid-substep
+    for kind, attr_name, cap in (
+        ("table", "_robot_table_contacts", g.max_robot_table_contacts),
+        ("conveyor", "_robot_conveyor_contacts", g.max_robot_conveyor_contacts),
+        ("plc", "_robot_plc_contacts", g.max_robot_plc_contacts),
+        ("self", "_robot_self_contacts", g.max_robot_self_contacts),
+        ("metal", "_metal_tank_contacts", g.max_metal_tank_contacts),
+        ("non_hand", "_non_hand_tank_contacts", g.max_non_hand_tank_contacts),
+    ):
+        cnt = int(getattr(env, attr_name, 0))
+        if cnt > cap:
+            return _make_viol(kind, "-", "-", 0.0, count=cnt)
+
+    if f_max > g.max_single_arm_ext_force_n:
+        return _make_viol("force", "-", "-", 0.0)
+
+    tfn = getattr(t, "_filtered_tank_fn", None) or {}
+    brace_f = max(
+        float(tfn.get("L", 0.0)),
+        float(tfn.get("R", 0.0)),
+        float(getattr(env, "_peak_brace_force", 0.0)),
+        float(tel.get("brace_force_n", tel.get("peak_brace_force", 0.0))),
     )
-    if f_max > 75.0:
-        return {
-            "kind": "force",
-            "step": step_idx,
-            "time_s": round(float(tel["sim_time"]), 3),
-            "phase": SkillPhase(int(phase)).name,
-            "geom1": "-",
-            "geom2": "-",
-            "dist_mm": 0.0,
-            "force_n": round(f_max, 1),
-            "tilt_deg": round(float(env.get_tank_pose_se2()[3]), 2),
-        }
-    tilt = float(env.get_tank_pose_se2()[3])
-    if tilt > 3.0:
-        return {
-            "kind": "tilt",
-            "step": step_idx,
-            "time_s": round(float(tel["sim_time"]), 3),
-            "phase": SkillPhase(int(phase)).name,
-            "geom1": "-",
-            "geom2": "-",
-            "dist_mm": 0.0,
-            "force_n": round(f_max, 1),
-            "tilt_deg": round(tilt, 2),
-        }
+    if brace_f > g.max_brace_force_n:
+        return _make_viol("brace_force", "-", "-", 0.0, brace_force_n=round(brace_f, 1))
+
+    wrist_tau = max(
+        float(getattr(env, "_peak_wrist_j4_j6_torque_nm", 0.0)),
+        float(getattr(env, "_peak_wrist_torque_nm", 0.0)),
+    )
+    tau_arm = tel.get("tau_arm_14")
+    if tau_arm is not None:
+        tau_arr = np.asarray(tau_arm, dtype=np.float64).reshape(-1)
+        if len(tau_arr) >= 14 and np.all(np.isfinite(tau_arr)):
+            wrist_tau = max(
+                wrist_tau, float(np.max(np.abs(tau_arr[list(_WRIST_J4_J6_INDICES)])))
+            )
+    if wrist_tau > g.max_wrist_torque_nm:
+        return _make_viol(
+            "wrist_torque", "-", "-", 0.0, wrist_torque_nm=round(wrist_tau, 2)
+        )
+
+    if ext_mom_max > g.max_wrist_ext_moment_nm:
+        return _make_viol(
+            "wrist_ext_moment", "-", "-", 0.0, wrist_ext_moment_nm=round(ext_mom_max, 2)
+        )
+
+    cur_spec = getattr(env, "_current_spec", None)
+    cam_exempt = (
+        cur_spec is not None
+        and getattr(cur_spec, "skill", None) in _CAM_FLASH_EXEMPT_SKILLS
+    )
+    raw_cam_flash = tel.get("camera_flash_peak_n")
+    if raw_cam_flash is None:
+        raw_cam_flash = getattr(getattr(t, "metrics", None), "camera_flash_peak_n", 0.0)
+    cam_flash_peak_n, cam_flash_geom = _max_camera_flash_peak(raw_cam_flash)
+    if not cam_exempt and cam_flash_peak_n > g.max_camera_flash_peak_n:
+        return _make_viol(
+            "camera_flash",
+            cam_flash_geom,
+            "flash",
+            0.0,
+            camera_flash_peak_n=round(cam_flash_peak_n, 2),
+        )
+
+    if tilt > g.max_tank_tilt_deg:
+        return _make_viol("tilt", "-", "-", 0.0)
     return None
 
 
-def _run_one_autopsy(spec_dict: dict[str, Any], gate_dict: dict[str, Any]) -> dict[str, Any]:
+def _run_one_autopsy(
+    spec_dict: dict[str, Any], gate_dict: dict[str, Any]
+) -> dict[str, Any]:
     assert _WORKER_ENV is not None and _WORKER_EX is not None
     env = _WORKER_ENV
     ex = _WORKER_EX
@@ -208,7 +293,7 @@ def _run_one_autopsy(spec_dict: dict[str, Any], gate_dict: dict[str, Any]) -> di
                 phase_val = SkillPhase(int(raw_phase))
             except (TypeError, ValueError):
                 phase_val = SkillPhase.IDLE
-            v = _find_first_violation(env, step_counter[0], phase_val, tel)
+            v = _find_first_violation(env, step_counter[0], phase_val, tel, gate=gate)
             if v is not None:
                 first_viol = v
         return tel
@@ -225,7 +310,11 @@ def _run_one_autopsy(spec_dict: dict[str, Any], gate_dict: dict[str, Any]) -> di
             "skill": spec.skill.value,
             "thermal": spec.thermal_state,
             "adhesion": spec.adhesion_level,
-            "pose": [round(spec.tank_x, 3), round(spec.tank_y, 3), round(math.degrees(spec.tank_yaw_rad), 1)],
+            "pose": [
+                round(spec.tank_x, 3),
+                round(spec.tank_y, 3),
+                round(math.degrees(spec.tank_yaw_rad), 1),
+            ],
             "gate_ok": False,
             "reasons": [f"exception:{type(exc).__name__}:{exc}"],
             "first_violation": first_viol,
@@ -235,12 +324,21 @@ def _run_one_autopsy(spec_dict: dict[str, Any], gate_dict: dict[str, Any]) -> di
         env.step_control = orig_step  # type: ignore[method-assign]
 
     m = res.metrics
+    cam_flash_peak, _ = _max_camera_flash_peak(m.get("camera_flash_peak_n", 0.0))
+    wrist_tau_peak = max(
+        float(m.get("peak_wrist_j4_j6_torque_nm", 0.0)),
+        float(m.get("peak_wrist_torque_nm", 0.0)),
+    )
     return {
         "episode_id": spec.episode_id,
         "skill": spec.skill.value,
         "thermal": spec.thermal_state,
         "adhesion": spec.adhesion_level,
-        "pose": [round(spec.tank_x, 3), round(spec.tank_y, 3), round(math.degrees(spec.tank_yaw_rad), 1)],
+        "pose": [
+            round(spec.tank_x, 3),
+            round(spec.tank_y, 3),
+            round(math.degrees(spec.tank_yaw_rad), 1),
+        ],
         "mu_t": round(spec.table_friction, 3),
         "gate_ok": bool(gate_ok),
         "reasons": reasons,
@@ -250,10 +348,15 @@ def _run_one_autopsy(spec_dict: dict[str, Any], gate_dict: dict[str, Any]) -> di
         "in_basin": bool(m.get("funnel_in_basin", False)),
         "F_max": round(float(m.get("peak_ext_force_max", 0.0)), 1),
         "br_max": round(float(m.get("peak_brace_force", 0.0)), 1),
+        "wrist_tau": round(wrist_tau_peak, 2),
+        "cam_flash": round(cam_flash_peak, 2),
         "tilt": round(float(m.get("max_tank_tilt_deg", 0.0)), 2),
         "tbl": int(m.get("robot_table_contacts", 0)),
         "met": int(m.get("metal_tank_contacts", 0)),
         "nh": int(m.get("non_hand_tank_contacts", 0)),
+        "conv": int(m.get("robot_conveyor_contacts", 0)),
+        "plc": int(m.get("robot_plc_contacts", 0)),
+        "self_c": int(m.get("robot_self_contacts", 0)),
         "first_violation": first_viol,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
@@ -268,11 +371,12 @@ def run_autopsy_sweep(
     base_seed: int = 20261216,
     workers: int = 6,
     out_json: Path | None = None,
+    gate: QualityGateSpec | None = None,
 ) -> dict[str, Any]:
     """Run deterministic CRN autopsy sweep across skills and return structured report."""
     env = CalibratedDeflashEnv(station=station, control_mode=control_mode)
     ik = GuardedDiffIK(env)
-    gate = QualityGateSpec()
+    gate_spec = gate if gate is not None else QualityGateSpec()
 
     specs: list[EpisodeSpec] = []
     prefilter_by_skill: dict[str, dict[str, Any]] = {}
@@ -285,7 +389,9 @@ def run_autopsy_sweep(
             num_episodes=n_per_skill,
             base_seed=base_seed,
         )
-        sampler = FeasibleStratifiedSampler(cfg, reachability_fn=ik.check_pose_reachability)
+        sampler = FeasibleStratifiedSampler(
+            cfg, reachability_fn=ik.check_pose_reachability
+        )
         got: list[EpisodeSpec] = []
         for _ in range(n_per_skill):
             sp = sampler.next_spec()
@@ -305,14 +411,18 @@ def run_autopsy_sweep(
         initializer=_init_worker,
         initargs=(station.value, control_mode.value),
     ) as pool:
-        futs = [pool.submit(_run_one_autopsy, sp.to_dict(), asdict(gate)) for sp in specs]
+        futs = [
+            pool.submit(_run_one_autopsy, sp.to_dict(), asdict(gate_spec))
+            for sp in specs
+        ]
         for idx, fut in enumerate(concurrent.futures.as_completed(futs), 1):
             rec = fut.result()
             results.append(rec)
             sys.stderr.write(
                 f"  [{idx:2d}/{len(specs)}] {rec['skill']:18s} ep={rec['episode_id']:2d} "
                 f"ok={int(rec['gate_ok'])} wall={rec['wall_s']:5.1f}s "
-                f"c=({rec.get('tbl',0)},{rec.get('met',0)},{rec.get('nh',0)}) "
+                f"c=({rec.get('tbl', 0)},{rec.get('met', 0)},{rec.get('nh', 0)},"
+                f"{rec.get('conv', 0)},{rec.get('plc', 0)},{rec.get('self_c', 0)}) "
                 f"reasons={rec['reasons'][:2]}\n"
             )
             sys.stderr.flush()
@@ -344,7 +454,9 @@ def run_autopsy_sweep(
             "passed": n_ok,
             "total": len(rows),
             "yield_pct": round(100.0 * n_ok / max(len(rows), 1), 1),
-            "prefilter_pct": round(prefilter_by_skill[sk.value].get("prefilter_pass_pct", 0.0), 1),
+            "prefilter_pct": round(
+                prefilter_by_skill[sk.value].get("prefilter_pass_pct", 0.0), 1
+            ),
             "reason_hist": dict(reason_hist.most_common(8)),
             "first_viol_top": dict(viol_hist.most_common(6)),
         }

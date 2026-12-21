@@ -25,7 +25,7 @@ from typing import Any
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 TANK_DEFLASH_DIR = PACKAGE_DIR.parent
-DEFAULT_CALIB_DIR = PACKAGE_DIR / "calib"
+DEFAULT_CALIB_DIR = PACKAGE_DIR.parent / "real2sim" / "calib"
 
 
 class StationKind(str, Enum):
@@ -351,7 +351,7 @@ class VlaContractConfig:
             "R_wrist_cam": 4.0,
         }
     )
-    ft_canonical_frame: str = "mj_ft_site"
+    ft_canonical_frame: str = "real_sensor_env_on_tool"
     ft_gravity_compensated: bool = True
 
 
@@ -421,7 +421,10 @@ class QualityGateSpec:
     min_clamped_break_ratio: float = 0.70
     max_single_arm_ext_force_n: float = 75.0
     max_brace_force_n: float = 52.0
+    # Hard gate stays at 20.5 Nm until Batch 3 removes saturated armature_7=0.8 and retunes
+    # CLIP_POP/EAR_PEEL wrist orientation; deploy_wrist_torque_limit_nm tracks the 18.0 Nm deploy cap.
     max_wrist_torque_nm: float = 20.5
+    deploy_wrist_torque_limit_nm: float = 18.0
     max_wrist_ext_moment_nm: float = 25.0
     max_tank_tilt_deg: float = 3.0
     max_robot_table_contacts: int = 0
@@ -499,7 +502,9 @@ class EpisodeSpec:
         d["station"] = StationKind(d["station"])
         d["control_mode"] = ControlMode(d["control_mode"])
         d["recovery_kind"] = RecoveryKind(d.get("recovery_kind", "none"))
-        d["approach_offset_xyz_m"] = tuple(d.get("approach_offset_xyz_m", (0.0, 0.0, 0.0)))
+        d["approach_offset_xyz_m"] = tuple(
+            d.get("approach_offset_xyz_m", (0.0, 0.0, 0.0))
+        )
         raw_base = d.get("base_se2")
         d["base_se2"] = (
             (float(raw_base[0]), float(raw_base[1]), float(raw_base[2]))
@@ -515,7 +520,10 @@ class BatchGenConfig:
 
     out_dir: Path
     station: StationKind = StationKind.FRONT_95CM
-    skills: tuple[SkillKind, ...] = (SkillKind.PEEL_LONG_FIXED, SkillKind.PEEL_SHORT_FIXED)
+    skills: tuple[SkillKind, ...] = (
+        SkillKind.PEEL_LONG_FIXED,
+        SkillKind.PEEL_SHORT_FIXED,
+    )
     control_mode: ControlMode = ControlMode.MIT_PHASE4
     num_episodes: int = 32
     base_seed: int = 20261216
@@ -575,20 +583,55 @@ def load_calibration_bundle(
         else:
             bundle[key] = {}
 
-    # Keep real2sim.head_cam_opt synchronized with the selected station pack so no
-    # downstream consumer reads 0980 (90.06 deg / 1920x1536) on a 6214 station or vice versa.
+    # Keep station-specific camera intrinsics/extrinsics and VLA crops synchronized
+    # on a shallow-copied nested overlay so 0980 (90.06 deg / 1920x1536) and 6214
+    # (80.08 deg / 1280x720) never cross-contaminate or mutate shared dicts.
     r2s = bundle.get("real2sim")
     if isinstance(r2s, dict) and r2s:
         hopt = dict(r2s.get("head_cam_opt") or {})
+        vla = dict(r2s.get("vla_contract") or {})
         if use_0980_pack:
-            hopt["stereo_calib_source"] = "stereo_params_0980.json + stereo_transform_0980.yaml"
+            hopt["stereo_calib_source"] = (
+                "stereo_params_0980.json + stereo_transform_0980.yaml"
+            )
             hopt["native_wh"] = [1920, 1536]
             hopt["fovy"] = 90.06
+            hopt["rpy_delta_deg"] = [0.0, 0.0, 0.0]
+
+            wopt = dict(r2s.get("wrist_cam_opt") or {})
+            for wcam in ("L_wrist_cam", "R_wrist_cam"):
+                w_entry = dict(wopt.get(wcam) or {})
+                w_entry["fovy"] = 62.82
+                w_entry["pos_delta_mm"] = [0.0, 0.0, 0.0]
+                w_entry["rpy_delta_deg"] = [0.0, 0.0, 0.0]
+                wopt[wcam] = w_entry
+            r2s["wrist_cam_opt"] = wopt
+
+            vc = dict(r2s.get("visual_closure") or {})
+            vc_wrists = dict(vc.get("wrist_cams") or {})
+            for wcam in ("L_wrist_cam", "R_wrist_cam"):
+                vc_entry = dict(vc_wrists.get(wcam) or {})
+                vc_entry["fovy_deg"] = 62.82
+                vc_entry["pos_delta_m"] = [0.0, 0.0, 0.0]
+                vc_entry["pos_delta_mm"] = [0.0, 0.0, 0.0]
+                vc_entry["rpy_delta_deg"] = [0.0, 0.0, 0.0]
+                vc_wrists[wcam] = vc_entry
+            vc["wrist_cams"] = vc_wrists
+            r2s["visual_closure"] = vc
+
+            vla["stereo_top_crop_frac"] = 0.15
+            vla["stereo_bottom_crop_frac"] = 0.10
+            vla["stereo_side_crop_frac"] = 0.0
         else:
             hopt["stereo_calib_source"] = "stereo_params.json"
             hopt["native_wh"] = [1280, 720]
             hopt["fovy"] = 80.08
+
+            vla["stereo_top_crop_frac"] = 0.28
+            vla["stereo_bottom_crop_frac"] = 0.0
+            vla["stereo_side_crop_frac"] = 0.298
         r2s["head_cam_opt"] = hopt
+        r2s["vla_contract"] = vla
 
     return bundle
 
@@ -619,11 +662,15 @@ def load_vla_contract_config(
         state_dim_compact=base.state_dim_compact,
         action_dim=int(vla.get("action_dim", base.action_dim)),
         image_size=image_size,
-        stereo_top_crop_frac=float(vla.get("stereo_top_crop_frac", base.stereo_top_crop_frac)),
+        stereo_top_crop_frac=float(
+            vla.get("stereo_top_crop_frac", base.stereo_top_crop_frac)
+        ),
         stereo_bottom_crop_frac=float(
             vla.get("stereo_bottom_crop_frac", base.stereo_bottom_crop_frac)
         ),
-        stereo_side_crop_frac=float(vla.get("stereo_side_crop_frac", base.stereo_side_crop_frac)),
+        stereo_side_crop_frac=float(
+            vla.get("stereo_side_crop_frac", base.stereo_side_crop_frac)
+        ),
         cameras=tuple(vla.get("cameras", base.cameras)),
         openpi_camera_map=dict(base.openpi_camera_map),
         camera_latency_ms=dict(base.camera_latency_ms),

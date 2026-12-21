@@ -86,7 +86,9 @@ def tool_rot(z_axis: np.ndarray, y_axis: np.ndarray) -> np.ndarray:
     y_raw = np.asarray(y_axis, dtype=np.float64)
     y_orth = y_raw - float(np.dot(y_raw, z)) * z
     if float(np.linalg.norm(y_orth)) < 1e-6:
-        alt = np.array([0.0, 0.0, 1.0]) if abs(z[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        alt = (
+            np.array([0.0, 0.0, 1.0]) if abs(z[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        )
         y_orth = alt - float(np.dot(alt, z)) * z
     y = _normalize(y_orth)
     x = np.cross(y, z)
@@ -210,7 +212,10 @@ def human_forehand_clamp_orientation(
             t_in = t_in - float(np.dot(t_in, ns)) * ns
             if float(np.linalg.norm(t_in)) > 1e-6:
                 t_in_u = _normalize(t_in)
-                z_rot = math.cos(float(inward_toe_rad)) * z_h_u + math.sin(float(inward_toe_rad)) * t_in_u
+                z_rot = (
+                    math.cos(float(inward_toe_rad)) * z_h_u
+                    + math.sin(float(inward_toe_rad)) * t_in_u
+                )
                 z_in = _normalize(z_rot * z_h_n + float(np.dot(z_in, ns)) * ns)
     if abs(float(pitch_into_sheet_rad)) > 1e-9:
         z_dir = _normalize(z_in - math.sin(float(pitch_into_sheet_rad)) * ns)
@@ -257,7 +262,9 @@ def silicone_back_brace_orientation(
         alt = u_fwd if abs(float(np.dot(n_s, u_fwd))) < 0.8 else (-u_left)
         t_proj = alt - float(np.dot(alt, n_s)) * n_s
     t_dir = _normalize(t_proj)
-    z_dir = _normalize(math.cos(float(pitch_rad)) * t_dir + math.sin(float(pitch_rad)) * n_s)
+    z_dir = _normalize(
+        math.cos(float(pitch_rad)) * t_dir + math.sin(float(pitch_rad)) * n_s
+    )
     x_dir = _normalize(n_s - float(np.dot(n_s, z_dir)) * z_dir, u_up)
     y_dir = _normalize(np.cross(z_dir, x_dir))
     return np.column_stack([x_dir, y_dir, z_dir])
@@ -499,7 +506,11 @@ class GuardedDiffIK:
         torso_bodies: set[int] = set()
 
         for side in ("L", "R"):
-            for bname in (f"{side}_finger1_link", f"{side}_finger2_link", f"{side}_pgc_base_link"):
+            for bname in (
+                f"{side}_finger1_link",
+                f"{side}_finger2_link",
+                f"{side}_pgc_base_link",
+            ):
                 bid = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bname))
                 if bid >= 0:
                     hand_bodies[side].add(bid)
@@ -621,7 +632,9 @@ class GuardedDiffIK:
         self.conveyor_geoms = np.asarray(conveyor_geoms, dtype=np.int32)
 
         # Pre-gather bounding radii per group for fast vectorized broadphase.
-        self._r_arm_all = {s: self._geom_rbound[self.arm_all_geoms[s]] for s in ("L", "R")}
+        self._r_arm_all = {
+            s: self._geom_rbound[self.arm_all_geoms[s]] for s in ("L", "R")
+        }
         self._r_arm_distal = {
             s: self._geom_rbound[self.arm_distal_geoms[s]] for s in ("L", "R")
         }
@@ -653,7 +666,9 @@ class GuardedDiffIK:
             if not fs:
                 continue
             nu, nv = int(fs["nu"]), int(fs["nv"])
-            verts = np.asarray(fs["vertices_in_tank"], dtype=np.float64).reshape(nv, nu, 3)
+            verts = np.asarray(fs["vertices_in_tank"], dtype=np.float64).reshape(
+                nv, nu, 3
+            )
             # Representative grasp columns: front/initial end & mid-seam.
             if side_name == "neg_y":
                 col_start = nu - 4
@@ -667,7 +682,10 @@ class GuardedDiffIK:
             p_lip_s = verts[nv - 1, col_start]
             p_seam_m = verts[0, col_mid]
             p_lip_m = verts[nv - 1, col_mid]
-            out_s = _normalize(p_lip_s - p_seam_s, np.array([0.0, -1.0 if side_name == "neg_y" else 1.0, 0.0]))
+            out_s = _normalize(
+                p_lip_s - p_seam_s,
+                np.array([0.0, -1.0 if side_name == "neg_y" else 1.0, 0.0]),
+            )
             out_m = _normalize(p_lip_m - p_seam_m, out_s)
             self._local_flash_targets[side_name] = {
                 "lip_start": p_lip_s,
@@ -676,11 +694,12 @@ class GuardedDiffIK:
                 "out_mid": out_m,
             }
 
-        press_zones = (
-            getattr(task, "front_edge_press_zones", None)
-            or layout.get("front_edge_press_zones", {})
+        press_zones = getattr(task, "front_edge_press_zones", None) or layout.get(
+            "front_edge_press_zones", {}
         )
-        thick_zones = getattr(task, "thick_zones", None) or layout.get("thick_zones", {})
+        thick_zones = getattr(task, "thick_zones", None) or layout.get(
+            "thick_zones", {}
+        )
         self._local_brace_targets: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         # Use front_edge_press_zones (high flat crown on robot-facing edge) on both sides.
         for side_name, primary_map, primary_key, fallback_map, fallback_key in (
@@ -744,7 +763,9 @@ class GuardedDiffIK:
             return self.pad_site_id[side]
         if site_kind == "ft":
             return self.ft_site_id[side]
-        raise ValueError(f"Unknown site_kind {site_kind!r}; expected 'tcp', 'pad', or 'ft'")
+        raise ValueError(
+            f"Unknown site_kind {site_kind!r}; expected 'tcp', 'pad', or 'ft'"
+        )
 
     def _min_pair_dist_fast(
         self,
@@ -864,7 +885,9 @@ class GuardedDiffIK:
         flex_sides_map = getattr(task, "flex_sides", {})
         for fside in avoid_flex_sides:
             if fside in flex_sides_map:
-                chunks.append(np.asarray(task.flex_vertices_world(fside), dtype=np.float64)[::2])
+                chunks.append(
+                    np.asarray(task.flex_vertices_world(fside), dtype=np.float64)[::2]
+                )
                 if fside == "neg_y" and getattr(task, "has_neg_y_ear", False):
                     ev = np.asarray(task.ear_vertices_world(), dtype=np.float64)
                     if ev.size > 0:
@@ -937,35 +960,82 @@ class GuardedDiffIK:
         d = self._resolve_data(qpos_or_data, side)
 
         d_tbl, ga_tbl, gb_tbl, ft_tbl = self._min_pair_dist_fast(
-            d, self.arm_all_geoms[side], self._r_arm_all[side], self.table_geoms, self._r_table, distmax
+            d,
+            self.arm_all_geoms[side],
+            self._r_arm_all[side],
+            self.table_geoms,
+            self._r_table,
+            distmax,
         )
         d_conv, ga_conv, gb_conv, ft_conv = self._min_pair_dist_fast(
-            d, self.arm_all_geoms[side], self._r_arm_all[side], self.conveyor_geoms, self._r_conv, distmax
+            d,
+            self.arm_all_geoms[side],
+            self._r_arm_all[side],
+            self.conveyor_geoms,
+            self._r_conv,
+            distmax,
         )
         d_tank_nh, ga_tnh, gb_tnh, ft_tnh = self._min_pair_dist_fast(
-            d, self.arm_non_hand_geoms[side], self._r_arm_non_hand[side], self.tank_geoms, self._r_tank, distmax
+            d,
+            self.arm_non_hand_geoms[side],
+            self._r_arm_non_hand[side],
+            self.tank_geoms,
+            self._r_tank,
+            distmax,
         )
         d_tank_metal, ga_tm, gb_tm, ft_tm = self._min_pair_dist_fast(
-            d, self.hand_metal_geoms[side], self._r_hand_metal[side], self.tank_geoms, self._r_tank, distmax
+            d,
+            self.hand_metal_geoms[side],
+            self._r_hand_metal[side],
+            self.tank_geoms,
+            self._r_tank,
+            distmax,
         )
         if allow_tank_contact:
-            d_tank_hand, ga_th, gb_th, ft_th = distmax, -1, -1, np.zeros(6, dtype=np.float64)
+            d_tank_hand, ga_th, gb_th, ft_th = (
+                distmax,
+                -1,
+                -1,
+                np.zeros(6, dtype=np.float64),
+            )
         else:
             d_tank_hand, ga_th, gb_th, ft_th = self._min_pair_dist_fast(
-                d, self.hand_all_geoms[side], self._r_hand_all[side], self.tank_geoms, self._r_tank, distmax
+                d,
+                self.hand_all_geoms[side],
+                self._r_hand_all[side],
+                self.tank_geoms,
+                self._r_tank,
+                distmax,
             )
 
         d_torso, ga_tr, gb_tr, ft_tr = self._min_pair_dist_fast(
-            d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.torso_geoms, self._r_torso, distmax
+            d,
+            self.arm_distal_geoms[side],
+            self._r_arm_distal[side],
+            self.torso_geoms,
+            self._r_torso,
+            distmax,
         )
         d_self, ga_sf, gb_sf, ft_sf = self._min_pair_dist_fast(
-            d, self.hand_all_geoms[side], self._r_hand_all[side], self.upper_arm_geoms[side], self._r_upper_arm[side], distmax
+            d,
+            self.hand_all_geoms[side],
+            self._r_hand_all[side],
+            self.upper_arm_geoms[side],
+            self._r_upper_arm[side],
+            distmax,
         )
         other = "R" if side == "L" else "L"
         d_other, ga_ot, gb_ot, ft_ot = self._min_pair_dist_fast(
-            d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.arm_distal_geoms[other], self._r_arm_distal[other], distmax
+            d,
+            self.arm_distal_geoms[side],
+            self._r_arm_distal[side],
+            self.arm_distal_geoms[other],
+            self._r_arm_distal[other],
+            distmax,
         )
-        d_flex, flex_pairs = self._flex_non_hand_pairs(d, side, avoid_flex_sides, distmax)
+        d_flex, flex_pairs = self._flex_non_hand_pairs(
+            d, side, avoid_flex_sides, distmax
+        )
         if flex_pairs:
             f0 = flex_pairs[0]
             flex_cand = (f0[0], f0[1], f0[2], f0[3])
@@ -1016,48 +1086,98 @@ class GuardedDiffIK:
         pairs: list[tuple[float, int, int, np.ndarray]] = []
         pairs.extend(
             self._collect_close_pairs(
-                d, self.arm_all_geoms[side], self._r_arm_all[side], self.table_geoms, self._r_table, safe_margin, max_pairs=3
+                d,
+                self.arm_all_geoms[side],
+                self._r_arm_all[side],
+                self.table_geoms,
+                self._r_table,
+                safe_margin,
+                max_pairs=3,
             )
         )
         pairs.extend(
             self._collect_close_pairs(
-                d, self.arm_all_geoms[side], self._r_arm_all[side], self.conveyor_geoms, self._r_conv, safe_margin, max_pairs=3
+                d,
+                self.arm_all_geoms[side],
+                self._r_arm_all[side],
+                self.conveyor_geoms,
+                self._r_conv,
+                safe_margin,
+                max_pairs=3,
             )
         )
         pairs.extend(
             self._collect_close_pairs(
-                d, self.arm_non_hand_geoms[side], self._r_arm_non_hand[side], self.tank_geoms, self._r_tank, safe_margin, max_pairs=3
+                d,
+                self.arm_non_hand_geoms[side],
+                self._r_arm_non_hand[side],
+                self.tank_geoms,
+                self._r_tank,
+                safe_margin,
+                max_pairs=3,
             )
         )
         pairs.extend(
             self._collect_close_pairs(
-                d, self.hand_metal_geoms[side], self._r_hand_metal[side], self.tank_geoms, self._r_tank, safe_margin, max_pairs=3
+                d,
+                self.hand_metal_geoms[side],
+                self._r_hand_metal[side],
+                self.tank_geoms,
+                self._r_tank,
+                safe_margin,
+                max_pairs=3,
             )
         )
         if not allow_tank_contact:
             pairs.extend(
                 self._collect_close_pairs(
-                    d, self.hand_all_geoms[side], self._r_hand_all[side], self.tank_geoms, self._r_tank, safe_margin, max_pairs=3
+                    d,
+                    self.hand_all_geoms[side],
+                    self._r_hand_all[side],
+                    self.tank_geoms,
+                    self._r_tank,
+                    safe_margin,
+                    max_pairs=3,
                 )
             )
         pairs.extend(
             self._collect_close_pairs(
-                d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.torso_geoms, self._r_torso, safe_margin, max_pairs=3
+                d,
+                self.arm_distal_geoms[side],
+                self._r_arm_distal[side],
+                self.torso_geoms,
+                self._r_torso,
+                safe_margin,
+                max_pairs=3,
             )
         )
         pairs.extend(
             self._collect_close_pairs(
-                d, self.hand_all_geoms[side], self._r_hand_all[side], self.upper_arm_geoms[side], self._r_upper_arm[side], safe_margin, max_pairs=2
+                d,
+                self.hand_all_geoms[side],
+                self._r_hand_all[side],
+                self.upper_arm_geoms[side],
+                self._r_upper_arm[side],
+                safe_margin,
+                max_pairs=2,
             )
         )
         other = "R" if side == "L" else "L"
         pairs.extend(
             self._collect_close_pairs(
-                d, self.arm_distal_geoms[side], self._r_arm_distal[side], self.arm_distal_geoms[other], self._r_arm_distal[other], safe_margin, max_pairs=2
+                d,
+                self.arm_distal_geoms[side],
+                self._r_arm_distal[side],
+                self.arm_distal_geoms[other],
+                self._r_arm_distal[other],
+                safe_margin,
+                max_pairs=2,
             )
         )
         if avoid_flex_sides:
-            _, flex_pairs = self._flex_non_hand_pairs(d, side, avoid_flex_sides, safe_margin, max_pairs=3)
+            _, flex_pairs = self._flex_non_hand_pairs(
+                d, side, avoid_flex_sides, safe_margin, max_pairs=3
+            )
             pairs.extend(flex_pairs)
         return pairs
 
@@ -1094,7 +1214,9 @@ class GuardedDiffIK:
                 if dist_i < 0.0:
                     n_push = _normalize(d.geom_xpos[ga] - p_b, n_push)
             else:
-                n_push = _normalize(d.geom_xpos[ga] - p_b, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+                n_push = _normalize(
+                    d.geom_xpos[ga] - p_b, np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                )
             mujoco.mj_jac(m, d, self._jp_aux, self._jr_aux, p_a, body_a)
             J_a = self._jp_aux[:, dof]
             jn = n_push @ J_a
@@ -1211,8 +1333,16 @@ class GuardedDiffIK:
         if not use_scratch_qpos and hasattr(self.env, "get_base_frame"):
             return self.env.get_base_frame()
         d = self._scratch if use_scratch_qpos else self.env.data
-        bx = float(d.qpos[self._base_qadr[0]]) if self._base_qadr.size >= 1 else float(self.station_spec.base_se2[0])
-        by = float(d.qpos[self._base_qadr[1]]) if self._base_qadr.size >= 2 else float(self.station_spec.base_se2[1])
+        bx = (
+            float(d.qpos[self._base_qadr[0]])
+            if self._base_qadr.size >= 1
+            else float(self.station_spec.base_se2[0])
+        )
+        by = (
+            float(d.qpos[self._base_qadr[1]])
+            if self._base_qadr.size >= 2
+            else float(self.station_spec.base_se2[1])
+        )
         byaw = (
             float(d.qpos[self._base_yaw_qadr])
             if self._base_yaw_qadr >= 0
@@ -1443,9 +1573,7 @@ class GuardedDiffIK:
                     mujoco.mj_jacSite(m, d, jp, jr, site)
                     # Trust-region clamping keeps large orientation errors from hijacking
                     # position convergence and slamming shoulder_roll into joint limits.
-                    ep_step = (
-                        err_p * (0.16 / pos_err) if pos_err > 0.16 else err_p
-                    )
+                    ep_step = err_p * (0.16 / pos_err) if pos_err > 0.16 else err_p
                     rv_step = rv * (0.45 / rot_err) if rot_err > 0.45 else rv
                     rw_eff = rot_weight * (0.35 if pos_err > 0.15 else 1.0)
                     Jm = np.vstack([jp[:, dof], jr[:, dof] * rw_eff])
@@ -1463,23 +1591,28 @@ class GuardedDiffIK:
                 N_proj = eye7 - J_pinv @ Jm
 
                 dq_task = J_pinv @ em
-                dq_null = null_weight * (bias - q_cur) + 0.04 * self._joint_limit_barrier(
-                    side, q_cur
-                )
+                dq_null = null_weight * (
+                    bias - q_cur
+                ) + 0.04 * self._joint_limit_barrier(side, q_cur)
                 dq = dq_task + N_proj @ dq_null
 
                 dq_elbow = self._elbow_floor_push(d, side, margin=0.025)
                 if np.any(dq_elbow):
                     dq = dq + N_proj @ dq_elbow + 0.25 * dq_elbow
 
-                q_cur = np.clip(q_cur + np.clip(dq, -max_step_rad, max_step_rad), lo, hi)
+                q_cur = np.clip(
+                    q_cur + np.clip(dq, -max_step_rad, max_step_rad), lo, hi
+                )
 
             # Phase 2: simultaneous multi-pair barrier clearance refinement ONLY if needed.
             d.qpos[qadr] = q_cur
             mujoco.mj_kinematics(m, d)
             if check_clearance:
                 dmin_f, details, _, _, _ = self.clearance_breakdown(
-                    d, side, allow_tank_contact=allow_tank_contact, avoid_flex_sides=avoid_flex_sides
+                    d,
+                    side,
+                    allow_tank_contact=allow_tank_contact,
+                    avoid_flex_sides=avoid_flex_sides,
                 )
                 if dmin_f < safe_margin:
                     for _ in range(10):
@@ -1510,23 +1643,31 @@ class GuardedDiffIK:
                         relax = (
                             0.0
                             if dmin_f >= 0.005
-                            else float(np.clip(0.45 * (0.005 - dmin_f) / 0.005, 0.05, 0.45))
+                            else float(
+                                np.clip(0.45 * (0.005 - dmin_f) / 0.005, 0.05, 0.45)
+                            )
                         )
                         dq = J_pinv @ em + N_proj @ dq_push + relax * dq_push
                         q_cur = np.clip(
-                            q_cur + np.clip(dq, -max_step_rad * 0.6, max_step_rad * 0.6),
+                            q_cur
+                            + np.clip(dq, -max_step_rad * 0.6, max_step_rad * 0.6),
                             lo,
                             hi,
                         )
                         d.qpos[qadr] = q_cur
                         mujoco.mj_kinematics(m, d)
                         dmin_f, details, _, _, _ = self.clearance_breakdown(
-                            d, side, allow_tank_contact=allow_tank_contact, avoid_flex_sides=avoid_flex_sides
+                            d,
+                            side,
+                            allow_tank_contact=allow_tank_contact,
+                            avoid_flex_sides=avoid_flex_sides,
                         )
                         if dmin_f >= safe_margin:
                             break
             else:
-                elbow_margin = float(d.xpos[self.elbow_body_id[side], 2]) - self.elbow_floor_z
+                elbow_margin = (
+                    float(d.xpos[self.elbow_body_id[side], 2]) - self.elbow_floor_z
+                )
                 dmin_f = 0.20
                 details = {"elbow_z_margin": elbow_margin}
 
@@ -1575,7 +1716,15 @@ class GuardedDiffIK:
             # Forward elbow-out forehand seed in the natural DATA_COLLECT_POSE_LEFT branch.
             forehand_seed = np.clip(
                 np.array(
-                    [0.95 * s_sign, -1.32, 0.72 * s_sign, -1.55, -2.45 * s_sign, -1.10 * s_sign, -0.15],
+                    [
+                        0.95 * s_sign,
+                        -1.32,
+                        0.72 * s_sign,
+                        -1.55,
+                        -2.45 * s_sign,
+                        -1.10 * s_sign,
+                        -0.15,
+                    ],
                     dtype=np.float64,
                 ),
                 lo,
@@ -1597,10 +1746,15 @@ class GuardedDiffIK:
                 cand = _run_once(seed, seed)
                 if (
                     cand.success
-                    and (not best.success or cand.min_clearance_m > best.min_clearance_m)
+                    and (
+                        not best.success or cand.min_clearance_m > best.min_clearance_m
+                    )
                 ) or (
                     not best.success
-                    and (cand.pos_err_m < best.pos_err_m and cand.min_clearance_m >= best.min_clearance_m - 0.005)
+                    and (
+                        cand.pos_err_m < best.pos_err_m
+                        and cand.min_clearance_m >= best.min_clearance_m - 0.005
+                    )
                 ):
                     best = cand
                     if best.success and best.min_clearance_m >= safe_margin:
@@ -1772,8 +1926,12 @@ class GuardedDiffIK:
         # Place tank at candidate (x, y, yaw) in scratch.
         c = math.cos(float(tank_yaw_rad))
         s_y = math.sin(float(tank_yaw_rad))
-        R_tank = np.array([[c, -s_y, 0.0], [s_y, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        p_tank = np.array([float(tank_x), float(tank_y), self.table_height_m], dtype=np.float64)
+        R_tank = np.array(
+            [[c, -s_y, 0.0], [s_y, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        p_tank = np.array(
+            [float(tank_x), float(tank_y), self.table_height_m], dtype=np.float64
+        )
         if self.tank_qpos_adr >= 0:
             d.qpos[self.tank_qpos_adr : self.tank_qpos_adr + 3] = p_tank
             half = 0.5 * float(tank_yaw_rad)
@@ -1789,7 +1947,9 @@ class GuardedDiffIK:
         # Quick table-bounds sanity check.
         tx0, tx1 = self.station_spec.table_x_range
         ty0, ty1 = self.station_spec.table_y_range
-        if not (tx0 + 0.15 <= tank_x <= tx1 - 0.15 and ty0 + 0.25 <= tank_y <= ty1 - 0.25):
+        if not (
+            tx0 + 0.15 <= tank_x <= tx1 - 0.15 and ty0 + 0.25 <= tank_y <= ty1 - 0.25
+        ):
             return False, {"reason_table_oob": 1.0}
 
         if sk in (
@@ -1803,17 +1963,35 @@ class GuardedDiffIK:
             # sgn > 0: neg_y faces robot (-u_fwd); sgn < 0: pos_y faces robot (-u_fwd).
             sgn = 1.0 if float(np.dot(R_tank[:, 0], u_right)) >= 0.0 else -1.0
             if sgn > 0.0:
-                p_wall_l = p_tank + R_tank @ np.array([-0.228, -0.24, 0.22], dtype=np.float64)
-                n_wall_l = _normalize(R_tank @ np.array([-1.0, 0.0, 0.0], dtype=np.float64))
-                p_wall_r = p_tank + R_tank @ np.array([0.215, -0.24, 0.18], dtype=np.float64)
-                n_wall_r = _normalize(R_tank @ np.array([1.0, 0.0, 0.0], dtype=np.float64))
+                p_wall_l = p_tank + R_tank @ np.array(
+                    [-0.228, -0.24, 0.22], dtype=np.float64
+                )
+                n_wall_l = _normalize(
+                    R_tank @ np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+                )
+                p_wall_r = p_tank + R_tank @ np.array(
+                    [0.215, -0.24, 0.18], dtype=np.float64
+                )
+                n_wall_r = _normalize(
+                    R_tank @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                )
                 fwd_l = _normalize(R_tank @ np.array([0.0, 1.0, 0.0], dtype=np.float64))
-                fwd_r = _normalize(R_tank @ np.array([0.0, 0.707, -0.707], dtype=np.float64))
+                fwd_r = _normalize(
+                    R_tank @ np.array([0.0, 0.707, -0.707], dtype=np.float64)
+                )
             else:
-                p_wall_l = p_tank + R_tank @ np.array([0.228, 0.20, 0.22], dtype=np.float64)
-                n_wall_l = _normalize(R_tank @ np.array([1.0, 0.0, 0.0], dtype=np.float64))
-                p_wall_r = p_tank + R_tank @ np.array([-0.228, 0.24, 0.20], dtype=np.float64)
-                n_wall_r = _normalize(R_tank @ np.array([-1.0, 0.0, 0.0], dtype=np.float64))
+                p_wall_l = p_tank + R_tank @ np.array(
+                    [0.228, 0.20, 0.22], dtype=np.float64
+                )
+                n_wall_l = _normalize(
+                    R_tank @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                )
+                p_wall_r = p_tank + R_tank @ np.array(
+                    [-0.228, 0.24, 0.20], dtype=np.float64
+                )
+                n_wall_r = _normalize(
+                    R_tank @ np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+                )
                 fwd_l = _normalize(u_fwd + 0.10 * u_up)
                 fwd_r = _normalize(u_fwd + 0.10 * u_up)
 
@@ -1832,9 +2010,15 @@ class GuardedDiffIK:
             if is_wide_funnel:
                 # Wide funnel drops may start shifted to one side so one arm reaches first.
                 if min(dist_l, dist_r) > max_wall_dist or max(dist_l, dist_r) > 1.02:
-                    return False, {"align_wall_l_dist_m": dist_l, "align_wall_r_dist_m": dist_r}
+                    return False, {
+                        "align_wall_l_dist_m": dist_l,
+                        "align_wall_r_dist_m": dist_r,
+                    }
             elif dist_l > max_wall_dist or dist_r > max_wall_dist:
-                return False, {"align_wall_l_dist_m": dist_l, "align_wall_r_dist_m": dist_r}
+                return False, {
+                    "align_wall_l_dist_m": dist_l,
+                    "align_wall_r_dist_m": dist_r,
+                }
 
             jaw_lift_r = 0.34 if sgn > 0.0 else 0.22
             wall_standoff = 0.020 if sgn > 0.0 else 0.025
@@ -1915,7 +2099,9 @@ class GuardedDiffIK:
             flash_side = "neg_y"
         else:
             # Equivariant facing check: pos_y (+Y_tank) faces robot when dot(R_tank[:, 1], u_fwd) < 0.
-            flash_side = "pos_y" if float(np.dot(R_tank[:, 1], u_fwd)) < 0.0 else "neg_y"
+            flash_side = (
+                "pos_y" if float(np.dot(R_tank[:, 1], u_fwd)) < 0.0 else "neg_y"
+            )
 
         ft = self._local_flash_targets.get(flash_side)
         bt = self._local_brace_targets.get(flash_side)
@@ -1931,9 +2117,11 @@ class GuardedDiffIK:
         if flash_side == "pos_y":
             brace_loc_xy = (0.05, 0.20)
         else:
-            brace_loc_xy = (0.00, -0.30)
+            brace_loc_xy = (0.06, -0.28)
         ray_hit = (
-            self.env.raycast_tank_surface_local(brace_loc_xy[0], brace_loc_xy[1], data=d)
+            self.env.raycast_tank_surface_local(
+                brace_loc_xy[0], brace_loc_xy[1], data=d
+            )
             if hasattr(self.env, "raycast_tank_surface_local")
             else None
         )
@@ -2021,7 +2209,9 @@ class GuardedDiffIK:
             )
         p_bite_s = p_lip_s + 0.045 * rot_peel_s[:, 2]
         p_bite_s[2] = max(float(p_bite_s[2]), self.table_height_m + 0.072)
-        q_seed_peel = self._best_wrist_seed(peel_arm, rot_peel_s, "tcp", use_scratch_qpos=True)
+        q_seed_peel = self._best_wrist_seed(
+            peel_arm, rot_peel_s, "tcp", use_scratch_qpos=True
+        )
         res_peel_s = self.solve_arm_ik(
             peel_arm,
             p_bite_s,
@@ -2138,14 +2328,20 @@ class GuardedDiffIK:
         if self._waist_qadr >= 0:
             d.qpos[self._waist_qadr] = float(self.station_spec.waist_yaw_rad)
         if self._lifter_qadr.size == 3:
-            d.qpos[self._lifter_qadr] = np.asarray(self.station_spec.torso_work_q, dtype=np.float64)
+            d.qpos[self._lifter_qadr] = np.asarray(
+                self.station_spec.torso_work_q, dtype=np.float64
+            )
         for s in ("L", "R"):
             d.qpos[self.arm_qpos_idx[s]] = self.ergo_seed[s]
 
         c = math.cos(float(tank_yaw_rad))
         s_y = math.sin(float(tank_yaw_rad))
-        R_tank = np.array([[c, -s_y, 0.0], [s_y, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        p_tank = np.array([float(tank_x), float(tank_y), self.table_height_m], dtype=np.float64)
+        R_tank = np.array(
+            [[c, -s_y, 0.0], [s_y, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+        )
+        p_tank = np.array(
+            [float(tank_x), float(tank_y), self.table_height_m], dtype=np.float64
+        )
         if self.tank_qpos_adr >= 0:
             d.qpos[self.tank_qpos_adr : self.tank_qpos_adr + 3] = p_tank
             half = 0.5 * float(tank_yaw_rad)
@@ -2160,7 +2356,9 @@ class GuardedDiffIK:
 
         tx0, tx1 = self.station_spec.table_x_range
         ty0, ty1 = self.station_spec.table_y_range
-        if not (tx0 + 0.15 <= tank_x <= tx1 - 0.15 and ty0 + 0.25 <= tank_y <= ty1 - 0.25):
+        if not (
+            tx0 + 0.15 <= tank_x <= tx1 - 0.15 and ty0 + 0.25 <= tank_y <= ty1 - 0.25
+        ):
             return False, {"reason_table_oob": 1.0}
 
         flash_side = "neg_y" if sk == SkillKind.PEEL_LONG_FIXED else "pos_y"
@@ -2173,11 +2371,11 @@ class GuardedDiffIK:
         verts = np.asarray(fs["vertices_in_tank"], dtype=np.float64).reshape(nv, nu, 3)
 
         if flash_side == "neg_y":
-            s1_brace_xy = (0.00, -0.30)
-            s2_brace_xy = (-0.10, -0.26)
+            s1_brace_xy = (0.06, -0.28)
+            s2_brace_xy = (-0.118, -0.270)
             s1_col = max(0, nu - 5)
             s2_col = min(11, nu - 1)
-            s1_lift_loc = np.array([0.08, -0.58, 0.36], dtype=np.float64)
+            s1_lift_loc = np.array([0.14, -0.58, 0.36], dtype=np.float64)
             s2_lift_loc = np.array([-0.26, -0.52, 0.36], dtype=np.float64)
         else:
             s1_brace_xy = (0.05, 0.20)
@@ -2208,7 +2406,9 @@ class GuardedDiffIK:
             rot_br = pad_brace_orientation(
                 n_br, brace_arm, jaw_lift_rad=0.02, robot_fwd=u_fwd, robot_left=u_left
             )
-            q_br_seed = self._best_wrist_seed(brace_arm, rot_br, "pad", use_scratch_qpos=True)
+            q_br_seed = self._best_wrist_seed(
+                brace_arm, rot_br, "pad", use_scratch_qpos=True
+            )
             res_br = self.solve_arm_ik(
                 brace_arm,
                 p_br + 0.008 * n_br,
@@ -2256,7 +2456,9 @@ class GuardedDiffIK:
                 )
             p_bite = p_lip + 0.042 * rot_cl[:, 2]
             p_bite[2] = max(float(p_bite[2]), self.table_height_m + 0.075)
-            q_cl_seed = self._best_wrist_seed(peel_arm, rot_cl, "tcp", use_scratch_qpos=True)
+            q_cl_seed = self._best_wrist_seed(
+                peel_arm, rot_cl, "tcp", use_scratch_qpos=True
+            )
             res_cl = self.solve_arm_ik(
                 peel_arm,
                 p_bite,
@@ -2346,5 +2548,7 @@ class GuardedDiffIK:
             "s2_clamp_sigma_min",
             "s2_lift_sigma_min",
         )
-        merged["min_sigma"] = float(min((merged[k] for k in sig_keys if k in merged), default=0.0))
+        merged["min_sigma"] = float(
+            min((merged[k] for k in sig_keys if k in merged), default=0.0)
+        )
         return bool(ok1 and ok2), merged

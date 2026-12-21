@@ -26,12 +26,21 @@ from feibian.tank_deflash.real2sim.sim_collector_bridge import (
     restore_rich_visual_dr_on_model,
 )
 from feibian.tank_deflash.real2sim.station_deploy_6214 import (
-    DEFAULT_TASK_PROMPT,
+    CONTRACT_PROFILES,
+    CONTRACT_VERSION_20,
+    CONTRACT_VERSION_21,
+    EXPECTED_CONTRACT_VERSION,
+    ContractProfile,
     MsgPackPolicyClient,
+    compute_smooth_clamped_dq,
+    pack_obs_for_contract,
+    validate_server_handshake,
 )
 from feibian.tank_deflash.real2sim.vla_contract import (
+    CAMERAS_20,
     CameraDelayBuffer,
     VlaContractSpec,
+    resolve_task_prompt,
     sanitize_and_clip_action,
 )
 from feibian.tank_deflash.tank_deflash_task import (
@@ -85,13 +94,29 @@ def _extract_state_56(task: TankDeflashTask) -> tuple[np.ndarray, float, float, 
     q_r = np.array([task.data.qpos[a] for a in task.arm_qadr["R"]], dtype=np.float64)
     dq_l = np.array([task.data.qvel[a] for a in task.arm_dofadr["L"]], dtype=np.float64)
     dq_r = np.array([task.data.qvel[a] for a in task.arm_dofadr["R"]], dtype=np.float64)
-    tau_l = np.array([task.data.actuator_force[a] for a in task.arm_act["L"]], dtype=np.float64)
-    tau_r = np.array([task.data.actuator_force[a] for a in task.arm_act["R"]], dtype=np.float64)
+    tau_l = np.array(
+        [task.data.actuator_force[a] for a in task.arm_act["L"]], dtype=np.float64
+    )
+    tau_r = np.array(
+        [task.data.actuator_force[a] for a in task.arm_act["R"]], dtype=np.float64
+    )
 
     f_open, f_closed = _finger_open_closed(task)
     # 0 = closed, 1 = open (matching sim_collector_bridge.py & VlaContractSpec)
-    g_l = float(np.clip((task.data.qpos[task.finger_qadr["L"][0]] - f_closed) / (f_open - f_closed), 0.0, 1.0))
-    g_r = float(np.clip((task.data.qpos[task.finger_qadr["R"][0]] - f_closed) / (f_open - f_closed), 0.0, 1.0))
+    g_l = float(
+        np.clip(
+            (task.data.qpos[task.finger_qadr["L"][0]] - f_closed) / (f_open - f_closed),
+            0.0,
+            1.0,
+        )
+    )
+    g_r = float(
+        np.clip(
+            (task.data.qpos[task.finger_qadr["R"][0]] - f_closed) / (f_open - f_closed),
+            0.0,
+            1.0,
+        )
+    )
 
     ft_l, ft_r = task.wrist_sensors()
 
@@ -102,7 +127,12 @@ def _extract_state_56(task: TankDeflashTask) -> tuple[np.ndarray, float, float, 
 
     ft_max_n = float(max(np.linalg.norm(ft_l[:3]), np.linalg.norm(ft_r[:3])))
     wrist_tau_max = float(max(np.max(np.abs(tau_l[4:7])), np.max(np.abs(tau_r[4:7]))))
-    return state, ft_max_n, wrist_tau_max, float(max(np.linalg.norm(ft_l[:3]), np.linalg.norm(ft_r[:3])))
+    return (
+        state,
+        ft_max_n,
+        wrist_tau_max,
+        float(max(np.linalg.norm(ft_l[:3]), np.linalg.norm(ft_r[:3]))),
+    )
 
 
 def _apply_pose_physics_ood_jitter(task: TankDeflashTask, seed: int) -> dict[str, Any]:
@@ -119,7 +149,46 @@ def _apply_pose_physics_ood_jitter(task: TankDeflashTask, seed: int) -> dict[str
         if "silicone" in low or "side_palm_pad" in low:
             task.model.geom_solref[gid, 0] = pad_tc
             task.model.geom_friction[gid, 0] = pad_mu
-    return {"mu_table": round(mu_tbl, 4), "pad_solref_tc": round(pad_tc, 4), "pad_mu": round(pad_mu, 4)}
+    return {
+        "mu_table": round(mu_tbl, 4),
+        "pad_solref_tc": round(pad_tc, 4),
+        "pad_mu": round(pad_mu, 4),
+    }
+
+
+def _step_policy_action(
+    task: TankDeflashTask,
+    safe_act: np.ndarray,
+    substeps_per_step: int,
+    *,
+    dq_ff: np.ndarray | None = None,
+) -> Any:
+    """Apply sanitized 16D action with optional clamped velocity FF parity on MIT Phase-4."""
+    if dq_ff is None or task.mit is None:
+        return task.apply_policy_action(safe_act, substeps_per_step)
+    action = np.asarray(safe_act, dtype=np.float64).reshape(16)
+    dq_arr = np.asarray(dq_ff, dtype=np.float64).reshape(14)
+    if (
+        not np.isfinite(action).all()
+        or not np.isfinite(dq_arr).all()
+        or substeps_per_step < 1
+    ):
+        raise ValueError(
+            f"Expected finite 16D action, 14D dq_ff, and positive substeps; got {substeps_per_step}"
+        )
+    for i, arm in enumerate("LR"):
+        task.set_arm(arm, action[7 * i : 7 * i + 7])
+        task.set_gripper(
+            arm,
+            task.finger_closed
+            + action[14 + i] * (task.finger_open - task.finger_closed),
+            slam_guard=False,
+        )
+    task.dq_target[:] = dq_arr
+    task.grip_target[:] = np.clip(action[14:], 0.0, 1.0)
+    for offset in range(0, substeps_per_step, 10):
+        task.step(min(10, substeps_per_step - offset))
+    return task.metrics
 
 
 def run_single_closed_loop_episode(
@@ -139,9 +208,18 @@ def run_single_closed_loop_episode(
     render_backend: str,
     task_prompt: str,
     init_mode: str = "clamp_peel_station",
+    contract_profile: ContractProfile | None = None,
+    use_vel_ff: bool = True,
 ) -> dict[str, Any]:
     """Run one 25 Hz closed-loop MuJoCo episode against the live policy server."""
     t0 = time.perf_counter()
+    active_profile = (
+        contract_profile
+        or getattr(client, "contract_profile", None)
+        or CONTRACT_PROFILES.get(
+            spec.contract_version, CONTRACT_PROFILES[EXPECTED_CONTRACT_VERSION]
+        )
+    )
     station_placed = False
     fixed_side = ""
     if init_mode in ("align_south_fixed", "peel_long_fixed", "peel_short_fixed"):
@@ -169,7 +247,9 @@ def run_single_closed_loop_episode(
         from feibian.tank_deflash.tank_spawn import TankSpawnMode, TankSpawnSpec
 
         # Find a valid reachable clamp_peel starting station deterministically from seed
-        spawn_mode = TankSpawnMode.TABLE_RANDOM if pose_ood else TankSpawnMode.TABLE_JITTER
+        spawn_mode = (
+            TankSpawnMode.TABLE_RANDOM if pose_ood else TankSpawnMode.TABLE_JITTER
+        )
         bounds = WorkspaceBounds.from_layout(task.layout)
         for attempt in range(12):
             task.reset(
@@ -183,7 +263,9 @@ def run_single_closed_loop_episode(
             if station is not None:
                 q_l = station["q_lh"] if station["arm"] == "L" else station["q_park_L"]
                 q_r = station["q_lh"] if station["arm"] == "R" else station["q_park_R"]
-                _place_robot_at_station(task, station["bx"], station["by"], station["bw"], q_l, q_r)
+                _place_robot_at_station(
+                    task, station["bx"], station["by"], station["bw"], q_l, q_r
+                )
                 station_placed = True
                 break
     if not station_placed:
@@ -191,19 +273,19 @@ def run_single_closed_loop_episode(
     ood_phys = {}
 
     cam_backup = apply_calibrated_cameras_to_model(task.model, calib)
-    dr_backup = None
-    dr_meta: dict[str, Any] = {"visual_mode": "clean"}
-    if rich_dr:
-        dr_meta, dr_backup = apply_rich_visual_dr_to_model(
-            task.model,
-            seed=seed,
-            dr_idx=1,
-            priors=priors,
-            rich_dr_ratio=1.0,
-        )
+    # Initialize calibrated Filament scene lights for BOTH clean (id) and rich_dr suites.
+    dr_meta, dr_backup = apply_rich_visual_dr_to_model(
+        task.model,
+        seed=seed,
+        dr_idx=1 if rich_dr else 0,
+        priors=priors,
+        rich_dr_ratio=1.0 if rich_dr else 0.0,
+    )
 
     img_rng = np.random.default_rng(seed * 313 + 7)
-    delay_buf = CameraDelayBuffer(latency=spec.latency, rng=np.random.default_rng(seed + 99), randomize=True)
+    delay_buf = CameraDelayBuffer(
+        latency=spec.latency, rng=np.random.default_rng(seed + 99), randomize=True
+    )
     dt = 1.0 / float(spec.control_hz)
     ep_id = f"{suite_name}_seed{seed}"
     client.reset(ep_id, task_prompt)
@@ -231,22 +313,29 @@ def run_single_closed_loop_episode(
     peel_frac = 0.0
 
     physics_backup = (task.model.geom_friction.copy(), task.model.geom_solref.copy())
+    step = -1
     try:
         if pose_ood:
             ood_phys = _apply_pose_physics_ood_jitter(task, seed)
         for step in range(int(max_steps)):
             t_s = float(step * dt)
             # Push freshly rendered calibrated frames into causal CameraDelayBuffer
-            for cam in spec.cameras:
+            for cam in CAMERAS_20:
                 rgb = render_calibrated_camera(
-                    task, cam, out_size=spec.image_size, backend=render_backend, calib=calib
+                    task,
+                    cam,
+                    out_size=spec.image_size,
+                    backend=render_backend,
+                    calib=calib,
                 )
                 if rich_dr:
                     rgb = apply_imaging_dr(rgb, dr_meta, cam_name=cam, rng=img_rng)
                 delay_buf.push(cam, t_s, rgb)
-            delayed_imgs = {cam: delay_buf.get_latest(cam, t_s) for cam in spec.cameras}
+            delayed_imgs = {cam: delay_buf.get_latest(cam, t_s) for cam in CAMERAS_20}
 
             state_56, step_ft_n, step_wrist_nm, _ = _extract_state_56(task)
+            ft_l_norm = float(np.linalg.norm(state_56[44:47]))
+            ft_r_norm = float(np.linalg.norm(state_56[50:53]))
             max_ft_n = max(max_ft_n, step_ft_n)
             max_wrist_tau_nm = max(max_wrist_tau_nm, step_wrist_nm)
             if step_ft_n > spec.safety.max_contact_force_n:
@@ -261,11 +350,14 @@ def run_single_closed_loop_episode(
             ):
                 break
             if chunk is None or chunk_cursor >= min(replan_interval, len(chunk)):
+                state_wire, imgs_wire = pack_obs_for_contract(
+                    state_56, delayed_imgs, active_profile
+                )
                 chunk, rtt_ms, _ = client.infer(
                     step=step,
                     timestamp_s=t_s,
-                    state_56=state_56,
-                    images_rgb=delayed_imgs,
+                    state_56=state_wire,
+                    images_rgb=imgs_wire,
                     task_prompt=task_prompt,
                 )
                 rtts_ms.append(rtt_ms)
@@ -273,8 +365,22 @@ def run_single_closed_loop_episode(
 
             raw_act = chunk[chunk_cursor]
             chunk_cursor += 1
-            safe_act = sanitize_and_clip_action(raw_act, prev_q_cmd_14, safety=spec.safety)
+            prev_q_before = prev_q_cmd_14.copy()
+            safe_act = sanitize_and_clip_action(
+                raw_act, prev_q_cmd_14, safety=spec.safety
+            )
             prev_q_cmd_14 = safe_act[:14].astype(np.float64)
+            dq_ff = (
+                compute_smooth_clamped_dq(
+                    prev_q_cmd_14,
+                    prev_q_before,
+                    dt_s=dt,
+                    ft_l_norm_n=ft_l_norm,
+                    ft_r_norm_n=ft_r_norm,
+                )
+                if use_vel_ff
+                else None
+            )
 
             if fixed_side and task._active_front_press == ("L", fixed_side):
                 # Only allow the other press hand after a partial peel and release.
@@ -284,7 +390,9 @@ def run_single_closed_loop_episode(
                     and task._filtered_tank_fn["L"] < 2
                 ):
                     task.set_active_front_press("R", fixed_side)
-            metrics = task.apply_policy_action(safe_act, substeps_per_step)
+            metrics = _step_policy_action(
+                task, safe_act, substeps_per_step, dq_ff=dq_ff
+            )
             if west_audit:
                 west_audit.observe(task)
                 if west_audit.failure:
@@ -392,16 +500,34 @@ def evaluate_policy_closed_loop(
     episodes_per_suite: int = 30,
     max_steps: int = 250,
     replan_interval: int = 5,
-    render_backend: str = "classic",
+    render_backend: str = "filament",
     calib_json: Path = DEFAULT_CALIB_JSON,
     priors_json: Path = DEFAULT_PRIORS_JSON,
     ood_success_threshold: float = 0.85,
-    task_prompt: str = DEFAULT_TASK_PROMPT,
+    task_prompt: str | None = None,
     init_mode: str = "clamp_peel_station",
+    contract_version: str | None = None,
+    use_vel_ff: bool = True,
 ) -> dict[str, Any]:
     """Run resumable closed-loop OOD evaluation gate against live WP3 WebSocket+MsgPack policy server."""
     client = MsgPackPolicyClient(server_url, timeout_s=15.0)
-    hs = client.connect(validate_6214=True, expected_hz=25)
+    hs = client.connect(
+        validate_6214=True,
+        expected_hz=25,
+        expected_contract_version=contract_version,
+    )
+    contract_profile = validate_server_handshake(
+        hs,
+        expected_control_hz=25,
+        expected_contract_version=contract_version,
+    )
+    resolved_prompt = (
+        task_prompt
+        if task_prompt is not None
+        else resolve_task_prompt(
+            init_mode, contract_version=contract_profile.contract_version
+        )
+    )
 
     eval_json_path = out_dir / "eval.json"
     completed: dict[str, dict[str, Any]] = {}
@@ -423,7 +549,7 @@ def evaluate_policy_closed_loop(
     profile = load_real2sim_profile(calib_json, priors_json)
     calib = profile["calib"]
     priors = profile["priors"]
-    spec = VlaContractSpec()
+    spec = VlaContractSpec.for_contract(contract_profile.contract_version)
 
     def _summarize(ep_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
         eps = sorted(ep_map.values(), key=lambda e: (e["suite"], e["seed"]))
@@ -455,7 +581,12 @@ def evaluate_policy_closed_loop(
             and all(e["safety_clean"] for e in eps)
         )
         return {
-            "contract_version": hs.get("contract_version", ""),
+            "contract_version": contract_profile.contract_version,
+            "state_dim": contract_profile.state_dim,
+            "cameras": list(contract_profile.cameras),
+            "render_backend": render_backend,
+            "task_prompt": resolved_prompt,
+            "use_vel_ff": bool(use_vel_ff),
             "backend": hs.get("backend", ""),
             "weights_sha256": hs.get("weights_sha256", ""),
             "inference_sha256": hs.get("inference_sha256", ""),
@@ -503,8 +634,10 @@ def evaluate_policy_closed_loop(
                         max_steps=max_steps,
                         replan_interval=replan_interval,
                         render_backend=render_backend,
-                        task_prompt=task_prompt,
+                        task_prompt=resolved_prompt,
                         init_mode=init_mode,
+                        contract_profile=contract_profile,
+                        use_vel_ff=use_vel_ff,
                     )
                     completed[ep_id] = res
                     newly_executed += 1
@@ -519,7 +652,9 @@ def evaluate_policy_closed_loop(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Closed-loop calibrated MuJoCo OOD evaluation gate.")
+    parser = argparse.ArgumentParser(
+        description="Closed-loop calibrated MuJoCo OOD evaluation gate."
+    )
     parser.add_argument("--server-url", type=str, default="ws://127.0.0.1:8765")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument(
@@ -532,9 +667,29 @@ def main() -> None:
     parser.add_argument("--episodes-per-suite", type=int, default=30)
     parser.add_argument("--max-steps", type=int, default=250)
     parser.add_argument("--replan-interval", type=int, default=5)
-    parser.add_argument("--render-backend", choices=["classic", "filament"], default="classic")
+    parser.add_argument(
+        "--render-backend", choices=["classic", "filament"], default="filament"
+    )
     parser.add_argument("--calib-json", type=Path, default=DEFAULT_CALIB_JSON)
     parser.add_argument("--priors-json", type=Path, default=DEFAULT_PRIORS_JSON)
+    parser.add_argument(
+        "--task-prompt",
+        type=str,
+        default=None,
+        help="Explicit language prompt override (defaults to matching skill/contract prompt).",
+    )
+    parser.add_argument(
+        "--contract-version",
+        choices=["auto", CONTRACT_VERSION_20, CONTRACT_VERSION_21],
+        default="auto",
+    )
+    parser.add_argument(
+        "--no-use-vel-ff",
+        dest="use_vel_ff",
+        action="store_false",
+        default=True,
+        help="Disable smooth clamped velocity FF parity in closed-loop MIT eval.",
+    )
     parser.add_argument(
         "--init-mode",
         choices=[
@@ -558,7 +713,12 @@ def main() -> None:
         render_backend=args.render_backend,
         calib_json=args.calib_json,
         priors_json=args.priors_json,
+        task_prompt=args.task_prompt,
         init_mode=args.init_mode,
+        contract_version=None
+        if args.contract_version == "auto"
+        else args.contract_version,
+        use_vel_ff=args.use_vel_ff,
     )
     print(json.dumps({k: v for k, v in summary.items() if k != "episodes"}, indent=2))
 

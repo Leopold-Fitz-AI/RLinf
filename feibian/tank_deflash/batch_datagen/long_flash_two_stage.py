@@ -64,6 +64,7 @@ from .primitives import (
     CoupledImpedanceBrace,
     RolloutResult,
     _ext_wrench_world,
+    _format_safety_envelope_failure,
     _move_cartesian_guarded,
     _normalize,
     _safe_move_joint_guarded,
@@ -2410,15 +2411,15 @@ class TwoStageLongFlashPeeler:
                 elif tilt > 1.05:
                     base_f = 39.0 if obs_stiff >= 0.5 else self.cfg.stage2_brace_force_n
                     if is_mit_s2:
-                        cap_f = 39.5 if obs_stiff >= 0.5 else 37.5
+                        cap_f = 38.0 if obs_stiff >= 0.5 else 35.5
                         f_shed = min(cap_f, base_f + 3.5 * (tilt - 1.05))
                     else:
                         f_shed = min(43.0, base_f + 6.0 * (tilt - 1.05))
                 elif obs_stiff >= 0.5 and fm > 15.0:
                     # Post-contact preload boost once L is actively pulling stiff flash.
-                    f_shed = 39.0
+                    f_shed = 37.5 if is_mit_s2 else 39.0
                 else:
-                    f_shed = None
+                    f_shed = 35.0 if is_mit_s2 else None
                 if self.brace.active:
                     # Suppress weld-drop snap impulse during unloaded post-clip air-gap
                     # feather-touch (fm < 22 N) so hold_step() never jumps 5 N -> 12 N on
@@ -3100,7 +3101,9 @@ class TwoStageLongFlashPeeler:
         step_cb: Callable[[SkillPhase], None],
     ) -> Callable[[SkillPhase], None]:
         """Wrap ``step_cb`` so every rollout tick executes exact float32 VLA tape commands."""
-        if getattr(step_cb, "_f32_quantized", False):
+        if getattr(step_cb, "_f32_quantized", False) or getattr(
+            step_cb, "_f32_wrapped", False
+        ):
             return step_cb
 
         def _wrapped(phase: SkillPhase) -> None:
@@ -3108,6 +3111,7 @@ class TwoStageLongFlashPeeler:
             step_cb(phase)
 
         _wrapped._f32_quantized = True  # type: ignore[attr-defined]
+        _wrapped._f32_wrapped = True  # type: ignore[attr-defined]
         return _wrapped
 
     # ------------------------------------------------------------------ public entry points
@@ -3380,11 +3384,12 @@ class TwoStageLongFlashPeeler:
         metrics["episode_steps_50hz"] = len(steps)
         metrics["clips_broken"] = int(self.env.task.metrics.clips_broken)
         metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", True))
+        safety_ok = bool(metrics.get("safety_envelope_ok", True))
+        if (not failure_reason) and (not safety_ok):
+            failure_reason = _format_safety_envelope_failure(metrics)
         return RolloutResult(
             spec=spec,
-            success=bool(
-                (not failure_reason) and metrics.get("safety_envelope_ok", True)
-            ),
+            success=bool((not failure_reason) and safety_ok),
             steps=steps,
             init_qpos=init_qpos,
             init_qvel=init_qvel,

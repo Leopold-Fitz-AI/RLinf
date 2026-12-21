@@ -84,7 +84,9 @@ def _assert_zero_contacts(metrics: dict[str, object], context: str) -> None:
         "robot_plc_contacts",
         "robot_self_contacts",
     ):
-        assert int(metrics.get(key, 0)) == 0, f"{context}: expected {key}==0, got {metrics.get(key)}"
+        assert int(metrics.get(key, 0)) == 0, (
+            f"{context}: expected {key}==0, got {metrics.get(key)}"
+        )
 
 
 def test_overload_unload_velocity_opposes_tool_on_env_force() -> None:
@@ -106,7 +108,9 @@ def test_overload_unload_velocity_opposes_tool_on_env_force() -> None:
             min_z=0.14,
         )
         expected = -0.05 * 0.45 * (f_w / np.linalg.norm(f_w))
-        assert float(np.dot(v_cmd, f_w)) < 0.0, f"Expected unloading against +f_w={f_w}, got {v_cmd}"
+        assert float(np.dot(v_cmd, f_w)) < 0.0, (
+            f"Expected unloading against +f_w={f_w}, got {v_cmd}"
+        )
         assert np.allclose(v_cmd, expected, atol=1e-9)
 
     # Near table floor, clamp downward unloading while keeping horizontal opposition.
@@ -144,7 +148,9 @@ def test_short_solver_has_no_hidden_label_branching() -> None:
             found.append(f"attr:{node.attr}")
         elif isinstance(node, ast.Name) and node.id in forbidden:
             found.append(f"name:{node.id}")
-    assert not found, f"Hidden-label references found in short_flash_two_stage.py: {found}"
+    assert not found, (
+        f"Hidden-label references found in short_flash_two_stage.py: {found}"
+    )
 
     cfg = short_mod.TwoStageShortConfig()
     assert cfg.stage1_split_seams == 8
@@ -180,8 +186,12 @@ def test_quantize_commands_f32_preserves_hold_and_qd_explicit(
 
         peeler._quantize_commands_f32()
 
-        assert np.array_equal(env._q_cmd["L"], q_l_clipped.astype(np.float32).astype(np.float64))
-        assert np.array_equal(env._q_cmd["R"], q_r_clipped.astype(np.float32).astype(np.float64))
+        assert np.array_equal(
+            env._q_cmd["L"], q_l_clipped.astype(np.float32).astype(np.float64)
+        )
+        assert np.array_equal(
+            env._q_cmd["R"], q_r_clipped.astype(np.float32).astype(np.float64)
+        )
         assert env._grip_cmd_frac["L"] == float(np.float32(0.123456789))
         assert env._grip_cmd_frac["R"] == float(np.float32(0.876543219))
         assert "L" not in env._vel_ff_hold_arms
@@ -281,7 +291,9 @@ def test_two_stage_short_flash_full_detachment_and_replay(
                 peel_angle_deg=60.0,
             )
             branch_res = executor.run_from_snapshot(branch_spec, result.branch_snapshot)
-            assert branch_res.success, f"Branch continuation failed ({tag}): {branch_res.failure_reason}"
+            assert branch_res.success, (
+                f"Branch continuation failed ({tag}): {branch_res.failure_reason}"
+            )
             assert branch_res.metrics["broken_pos_y"] == 21
             assert branch_res.metrics["pos_y_sheet_tear"] is False
             assert branch_res.metrics["use_vel_ff"] is True

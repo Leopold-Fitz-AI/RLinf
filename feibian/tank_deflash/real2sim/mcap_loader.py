@@ -5,12 +5,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+try:
+    from rlinf.utils.logging import get_logger as _get_rlinf_logger
+
+    _LOGGER = _get_rlinf_logger()
+except Exception:
+    _LOGGER = logging.getLogger("real2sim.mcap_loader")
 
 REAL_JOINT_NAMES: tuple[str, ...] = (
     "lifter_pitch_1_joint",
@@ -48,12 +56,17 @@ CAM_TOPICS: dict[str, str] = {
 DEFAULT_STEREO_CALIB_PATH = (
     Path(__file__).resolve().parent / "calib" / "stereo_params.json"
 )
-DEFAULT_WRIST_INTRINSICS_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "batch_datagen"
-    / "calib"
-    / "wrist_intrinsics_6214.json"
+DEFAULT_STEREO_0980_CALIB_PATH = (
+    Path(__file__).resolve().parent / "calib" / "stereo_params_0980.json"
 )
+DEFAULT_WRIST_INTRINSICS_PATH = (
+    Path(__file__).resolve().parent / "calib" / "wrist_intrinsics_6214.json"
+)
+
+_WRIST_CAM_ALIASES: dict[str, str] = {
+    "wrist_left": "L_wrist_cam",
+    "wrist_right": "R_wrist_cam",
+}
 
 
 def _align_cdr(p: int, a: int) -> int:
@@ -179,7 +192,9 @@ def _try_import_cv2():
         return None
 
 
-def _pad_dist_coeffs_8(raw_dist: list[float] | tuple[float, ...] | np.ndarray) -> np.ndarray:
+def _pad_dist_coeffs_8(
+    raw_dist: list[float] | tuple[float, ...] | np.ndarray,
+) -> np.ndarray:
     dist = np.zeros(8, dtype=np.float64)
     arr = np.asarray(raw_dist, dtype=np.float64).ravel()
     n = min(arr.size, 8)
@@ -294,12 +309,18 @@ class StereoLeftUndistorter:
     k_new: np.ndarray
     map1: np.ndarray | None
     map2: np.ndarray | None
-    roi_xyxy: tuple[int, int, int, int]  # (x0, y0, x1, y1) on undistorted/rectified frame
+    roi_xyxy: tuple[
+        int, int, int, int
+    ]  # (x0, y0, x1, y1) on undistorted/rectified frame
     raw_size: tuple[int, int] = (1280, 720)
     cam_key: str = "camR"
     input_is_rectified: bool = False
     np_map_x: np.ndarray | None = None
     np_map_y: np.ndarray | None = None
+    top_crop_frac: float = 0.28
+    bottom_crop_frac: float = 0.0
+    side_crop_frac: float = 0.298
+    strict: bool = False
 
     @classmethod
     def from_json(
@@ -312,6 +333,8 @@ class StereoLeftUndistorter:
         isotropic: bool = True,
         input_is_rectified: bool | None = None,
         use_publish_params_fov: bool = True,
+        bottom_crop_frac: float = 0.0,
+        strict: bool = False,
     ) -> "StereoLeftUndistorter":
         """Build undistorter/cropper from a station ``stereo_params*.json`` file.
 
@@ -320,7 +343,15 @@ class StereoLeftUndistorter:
         ``publish_is_rectified=True``), preventing both double-undistortion and the
         15.89 deg FOV mismatch between ``camL.fy`` (74.17 deg) and ``publish_params.fy`` (90.06 deg).
         """
-        data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+        calib_p = Path(calib_path)
+        if not calib_p.is_file():
+            _LOGGER.warning(
+                "Stereo calibration JSON missing at %s; cannot undistort stereo frames.",
+                calib_p,
+            )
+            raise FileNotFoundError(f"Stereo calibration JSON not found: {calib_p}")
+
+        data = json.loads(calib_p.read_text(encoding="utf-8"))
         pub = data.get("publish_params") or {}
         resolved_key = _resolve_stereo_cam_key(data, cam_key)
         c = data[resolved_key]
@@ -332,10 +363,18 @@ class StereoLeftUndistorter:
             else bool(input_is_rectified)
         )
 
-        x0 = int(round(w * side_crop_frac))
-        x1 = int(round(w * (1.0 - side_crop_frac)))
-        y0 = int(round(h * top_crop_frac))
-        y1 = h
+        top_f = float(top_crop_frac)
+        bot_f = float(bottom_crop_frac)
+        side_f = float(side_crop_frac)
+        x0 = int(round(w * side_f))
+        x1 = int(round(w * (1.0 - side_f)))
+        y0 = int(round(h * top_f))
+        y1 = int(round(h * (1.0 - bot_f)))
+        if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+            raise ValueError(
+                f"Invalid stereo crop fractions (top={top_f}, bottom={bot_f}, side={side_f}) "
+                f"for frame {(w, h)}: roi={(x0, y0, x1, y1)}"
+            )
 
         if is_rectified:
             src = pub if (pub.get("fx") and pub.get("fy")) else c
@@ -358,6 +397,10 @@ class StereoLeftUndistorter:
                 input_is_rectified=True,
                 np_map_x=None,
                 np_map_y=None,
+                top_crop_frac=top_f,
+                bottom_crop_frac=bot_f,
+                side_crop_frac=side_f,
+                strict=bool(strict),
             )
 
         k_raw = np.array(
@@ -402,6 +445,19 @@ class StereoLeftUndistorter:
             input_is_rectified=False,
             np_map_x=np_map_x,
             np_map_y=np_map_y,
+            top_crop_frac=top_f,
+            bottom_crop_frac=bot_f,
+            side_crop_frac=side_f,
+            strict=bool(strict),
+        )
+
+    @property
+    def undistort_active(self) -> bool:
+        """True when raw-frame undistortion maps are active (False for rectified pass-through)."""
+        if self.input_is_rectified:
+            return False
+        return (self.map1 is not None and self.map2 is not None) or (
+            self.np_map_x is not None and self.np_map_y is not None
         )
 
     @property
@@ -426,14 +482,21 @@ class StereoLeftUndistorter:
         if self.input_is_rectified:
             return np.ascontiguousarray(rgb)
         if (rgb.shape[1], rgb.shape[0]) != self.raw_size:
-            raise ValueError(
-                f"Expected stereo image of size {self.raw_size} (W,H), got {(rgb.shape[1], rgb.shape[0])}"
+            msg = (
+                f"Expected stereo image of size {self.raw_size} (W,H), "
+                f"got {(rgb.shape[1], rgb.shape[0])}"
             )
+            _LOGGER.warning("%s; cannot undistort mismatched raw stereo frame.", msg)
+            raise ValueError(msg)
         cv2 = _try_import_cv2()
         if cv2 is not None and self.map1 is not None and self.map2 is not None:
             return cv2.remap(rgb, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
         if self.np_map_x is not None and self.np_map_y is not None:
             return _numpy_bilinear_remap(rgb, self.np_map_x, self.np_map_y)
+        msg = "StereoLeftUndistorter has no undistortion maps with input_is_rectified=False"
+        _LOGGER.warning("%s; returning raw un-undistorted frame.", msg)
+        if self.strict:
+            raise RuntimeError(msg)
         return np.ascontiguousarray(rgb)
 
     def crop_rendered(self, full_rgb: np.ndarray) -> np.ndarray:
@@ -449,8 +512,10 @@ class StereoLeftUndistorter:
 
     def undistort_and_crop(self, rgb: np.ndarray) -> np.ndarray:
         undist = self.undistort(rgb)
-        x0, y0, x1, y1 = self.roi_xyxy
-        return undist[y0:y1, x0:x1]
+        if (undist.shape[1], undist.shape[0]) == self.raw_size:
+            x0, y0, x1, y1 = self.roi_xyxy
+            return np.ascontiguousarray(undist[y0:y1, x0:x1])
+        return np.ascontiguousarray(self.crop_rendered(undist))
 
 
 @dataclass(frozen=True)
@@ -475,12 +540,17 @@ class D405WristUndistorter:
         isotropic: bool = True,
     ) -> "D405WristUndistorter":
         """Load D405 ``K``/``D`` distortion parameters for ``L_wrist_cam`` or ``R_wrist_cam``."""
-        data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
-        if cam_name not in data:
+        calib_p = Path(calib_path)
+        if not calib_p.is_file():
+            _LOGGER.warning("D405 wrist intrinsics JSON missing at %s.", calib_p)
+            raise FileNotFoundError(f"D405 wrist intrinsics JSON not found: {calib_p}")
+        data = json.loads(calib_p.read_text(encoding="utf-8"))
+        resolved_cam = _WRIST_CAM_ALIASES.get(cam_name, cam_name)
+        if resolved_cam not in data:
             raise KeyError(
-                f"Wrist camera {cam_name!r} not found in {calib_path} (available: {sorted(data.keys())})"
+                f"Wrist camera {cam_name!r} not found in {calib_p} (available: {sorted(data.keys())})"
             )
-        entry = data[cam_name]
+        entry = data[resolved_cam]
         w = int(entry.get("width", 640))
         h = int(entry.get("height", 480))
         k_raw = np.asarray(entry["K"], dtype=np.float64).reshape(3, 3)
@@ -506,7 +576,7 @@ class D405WristUndistorter:
             np_map_x, np_map_y = _build_numpy_undistort_maps(k_raw, dist, k_new, (w, h))
 
         return cls(
-            cam_name=cam_name,
+            cam_name=resolved_cam,
             k_raw=k_raw,
             dist=dist,
             k_new=k_new,
@@ -524,14 +594,21 @@ class D405WristUndistorter:
 
     def undistort(self, rgb: np.ndarray) -> np.ndarray:
         if (rgb.shape[1], rgb.shape[0]) != self.raw_size:
-            raise ValueError(
-                f"Expected wrist image of size {self.raw_size} (W,H), got {(rgb.shape[1], rgb.shape[0])}"
+            msg = (
+                f"Expected wrist image of size {self.raw_size} (W,H), "
+                f"got {(rgb.shape[1], rgb.shape[0])}"
             )
+            _LOGGER.warning("%s for %s.", msg, self.cam_name)
+            raise ValueError(msg)
         cv2 = _try_import_cv2()
         if cv2 is not None and self.map1 is not None and self.map2 is not None:
             return cv2.remap(rgb, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
         if self.np_map_x is not None and self.np_map_y is not None:
             return _numpy_bilinear_remap(rgb, self.np_map_x, self.np_map_y)
+        _LOGGER.warning(
+            "D405WristUndistorter(%s) has no remap tables; returning raw frame.",
+            self.cam_name,
+        )
         return np.ascontiguousarray(rgb)
 
 
@@ -629,7 +706,10 @@ def load_real_episode(
                         dq[col] = dqv
                         tau[col] = tv
                         if expected_mit_gains is not None:
-                            expected = (expected_mit_gains[0][col], expected_mit_gains[1][col])
+                            expected = (
+                                expected_mit_gains[0][col],
+                                expected_mit_gains[1][col],
+                            )
                             if (kpv, kdv) != expected:
                                 raise ValueError(
                                     f"MIT gain mismatch in {p} at {ht:.6f}s, joint {jid}: "

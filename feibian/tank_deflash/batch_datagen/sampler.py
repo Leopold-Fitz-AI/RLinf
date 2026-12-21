@@ -91,7 +91,9 @@ def _sample_categorical(
     w = np.asarray(weights, dtype=np.float64)
     total = float(np.sum(w))
     if total <= 0.0 or not math.isfinite(total):
-        raise ValueError(f"Categorical weights must sum to a positive finite value, got {weights!r}")
+        raise ValueError(
+            f"Categorical weights must sum to a positive finite value, got {weights!r}"
+        )
     cdf = np.cumsum(w / total)
     idx = int(np.searchsorted(cdf, float(np.clip(u, 0.0, 1.0 - 1e-12)), side="right"))
     idx = min(idx, len(choices) - 1)
@@ -123,7 +125,9 @@ def _center_yaw_for_skill(skill: SkillKind) -> float:
 
 def _derive_episode_seed(base_seed: int, index: int, salt: int = 0) -> int:
     """Deterministic 31-bit non-negative seed derived from (base_seed, index, salt)."""
-    seq = np.random.SeedSequence([int(base_seed) & 0xFFFFFFFF, int(index) & 0xFFFFFFFF, int(salt) & 0xFFFFFFFF])
+    seq = np.random.SeedSequence(
+        [int(base_seed) & 0xFFFFFFFF, int(index) & 0xFFFFFFFF, int(salt) & 0xFFFFFFFF]
+    )
     return int(seq.generate_state(1, dtype=np.uint32)[0] & 0x7FFFFFFF)
 
 
@@ -165,7 +169,9 @@ def make_branch_specs(
         raise ValueError(f"num_branches must be >= 1, got {num_branches}")
 
     dr_spec = dr if dr is not None else PhysicsDRSpec()
-    base_ep_id = parent.episode_id if start_episode_id is None else int(start_episode_id)
+    base_ep_id = (
+        parent.episode_id if start_episode_id is None else int(start_episode_id)
+    )
     root_parent_id = parent.parent_episode_id
 
     branch0 = replace(
@@ -182,7 +188,9 @@ def make_branch_specs(
     engine = qmc.Sobol(
         d=4,
         scramble=True,
-        rng=np.random.default_rng(_derive_episode_seed(parent.seed, root_parent_id, salt=7919)),
+        rng=np.random.default_rng(
+            _derive_episode_seed(parent.seed, root_parent_id, salt=7919)
+        ),
     )
     samples = engine.random_base2(m)[:extra]
 
@@ -263,10 +271,22 @@ def load_dagger_seeds(
 
     for seed_idx, entry in enumerate(payload["seeds"]):
         if not isinstance(entry, dict):
-            raise ValueError(f"DAgger seed entry #{seed_idx} must be a dict, got {type(entry).__name__}")
+            raise ValueError(
+                f"DAgger seed entry #{seed_idx} must be a dict, got {type(entry).__name__}"
+            )
 
         # If the entry itself is already a complete EpisodeSpec dict, load directly.
-        if all(k in entry for k in ("skill", "station", "control_mode", "tank_x", "tank_y", "tank_yaw_rad")):
+        if all(
+            k in entry
+            for k in (
+                "skill",
+                "station",
+                "control_mode",
+                "tank_x",
+                "tank_y",
+                "tank_yaw_rad",
+            )
+        ):
             spec = EpisodeSpec.from_dict(entry)
             specs.append(spec)
             ep_id = max(ep_id, spec.episode_id + 1)
@@ -282,8 +302,16 @@ def load_dagger_seeds(
 
         overrides = entry.get("suggested_dr_overrides") or {}
         xy_jit = overrides.get("tank_xy_jitter_m", [0.04, 0.04])
-        dx_jit = float(xy_jit[0]) if isinstance(xy_jit, (list, tuple)) and len(xy_jit) >= 1 else 0.04
-        dy_jit = float(xy_jit[1]) if isinstance(xy_jit, (list, tuple)) and len(xy_jit) >= 2 else dx_jit
+        dx_jit = (
+            float(xy_jit[0])
+            if isinstance(xy_jit, (list, tuple)) and len(xy_jit) >= 1
+            else 0.04
+        )
+        dy_jit = (
+            float(xy_jit[1])
+            if isinstance(xy_jit, (list, tuple)) and len(xy_jit) >= 2
+            else dx_jit
+        )
         yaw_jit_deg = float(overrides.get("tank_yaw_jitter_deg", 8.0))
         n_traj = max(1, int(overrides.get("n_recovery_trajectories", 1)))
 
@@ -297,7 +325,9 @@ def load_dagger_seeds(
         qmc_engine = qmc.Sobol(
             d=_QMC_DIM,
             scramble=True,
-            rng=np.random.default_rng(_derive_episode_seed(base_seed, seed_idx, salt=31337)),
+            rng=np.random.default_rng(
+                _derive_episode_seed(base_seed, seed_idx, salt=31337)
+            ),
         )
         u_batch = qmc_engine.random_base2(m)[:n_traj]
 
@@ -305,7 +335,9 @@ def load_dagger_seeds(
             u = u_batch[j]
             tx = float(tx0 + _lerp(float(u[0]), -dx_jit, dx_jit))
             ty = float(ty0 + _lerp(float(u[1]), -dy_jit, dy_jit))
-            tyaw = float(yaw0_rad + math.radians(_lerp(float(u[2]), -yaw_jit_deg, yaw_jit_deg)))
+            tyaw = float(
+                yaw0_rad + math.radians(_lerp(float(u[2]), -yaw_jit_deg, yaw_jit_deg))
+            )
 
             rec_kind = _ACTIVE_RECOVERY_KINDS[j % len(_ACTIVE_RECOVERY_KINDS)]
             if "recovery_kind" in entry:
@@ -331,25 +363,47 @@ def load_dagger_seeds(
                     thermal_state=str(
                         entry.get(
                             "thermal_state",
-                            _sample_categorical(float(u[3]), dr.thermal_states, dr.thermal_weights),
+                            _sample_categorical(
+                                float(u[3]), dr.thermal_states, dr.thermal_weights
+                            ),
                         )
                     ),
                     adhesion_level=str(
                         entry.get(
                             "adhesion_level",
-                            _sample_categorical(float(u[4]), dr.adhesion_levels, dr.adhesion_weights),
+                            _sample_categorical(
+                                float(u[4]), dr.adhesion_levels, dr.adhesion_weights
+                            ),
                         )
                     ),
-                    table_friction=round(_lerp(float(u[5]), *dr.table_friction_range), 5),
+                    table_friction=round(
+                        _lerp(float(u[5]), *dr.table_friction_range), 5
+                    ),
                     pad_friction=round(_lerp(float(u[6]), *dr.pad_friction_range), 5),
-                    pad_solref_time=round(_lerp(float(u[7]), *dr.pad_solref_time_range), 5),
-                    peel_angle_deg=round(_lerp(float(u[8]), *dr.peel_angle_deg_range), 3),
-                    peel_speed_scale=round(_lerp(float(u[9]), *dr.peel_speed_scale_range), 4),
-                    clamp_col_offset=_sample_int_inclusive(float(u[10]), *dr.clamp_col_offset_range),
-                    brace_force_target_n=round(_lerp(float(u[11]), *dr.brace_force_target_range_n), 3),
-                    gripper_deadtime_s=round(_lerp(float(u[12]), *dr.gripper_deadtime_s_range), 5),
-                    gripper_speed_mps=round(_lerp(float(u[13]), *dr.gripper_speed_mps_range), 5),
-                    sticky_force_scale=round(_lerp(float(u[14]), *dr.sticky_force_scale_range), 4),
+                    pad_solref_time=round(
+                        _lerp(float(u[7]), *dr.pad_solref_time_range), 5
+                    ),
+                    peel_angle_deg=round(
+                        _lerp(float(u[8]), *dr.peel_angle_deg_range), 3
+                    ),
+                    peel_speed_scale=round(
+                        _lerp(float(u[9]), *dr.peel_speed_scale_range), 4
+                    ),
+                    clamp_col_offset=_sample_int_inclusive(
+                        float(u[10]), *dr.clamp_col_offset_range
+                    ),
+                    brace_force_target_n=round(
+                        _lerp(float(u[11]), *dr.brace_force_target_range_n), 3
+                    ),
+                    gripper_deadtime_s=round(
+                        _lerp(float(u[12]), *dr.gripper_deadtime_s_range), 5
+                    ),
+                    gripper_speed_mps=round(
+                        _lerp(float(u[13]), *dr.gripper_speed_mps_range), 5
+                    ),
+                    sticky_force_scale=round(
+                        _lerp(float(u[14]), *dr.sticky_force_scale_range), 4
+                    ),
                     recovery_kind=rec_kind,
                     approach_offset_xyz_m=approach_offset,
                     target_peel_seams=target_seams,
@@ -376,7 +430,9 @@ class FeasibleStratifiedSampler:
         start_episode_id: int = 0,
     ) -> None:
         if method not in ("sobol", "lhs"):
-            raise ValueError(f"Unsupported QMC method {method!r}; expected 'sobol' or 'lhs'")
+            raise ValueError(
+                f"Unsupported QMC method {method!r}; expected 'sobol' or 'lhs'"
+            )
         if not cfg.skills:
             raise ValueError("BatchGenConfig.skills must be non-empty")
 
@@ -386,7 +442,9 @@ class FeasibleStratifiedSampler:
         self.reachability_fn = reachability_fn
         self.filter_dagger_seeds = bool(filter_dagger_seeds)
         self._skills: tuple[SkillKind, ...] = tuple(cfg.skills)
-        self._station_spec = resolve_station_spec(cfg.station, assets_root=cfg.assets_root)
+        self._station_spec = resolve_station_spec(
+            cfg.station, assets_root=cfg.assets_root
+        )
         self._nominal_tank_xy: tuple[float, float] = (
             float(self._station_spec.nominal_tank_xy_yaw[0]),
             float(self._station_spec.nominal_tank_xy_yaw[1]),
@@ -401,15 +459,21 @@ class FeasibleStratifiedSampler:
         self._qmc_pos: dict[SkillKind, int] = {}
         self._qmc_chunk_pow2 = 6  # 64 points per power-of-2 batch
         for idx, skill in enumerate(self._skills):
-            rng = np.random.default_rng(_derive_episode_seed(cfg.base_seed, idx, salt=9187))
+            rng = np.random.default_rng(
+                _derive_episode_seed(cfg.base_seed, idx, salt=9187)
+            )
             if method == "sobol":
                 self._qmc_engines[skill] = qmc.Sobol(d=_QMC_DIM, scramble=True, rng=rng)
             else:
-                self._qmc_engines[skill] = qmc.LatinHypercube(d=_QMC_DIM, scramble=True, rng=rng)
+                self._qmc_engines[skill] = qmc.LatinHypercube(
+                    d=_QMC_DIM, scramble=True, rng=rng
+                )
             self._qmc_buffers[skill] = np.empty((0, _QMC_DIM), dtype=np.float64)
             self._qmc_pos[skill] = 0
 
-        self._dagger_queue: list[EpisodeSpec] = list(dagger_seeds) if dagger_seeds else []
+        self._dagger_queue: list[EpisodeSpec] = (
+            list(dagger_seeds) if dagger_seeds else []
+        )
         self._dagger_cursor = 0
 
         # Pre-filter telemetry stats.
@@ -438,7 +502,9 @@ class FeasibleStratifiedSampler:
         self._qmc_pos[skill] = pos + 1
         return buf[pos]
 
-    def _build_candidate_spec(self, skill: SkillKind, u: np.ndarray, ep_id: int) -> EpisodeSpec:
+    def _build_candidate_spec(
+        self, skill: SkillKind, u: np.ndarray, ep_id: int
+    ) -> EpisodeSpec:
         dr = self.dr
         base_se2 = self._station_spec.get_base_se2(skill)
         basin = self._station_spec.get_basin(skill)
@@ -447,15 +513,31 @@ class FeasibleStratifiedSampler:
             # Wide production drop distribution shifted to the station's South nominal center.
             shift_x = basin.center_x - 0.90
             shift_y = basin.center_y - (-0.24)
-            tx = _lerp(float(u[0]), dr.funnel_south_x_range[0] + shift_x, dr.funnel_south_x_range[1] + shift_x)
-            ty = _lerp(float(u[1]), dr.funnel_south_y_range[0] + shift_y, dr.funnel_south_y_range[1] + shift_y)
+            tx = _lerp(
+                float(u[0]),
+                dr.funnel_south_x_range[0] + shift_x,
+                dr.funnel_south_x_range[1] + shift_x,
+            )
+            ty = _lerp(
+                float(u[1]),
+                dr.funnel_south_y_range[0] + shift_y,
+                dr.funnel_south_y_range[1] + shift_y,
+            )
             tyaw = math.radians(_lerp(float(u[2]), *dr.funnel_south_yaw_deg_range))
         elif skill in (SkillKind.FUNNEL_WEST_ALIGN, SkillKind.CHAINED_WEST_CYCLE):
             # Wide skewed west-side distribution shifted to the station's West nominal center.
             shift_x = basin.center_x - 0.96
             shift_y = basin.center_y - 0.0
-            tx = _lerp(float(u[0]), dr.funnel_west_x_range[0] + shift_x, dr.funnel_west_x_range[1] + shift_x)
-            ty = _lerp(float(u[1]), dr.funnel_west_y_range[0] + shift_y, dr.funnel_west_y_range[1] + shift_y)
+            tx = _lerp(
+                float(u[0]),
+                dr.funnel_west_x_range[0] + shift_x,
+                dr.funnel_west_x_range[1] + shift_x,
+            )
+            ty = _lerp(
+                float(u[1]),
+                dr.funnel_west_y_range[0] + shift_y,
+                dr.funnel_west_y_range[1] + shift_y,
+            )
             tyaw = math.radians(_lerp(float(u[2]), *dr.funnel_west_yaw_deg_range))
         elif skill in (
             SkillKind.PEEL_LONG_FIXED,
@@ -478,7 +560,9 @@ class FeasibleStratifiedSampler:
             hyaw_deg = min(peel_basin.half_yaw_deg, dr.peel_basin_half_yaw_deg)
             tx = peel_basin.center_x + _lerp(float(u[0]), -hx, hx)
             ty = peel_basin.center_y + _lerp(float(u[1]), -hy, hy)
-            tyaw = peel_basin.center_yaw_rad + math.radians(_lerp(float(u[2]), -hyaw_deg, hyaw_deg))
+            tyaw = peel_basin.center_yaw_rad + math.radians(
+                _lerp(float(u[2]), -hyaw_deg, hyaw_deg)
+            )
         else:
             nx, ny = self._nominal_tank_xy
             shift_x = nx - 0.90
@@ -501,7 +585,9 @@ class FeasibleStratifiedSampler:
                 min_offset = 0.065
                 if dist < min_offset:
                     if dist < 1e-6:
-                        ang = -math.pi * float(u[16])  # lower hemisphere (south / left / right)
+                        ang = -math.pi * float(
+                            u[16]
+                        )  # lower hemisphere (south / left / right)
                         ux_d, uy_d = math.cos(ang), math.sin(ang)
                     else:
                         ux_d, uy_d = dx / dist, dy / dist
@@ -510,7 +596,9 @@ class FeasibleStratifiedSampler:
                     ty = float(np.clip(ny + uy_d * target_r, y_lo_align, y_hi_align))
                     rem_dy = ty - ny
                     if math.hypot(tx - nx, rem_dy) < min_offset:
-                        req_dx = math.sqrt(max(0.0, min_offset * min_offset - rem_dy * rem_dy))
+                        req_dx = math.sqrt(
+                            max(0.0, min_offset * min_offset - rem_dy * rem_dy)
+                        )
                         sign_x = 1.0 if ux_d >= 0.0 else -1.0
                         cand_x = nx + sign_x * req_dx
                         if x_lo <= cand_x <= x_hi:
@@ -521,14 +609,20 @@ class FeasibleStratifiedSampler:
             yaw_jitter_rad = math.radians(_lerp(float(u[2]), *dr.tank_yaw_deg_range))
             tyaw = yaw_center + yaw_jitter_rad
 
-        thermal = _sample_categorical(float(u[3]), dr.thermal_states, dr.thermal_weights)
-        adhesion = _sample_categorical(float(u[4]), dr.adhesion_levels, dr.adhesion_weights)
+        thermal = _sample_categorical(
+            float(u[3]), dr.thermal_states, dr.thermal_weights
+        )
+        adhesion = _sample_categorical(
+            float(u[4]), dr.adhesion_levels, dr.adhesion_weights
+        )
         table_fric = _lerp(float(u[5]), *dr.table_friction_range)
         pad_fric = _lerp(float(u[6]), *dr.pad_friction_range)
         pad_solref = _lerp(float(u[7]), *dr.pad_solref_time_range)
         peel_angle = _lerp(float(u[8]), *dr.peel_angle_deg_range)
         peel_speed = _lerp(float(u[9]), *dr.peel_speed_scale_range)
-        clamp_col_offset = _sample_int_inclusive(float(u[10]), *dr.clamp_col_offset_range)
+        clamp_col_offset = _sample_int_inclusive(
+            float(u[10]), *dr.clamp_col_offset_range
+        )
         brace_force = _lerp(float(u[11]), *dr.brace_force_target_range_n)
         grip_deadtime = _lerp(float(u[12]), *dr.gripper_deadtime_s_range)
         grip_speed = _lerp(float(u[13]), *dr.gripper_speed_mps_range)
@@ -538,11 +632,17 @@ class FeasibleStratifiedSampler:
         if skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.FUNNEL_WEST_ALIGN):
             recovery_kind = RecoveryKind.NONE
         elif skill == SkillKind.RECOVERY_PEEL:
-            rec_idx = min(len(_ACTIVE_RECOVERY_KINDS) - 1, int(u_rec * len(_ACTIVE_RECOVERY_KINDS)))
+            rec_idx = min(
+                len(_ACTIVE_RECOVERY_KINDS) - 1,
+                int(u_rec * len(_ACTIVE_RECOVERY_KINDS)),
+            )
             recovery_kind = _ACTIVE_RECOVERY_KINDS[rec_idx]
         elif dr.recovery_prob > 0.0 and u_rec < dr.recovery_prob:
             scaled = u_rec / max(dr.recovery_prob, 1e-12)
-            rec_idx = min(len(_ACTIVE_RECOVERY_KINDS) - 1, int(scaled * len(_ACTIVE_RECOVERY_KINDS)))
+            rec_idx = min(
+                len(_ACTIVE_RECOVERY_KINDS) - 1,
+                int(scaled * len(_ACTIVE_RECOVERY_KINDS)),
+            )
             recovery_kind = _ACTIVE_RECOVERY_KINDS[rec_idx]
         else:
             recovery_kind = RecoveryKind.NONE
@@ -553,7 +653,9 @@ class FeasibleStratifiedSampler:
             else (0.0, 0.0, 0.0)
         )
 
-        ep_seed = _derive_episode_seed(self.cfg.base_seed, self._candidate_index, salt=17)
+        ep_seed = _derive_episode_seed(
+            self.cfg.base_seed, self._candidate_index, salt=17
+        )
         self._candidate_index += 1
 
         return EpisodeSpec(
@@ -589,7 +691,9 @@ class FeasibleStratifiedSampler:
         if self.reachability_fn is None:
             return True, {}
         t0 = time.perf_counter()
-        ok, info = self.reachability_fn(spec.tank_x, spec.tank_y, spec.tank_yaw_rad, spec.skill)
+        ok, info = self.reachability_fn(
+            spec.tank_x, spec.tank_y, spec.tank_yaw_rad, spec.skill
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._prefilter_total_ms += elapsed_ms
         self._prefilter_calls += 1
@@ -614,7 +718,9 @@ class FeasibleStratifiedSampler:
             self._total_candidates += 1
 
             ep_id = self._next_episode_id
-            candidate = replace(raw, episode_id=ep_id, parent_episode_id=ep_id, branch_index=0)
+            candidate = replace(
+                raw, episode_id=ep_id, parent_episode_id=ep_id, branch_index=0
+            )
 
             if self.filter_dagger_seeds and self.reachability_fn is not None:
                 ok, info = self._check_feasible(candidate)

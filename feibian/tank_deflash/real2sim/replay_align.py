@@ -97,7 +97,9 @@ def replay_episode_open_loop(
     mujoco.mj_forward(model, data)
 
     dt = float(model.opt.timestep)  # 0.002 s (500 Hz)
-    t_end = ep.duration_s if max_duration_s is None else min(ep.duration_s, max_duration_s)
+    t_end = (
+        ep.duration_s if max_duration_s is None else min(ep.duration_s, max_duration_s)
+    )
     eval_mask = ep.state_t <= t_end
     eval_t = ep.state_t[eval_mask]
     eval_q_real = ep.state_q[eval_mask][:, list(ARM_IDS)]
@@ -133,7 +135,9 @@ def replay_episode_open_loop(
                 while gc_idx[side] < len(gct) and gct[gc_idx[side]] <= t_sim:
                     grip_target[side] = float(ep.grip_cmd_pos[side][gc_idx[side]])
                     gc_idx[side] += 1
-                qf = map_real_grip_to_finger_q(grip_target[side], b.finger_open, b.finger_closed)
+                qf = map_real_grip_to_finger_q(
+                    grip_target[side], b.finger_open, b.finger_closed
+                )
                 data.ctrl[b.finger_act[side][0]] = qf
                 data.ctrl[b.finger_act[side][1]] = qf
 
@@ -289,7 +293,9 @@ def render_visual_overlay_sheet(
     """Render 3 cameras at identical q_real and alpha-blend over real decoded MCAP frames."""
     import cv2
 
-    assert ep.cam_h264 is not None, "Load episode with load_video_bytes=True for visual overlay"
+    assert ep.cam_h264 is not None, (
+        "Load episode with load_video_bytes=True for visual overlay"
+    )
     b_bef = build_real2sim_model(params_before)
     b_aft = build_real2sim_model(params_after)
 
@@ -301,7 +307,15 @@ def render_visual_overlay_sheet(
         "R_wrist_cam": (640, 480),
     }
 
-    def _render_at_q(b: SimBindings, q20: np.ndarray, g_l: float, g_r: float, cam: str, w: int, h: int) -> np.ndarray:
+    def _render_at_q(
+        b: SimBindings,
+        q20: np.ndarray,
+        g_l: float,
+        g_r: float,
+        cam: str,
+        w: int,
+        h: int,
+    ) -> np.ndarray:
         mujoco.mj_resetData(b.model, b.data)
         b.data.qpos[b.joint_qadr] = q20
         for side, gm in (("L", g_l), ("R", g_r)):
@@ -316,9 +330,13 @@ def render_visual_overlay_sheet(
         finally:
             renderer.close()
 
-    def _edge_overlay(real_rgb: np.ndarray, sim_rgb: np.ndarray) -> tuple[np.ndarray, float]:
+    def _edge_overlay(
+        real_rgb: np.ndarray, sim_rgb: np.ndarray
+    ) -> tuple[np.ndarray, float]:
         # Alpha blend 55% real + 45% sim, plus green sim-Canny edges for crisp alignment check
-        blend = (0.55 * real_rgb.astype(np.float32) + 0.45 * sim_rgb.astype(np.float32)).astype(np.uint8)
+        blend = (
+            0.55 * real_rgb.astype(np.float32) + 0.45 * sim_rgb.astype(np.float32)
+        ).astype(np.uint8)
         g_real = cv2.cvtColor(real_rgb, cv2.COLOR_RGB2GRAY)
         g_sim = cv2.cvtColor(sim_rgb, cv2.COLOR_RGB2GRAY)
         e_real = cv2.Canny(g_real, 60, 140)
@@ -338,13 +356,19 @@ def render_visual_overlay_sheet(
     t_pick = sample_times_s[1]
     s_idx = int(np.argmin(np.abs(ep.state_t - t_pick)))
     q20 = ep.state_q[s_idx]
-    g_l = float(ep.grip_state_pos["L"][np.argmin(np.abs(ep.grip_state_t["L"] - t_pick))])
-    g_r = float(ep.grip_state_pos["R"][np.argmin(np.abs(ep.grip_state_t["R"] - t_pick))])
+    g_l = float(
+        ep.grip_state_pos["L"][np.argmin(np.abs(ep.grip_state_t["L"] - t_pick))]
+    )
+    g_r = float(
+        ep.grip_state_pos["R"][np.argmin(np.abs(ep.grip_state_t["R"] - t_pick))]
+    )
 
     tile_w, tile_h = 400, 270
     pad = 10
     hdr_h = 34
-    canvas = Image.new("RGB", (3 * tile_w + 4 * pad + 150, 3 * (tile_h + hdr_h) + pad), (18, 20, 24))
+    canvas = Image.new(
+        "RGB", (3 * tile_w + 4 * pad + 150, 3 * (tile_h + hdr_h) + pad), (18, 20, 24)
+    )
     draw = ImageDraw.Draw(canvas)
 
     edge_scores: dict[str, Any] = {}
@@ -354,7 +378,9 @@ def render_visual_overlay_sheet(
         rw, rh = cam_render_sizes[cam]
         if cam == "head_cam":
             real_undist = undistorter.undistort(raw_real)
-            real_resized = cv2.resize(real_undist, (rw, rh), interpolation=cv2.INTER_AREA)
+            real_resized = cv2.resize(
+                real_undist, (rw, rh), interpolation=cv2.INTER_AREA
+            )
         else:
             real_resized = cv2.resize(raw_real, (rw, rh), interpolation=cv2.INTER_AREA)
 
@@ -370,15 +396,27 @@ def render_visual_overlay_sheet(
         }
 
         y0 = pad + row_i * (tile_h + hdr_h)
-        draw.text((10, y0 + hdr_h + tile_h // 2 - 12), f"{cam}\nt={ep.cam_t[cam][c_idx]:.1f}s", fill=(230, 235, 245))
+        draw.text(
+            (10, y0 + hdr_h + tile_h // 2 - 12),
+            f"{cam}\nt={ep.cam_t[cam][c_idx]:.1f}s",
+            fill=(230, 235, 245),
+        )
         panels = [
-            (f"Real ({'undist ' if cam=='head_cam' else ''}{rw}x{rh})", real_resized),
-            (f"Overlay BEFORE (fovy={b_bef.model.cam_fovy[mujoco.mj_name2id(b_bef.model, mujoco.mjtObj.mjOBJ_CAMERA, cam)]:.1f}d, score={sc_bef:.3f})", ov_bef),
-            (f"Overlay AFTER (fovy={b_aft.model.cam_fovy[mujoco.mj_name2id(b_aft.model, mujoco.mjtObj.mjOBJ_CAMERA, cam)]:.1f}d, score={sc_aft:.3f})", ov_aft),
+            (f"Real ({'undist ' if cam == 'head_cam' else ''}{rw}x{rh})", real_resized),
+            (
+                f"Overlay BEFORE (fovy={b_bef.model.cam_fovy[mujoco.mj_name2id(b_bef.model, mujoco.mjtObj.mjOBJ_CAMERA, cam)]:.1f}d, score={sc_bef:.3f})",
+                ov_bef,
+            ),
+            (
+                f"Overlay AFTER (fovy={b_aft.model.cam_fovy[mujoco.mj_name2id(b_aft.model, mujoco.mjtObj.mjOBJ_CAMERA, cam)]:.1f}d, score={sc_aft:.3f})",
+                ov_aft,
+            ),
         ]
         for col_i, (label, img_arr) in enumerate(panels):
             x0 = 150 + pad + col_i * (tile_w + pad)
-            im = Image.fromarray(img_arr).resize((tile_w, tile_h), Image.Resampling.BILINEAR)
+            im = Image.fromarray(img_arr).resize(
+                (tile_w, tile_h), Image.Resampling.BILINEAR
+            )
             canvas.paste(im, (x0, y0 + hdr_h))
             draw.text((x0 + 4, y0 + 10), label, fill=(205, 225, 255))
 
@@ -387,10 +425,17 @@ def render_visual_overlay_sheet(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage-1 Real2Sim open-loop replay & baseline audit.")
+    parser = argparse.ArgumentParser(
+        description="Stage-1 Real2Sim open-loop replay & baseline audit."
+    )
     parser.add_argument("--mcap-dir", type=Path, default=DEFAULT_MCAP_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--max-dur", type=float, default=None, help="Optional cap on replay duration (s)")
+    parser.add_argument(
+        "--max-dur",
+        type=float,
+        default=None,
+        help="Optional cap on replay duration (s)",
+    )
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -399,7 +444,9 @@ def main() -> None:
         raise FileNotFoundError(f"No .mcap files found in {args.mcap_dir}")
 
     undist = StereoLeftUndistorter.from_json(DEFAULT_STEREO_CALIB_PATH)
-    print(f"Real stereo_left undistorted full_fovy={undist.full_fovy_deg:.2f} deg, cropped_fovy={undist.cropped_fovy_deg:.2f} deg, roi={undist.roi_xyxy}")
+    print(
+        f"Real stereo_left undistorted full_fovy={undist.full_fovy_deg:.2f} deg, cropped_fovy={undist.cropped_fovy_deg:.2f} deg, roi={undist.roi_xyxy}"
+    )
 
     # Split: 003-008 calibration (6 eps), 001-002 held-out blind test (2 eps)
     eps = [load_real_episode(p, load_video_bytes=(i == 0)) for i, p in enumerate(mcaps)]
@@ -411,13 +458,20 @@ def main() -> None:
     grav_diag = inspect_gravity_mismatch(eps[0], b_xml)
     print("\n=== GRAVITY & TORQUE COMPARISON (ep001, low-speed frames) ===")
     for jn, gd in grav_diag.items():
-        print(f"  {jn:16s}: cmd_tau/sim_g={gd['cmd_tau_over_sim_g']:6.3f} | real_tau/sim_g={gd['real_tau_over_sim_g']:6.3f} | |sim_g|={gd['mean_abs_sim_g_nm']:5.2f} |cmd_tau|={gd['mean_abs_cmd_tau_nm']:5.2f} |real_tau|={gd['mean_abs_real_tau_nm']:5.2f} Nm")
+        print(
+            f"  {jn:16s}: cmd_tau/sim_g={gd['cmd_tau_over_sim_g']:6.3f} | real_tau/sim_g={gd['real_tau_over_sim_g']:6.3f} | |sim_g|={gd['mean_abs_sim_g_nm']:5.2f} |cmd_tau|={gd['mean_abs_cmd_tau_nm']:5.2f} |real_tau|={gd['mean_abs_real_tau_nm']:5.2f} Nm"
+        )
 
     # 1. Baseline A: XML default position servos (robot-only free-space -> pure actuator gap)
     print("\n=== BASELINE A: XML DEFAULT POSITION SERVOS (free-space) ===")
-    res_xml = [replay_episode_open_loop(ep, p_xml, b_xml, max_duration_s=args.max_dur) for ep in eps]
+    res_xml = [
+        replay_episode_open_loop(ep, p_xml, b_xml, max_duration_s=args.max_dur)
+        for ep in eps
+    ]
     for r in res_xml:
-        print(f"  {r['episode'][:3]}: free_q_p50={r['q_err_free_p50_rad']:.4f} p95={r['q_err_free_p95_rad']:.4f} rad | tau_p50={r['tau_err_free_p50_nm']:.2f} Nm")
+        print(
+            f"  {r['episode'][:3]}: free_q_p50={r['q_err_free_p50_rad']:.4f} p95={r['q_err_free_p95_rad']:.4f} rad | tau_p50={r['tau_err_free_p50_nm']:.2f} Nm"
+        )
 
     # 2. Baseline B: Exact Phase-4 MIT with default XML friction (0.02) vs real harmonic stiction
     p_mit_ideal = SysIdParams(
@@ -430,9 +484,16 @@ def main() -> None:
     )
     b_mit_ideal = build_real2sim_model(p_mit_ideal)
     print("\n=== BASELINE B: PHASE-4 MIT (ideal low friction 0.02, sim gravity FF) ===")
-    res_mit_ideal = [replay_episode_open_loop(ep, p_mit_ideal, b_mit_ideal, max_duration_s=args.max_dur) for ep in eps]
+    res_mit_ideal = [
+        replay_episode_open_loop(
+            ep, p_mit_ideal, b_mit_ideal, max_duration_s=args.max_dur
+        )
+        for ep in eps
+    ]
     for r in res_mit_ideal:
-        print(f"  {r['episode'][:3]}: free_q_p50={r['q_err_free_p50_rad']:.4f} p95={r['q_err_free_p95_rad']:.4f} rad | tau_p50={r['tau_err_free_p50_nm']:.2f} Nm")
+        print(
+            f"  {r['episode'][:3]}: free_q_p50={r['q_err_free_p50_rad']:.4f} p95={r['q_err_free_p95_rad']:.4f} rad | tau_p50={r['tau_err_free_p50_nm']:.2f} Nm"
+        )
 
     p_mit_rawff = SysIdParams(
         controller_mode="mit_phase4",
@@ -440,16 +501,29 @@ def main() -> None:
         robot_only=True,
     )
     b_mit_rawff = build_real2sim_model(p_mit_rawff)
-    print("\n=== BASELINE C: PHASE-4 MIT (harmonic stiction prior + raw MCAP cmd_tau FF) ===")
-    res_mit_rawff = [replay_episode_open_loop(ep, p_mit_rawff, b_mit_rawff, max_duration_s=args.max_dur) for ep in eps]
+    print(
+        "\n=== BASELINE C: PHASE-4 MIT (harmonic stiction prior + raw MCAP cmd_tau FF) ==="
+    )
+    res_mit_rawff = [
+        replay_episode_open_loop(
+            ep, p_mit_rawff, b_mit_rawff, max_duration_s=args.max_dur
+        )
+        for ep in eps
+    ]
     for r in res_mit_rawff:
-        print(f"  {r['episode'][:3]}: free_q_p50={r['q_err_free_p50_rad']:.4f} p95={r['q_err_free_p95_rad']:.4f} rad | tau_p50={r['tau_err_free_p50_nm']:.2f} Nm")
+        print(
+            f"  {r['episode'][:3]}: free_q_p50={r['q_err_free_p50_rad']:.4f} p95={r['q_err_free_p95_rad']:.4f} rad | tau_p50={r['tau_err_free_p50_nm']:.2f} Nm"
+        )
 
     # 3. Visual overlay BEFORE (xml default fovy=56) vs AFTER (real undistorted fovy=80.1 deg)
     p_vis_bef = SysIdParams(controller_mode="xml_default", head_cam_fovy=None)
-    p_vis_aft = SysIdParams(controller_mode="mit_phase4", head_cam_fovy=undist.full_fovy_deg)
+    p_vis_aft = SysIdParams(
+        controller_mode="mit_phase4", head_cam_fovy=undist.full_fovy_deg
+    )
     ov_path = ARTIFACT_DIR / "real2sim_visual_overlay_baseline.png"
-    edge_scores = render_visual_overlay_sheet(eps[0], p_vis_bef, p_vis_aft, undist, ov_path)
+    edge_scores = render_visual_overlay_sheet(
+        eps[0], p_vis_bef, p_vis_aft, undist, ov_path
+    )
     print("\n=== VISUAL OVERLAY SCORES (ep001) ===")
     print(json.dumps(edge_scores, indent=2))
 
@@ -460,7 +534,9 @@ def main() -> None:
         "mit_rawff": res_mit_rawff,
         "visual_overlay_scores": edge_scores,
     }
-    (args.out_dir / "stage1_baseline.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (args.out_dir / "stage1_baseline.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8"
+    )
     print(f"Saved baseline report to {args.out_dir / 'stage1_baseline.json'}")
     print(f"Saved visual overlay to {ov_path}")
 

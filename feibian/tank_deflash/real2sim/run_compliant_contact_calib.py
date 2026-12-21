@@ -38,14 +38,16 @@ from feibian.tank_deflash.real2sim.replay_align import (
     DEFAULT_MCAP_DIR,
     DEFAULT_OUT_DIR,
 )
-from feibian.tank_deflash.real2sim.run_contact_and_visual_check import (
-    build_rigid_tank_scene_xml,
+from feibian.tank_deflash.real2sim.run_sysid import (
+    build_mass_compensated_rigid_tank_xml,
 )
 
 CALIB_JSON = Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
 
 
-def lowpass_1pole_clean(x: np.ndarray, dt: float, cutoff_hz: float = 8.0, skip_n: int = 5) -> np.ndarray:
+def lowpass_1pole_clean(
+    x: np.ndarray, dt: float, cutoff_hz: float = 8.0, skip_n: int = 5
+) -> np.ndarray:
     """Causal 1-pole low-pass initialized AFTER the t=0 settlement spike."""
     alpha = (2.0 * math.pi * cutoff_hz * dt) / (1.0 + 2.0 * math.pi * cutoff_hz * dt)
     out = np.empty_like(x)
@@ -69,7 +71,7 @@ def build_shifted_scene_xml(
 ) -> Path:
     """Shift tank (and optional flexcomp flash meshes) to (tank_x, tank_y, tank_z) with robot at base_x=0."""
     if not keep_flexcomp:
-        build_rigid_tank_scene_xml(src_xml, dst_xml)
+        build_mass_compensated_rigid_tank_xml(src_xml, dst_xml)
     else:
         tree = ET.parse(src_xml)
         root = tree.getroot()
@@ -82,7 +84,9 @@ def build_shifted_scene_xml(
             for attr in ("meshdir", "texturedir"):
                 if attr in comp.attrib and not Path(comp.attrib[attr]).is_absolute():
                     comp.attrib[attr] = str((src_dir / comp.attrib[attr]).resolve())
-        for elem in list(root.findall(".//asset/mesh")) + list(root.findall(".//asset/texture")):
+        for elem in list(root.findall(".//asset/mesh")) + list(
+            root.findall(".//asset/texture")
+        ):
             f = elem.attrib.get("file", "")
             if f and not Path(f).is_absolute():
                 elem.attrib["file"] = str((src_dir / f).resolve())
@@ -104,7 +108,9 @@ def build_shifted_scene_xml(
             bname = b.attrib.get("name", "")
             if bname == "tank" or bname.startswith(("clip_boss", "negx_bolster")):
                 pos = [float(v) for v in b.attrib.get("pos", "0 0 0").split()]
-                b.attrib["pos"] = f"{pos[0] + dx:.6f} {pos[1] + dy:.6f} {pos[2] + dz:.6f}"
+                b.attrib["pos"] = (
+                    f"{pos[0] + dx:.6f} {pos[1] + dy:.6f} {pos[2] + dz:.6f}"
+                )
         for fc in wb.findall("flexcomp"):
             pos = [float(v) for v in fc.attrib.get("pos", "0 0 0").split()]
             fc.attrib["pos"] = f"{pos[0] + dx:.6f} {pos[1] + dy:.6f} {pos[2] + dz:.6f}"
@@ -230,7 +236,9 @@ def replay_compliant_contact(
                 + ep.cmd_tau[cmd_idx]
                 + tau_bias_14
             )
-            data.ctrl[arm_act] = np.clip(tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT)
+            data.ctrl[arm_act] = np.clip(
+                tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT
+            )
             mujoco.mj_step2(model, data)
             t_sim += dt
 
@@ -253,8 +261,12 @@ def replay_compliant_contact(
     for side, sft in (("L", sim_ft_l_f), ("R", sim_ft_r_f)):
         rt, rw = ep.ft_t[side], ep.ft_wrench[side][:, :3]
         rwi = np.column_stack([np.interp(eval_t, rt, rw[:, k]) for k in range(3)])
-        real_ft_net[side] = np.linalg.norm(rwi - np.median(rwi[tare_mask], axis=0), axis=1)
-        sim_ft_net[side] = np.linalg.norm(sft - np.median(sft[tare_mask], axis=0), axis=1)
+        real_ft_net[side] = np.linalg.norm(
+            rwi - np.median(rwi[tare_mask], axis=0), axis=1
+        )
+        sim_ft_net[side] = np.linalg.norm(
+            sft - np.median(sft[tare_mask], axis=0), axis=1
+        )
 
     eval_mask = t_rel >= 0.15
     q_err = np.abs(sim_q[eval_mask] - eval_q_real[eval_mask])
@@ -262,7 +274,11 @@ def replay_compliant_contact(
     for side in ("L", "R"):
         rn = real_ft_net[side][eval_mask]
         sn = sim_ft_net[side][eval_mask]
-        r_corr = float(np.corrcoef(rn, sn)[0, 1]) if np.std(rn) > 1e-6 and np.std(sn) > 1e-6 else 0.0
+        r_corr = (
+            float(np.corrcoef(rn, sn)[0, 1])
+            if np.std(rn) > 1e-6 and np.std(sn) > 1e-6
+            else 0.0
+        )
         r_pk, s_pk = float(np.max(rn)), float(np.max(sn))
         r_p95, s_p95 = float(np.percentile(rn, 95)), float(np.percentile(sn, 95))
         ft_out[side] = {
@@ -312,7 +328,9 @@ def main() -> None:
     ep004 = load_real_episode(mcaps[3], load_video_bytes=False)  # cal 2
 
     # 1. Fast sweep over tank_x, tank_y, and silicone pad/tank compliance on calibration ep003 & ep004
-    print("[1A] Sweeping (tank_x, tank_y, silicone_pad solref) on calibration ep003 & ep004...")
+    print(
+        "[1A] Sweeping (tank_x, tank_y, silicone_pad solref) on calibration ep003 & ep004..."
+    )
     best_score = 1e9
     best_cfg: dict[str, Any] = {}
     sweep_log = []
@@ -320,7 +338,13 @@ def main() -> None:
 
     for tank_x in (0.70, 0.72, 0.74, 0.76):
         for tank_y in (0.0, -0.02):
-            build_shifted_scene_xml(DEFAULT_SCENE_XML, tmp_xml, tank_x=tank_x, tank_y=tank_y, keep_flexcomp=False)
+            build_shifted_scene_xml(
+                DEFAULT_SCENE_XML,
+                tmp_xml,
+                tank_x=tank_x,
+                tank_y=tank_y,
+                keep_flexcomp=False,
+            )
             b = build_real2sim_model(params, scene_xml=tmp_xml)
             for pad_tc, tank_tc, simp in (
                 (0.018, 0.010, (0.90, 0.97, 0.002)),
@@ -328,15 +352,32 @@ def main() -> None:
                 (0.045, 0.035, (0.70, 0.88, 0.012)),
                 (0.065, 0.050, (0.60, 0.82, 0.018)),
             ):
-                r3 = replay_compliant_contact(ep003, b, params, tau_bias, pad_tc, tank_tc, simp)
-                r4 = replay_compliant_contact(ep004, b, params, tau_bias, pad_tc, tank_tc, simp)
+                r3 = replay_compliant_contact(
+                    ep003, b, params, tau_bias, pad_tc, tank_tc, simp
+                )
+                r4 = replay_compliant_contact(
+                    ep004, b, params, tau_bias, pad_tc, tank_tc, simp
+                )
                 # Score: maximize R & L correlation and minimize peak & p95 amplitude error
                 r_corr = 0.5 * (r3["ft"]["R"]["corr_r"] + r4["ft"]["R"]["corr_r"])
                 l_corr = 0.5 * (r3["ft"]["L"]["corr_r"] + r4["ft"]["L"]["corr_r"])
-                r_pk_err = 0.5 * (r3["ft"]["R"]["peak_rel_err_pct"] + r4["ft"]["R"]["peak_rel_err_pct"])
-                r_p95_err = 0.5 * (r3["ft"]["R"]["p95_rel_err_pct"] + r4["ft"]["R"]["p95_rel_err_pct"])
-                l_p95_err = 0.5 * (r3["ft"]["L"]["p95_rel_err_pct"] + r4["ft"]["L"]["p95_rel_err_pct"])
-                score = (1.0 - r_corr) * 100.0 + (1.0 - max(0.0, l_corr)) * 30.0 + 0.6 * r_pk_err + 0.4 * r_p95_err + 0.2 * l_p95_err
+                r_pk_err = 0.5 * (
+                    r3["ft"]["R"]["peak_rel_err_pct"]
+                    + r4["ft"]["R"]["peak_rel_err_pct"]
+                )
+                r_p95_err = 0.5 * (
+                    r3["ft"]["R"]["p95_rel_err_pct"] + r4["ft"]["R"]["p95_rel_err_pct"]
+                )
+                l_p95_err = 0.5 * (
+                    r3["ft"]["L"]["p95_rel_err_pct"] + r4["ft"]["L"]["p95_rel_err_pct"]
+                )
+                score = (
+                    (1.0 - r_corr) * 100.0
+                    + (1.0 - max(0.0, l_corr)) * 30.0
+                    + 0.6 * r_pk_err
+                    + 0.4 * r_p95_err
+                    + 0.2 * l_p95_err
+                )
                 row = {
                     "tank_x": tank_x,
                     "tank_y": tank_y,
@@ -353,7 +394,10 @@ def main() -> None:
                 if score < best_score:
                     best_score = score
                     best_cfg = row
-    print("[1A] Best calibration config (rigid-tank sweep):", json.dumps(best_cfg, ensure_ascii=False))
+    print(
+        "[1A] Best calibration config (rigid-tank sweep):",
+        json.dumps(best_cfg, ensure_ascii=False),
+    )
 
     # 2. Evaluate best config on HELD-OUT BLIND ep001 & ep002 (both fast rigid-tank and FULL flexcomp scene!)
     rig_xml = DEFAULT_OUT_DIR / "calibrated_rigid_silicone.xml"
@@ -366,18 +410,36 @@ def main() -> None:
     )
     b_rig = build_real2sim_model(params, scene_xml=rig_xml)
     blind_rig_001 = replay_compliant_contact(
-        ep001, b_rig, params, tau_bias, best_cfg["pad_tc"], best_cfg["tank_tc"], tuple(best_cfg["solimp"])
+        ep001,
+        b_rig,
+        params,
+        tau_bias,
+        best_cfg["pad_tc"],
+        best_cfg["tank_tc"],
+        tuple(best_cfg["solimp"]),
     )
     blind_rig_002 = replay_compliant_contact(
-        ep002, b_rig, params, tau_bias, best_cfg["pad_tc"], best_cfg["tank_tc"], tuple(best_cfg["solimp"])
+        ep002,
+        b_rig,
+        params,
+        tau_bias,
+        best_cfg["pad_tc"],
+        best_cfg["tank_tc"],
+        tuple(best_cfg["solimp"]),
     )
     print(
         "[1A] Blind rigid+silicone ep001:",
-        json.dumps({k: v for k, v in blind_rig_001.items() if k != "series"}, ensure_ascii=False),
+        json.dumps(
+            {k: v for k, v in blind_rig_001.items() if k != "series"},
+            ensure_ascii=False,
+        ),
     )
     print(
         "[1A] Blind rigid+silicone ep002:",
-        json.dumps({k: v for k, v in blind_rig_002.items() if k != "series"}, ensure_ascii=False),
+        json.dumps(
+            {k: v for k, v in blind_rig_002.items() if k != "series"},
+            ensure_ascii=False,
+        ),
     )
 
     # 3. Verify on FULL flexcomp compliant scene on blind ep001!
@@ -392,12 +454,21 @@ def main() -> None:
     )
     b_flex = build_real2sim_model(params, scene_xml=flex_xml)
     blind_flex_001 = replay_compliant_contact(
-        ep001, b_flex, params, tau_bias, best_cfg["pad_tc"], best_cfg["tank_tc"], tuple(best_cfg["solimp"])
+        ep001,
+        b_flex,
+        params,
+        tau_bias,
+        best_cfg["pad_tc"],
+        best_cfg["tank_tc"],
+        tuple(best_cfg["solimp"]),
     )
     dt_flex = time.perf_counter() - t0
     print(
         f"[1A] Blind FULL flexcomp ep001 ({dt_flex:.1f}s):",
-        json.dumps({k: v for k, v in blind_flex_001.items() if k != "series"}, ensure_ascii=False),
+        json.dumps(
+            {k: v for k, v in blind_flex_001.items() if k != "series"},
+            ensure_ascii=False,
+        ),
     )
 
     # Plot blind ep001 comparison (Real vs Calibrated Rigid+Silicone vs Full Flexcomp)
@@ -408,8 +479,17 @@ def main() -> None:
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.2), dpi=140)
     t_ep = blind_rig_001["series"]["t"]
-    for ax, side, title in ((axes[0], "L", "Blind ep001: Left Hand |ΔF_ft|"), (axes[1], "R", "Blind ep001: Right Hand |ΔF_ft|")):
-        ax.plot(t_ep, blind_rig_001["series"][f"real_ft_{side}"], "k-", lw=1.8, label="Real 6214 F/T")
+    for ax, side, title in (
+        (axes[0], "L", "Blind ep001: Left Hand |ΔF_ft|"),
+        (axes[1], "R", "Blind ep001: Right Hand |ΔF_ft|"),
+    ):
+        ax.plot(
+            t_ep,
+            blind_rig_001["series"][f"real_ft_{side}"],
+            "k-",
+            lw=1.8,
+            label="Real 6214 F/T",
+        )
         ax.plot(
             t_ep,
             blind_rig_001["series"][f"sim_ft_{side}"],
@@ -439,15 +519,23 @@ def main() -> None:
     # Persist into calibrated JSON
     calib["silicone_pad_contact_calib"] = {
         "best_cal_config": best_cfg,
-        "blind_ep001_rigid_silicone": {k: v for k, v in blind_rig_001.items() if k != "series"},
-        "blind_ep002_rigid_silicone": {k: v for k, v in blind_rig_002.items() if k != "series"},
-        "blind_ep001_full_flexcomp": {k: v for k, v in blind_flex_001.items() if k != "series"},
+        "blind_ep001_rigid_silicone": {
+            k: v for k, v in blind_rig_001.items() if k != "series"
+        },
+        "blind_ep002_rigid_silicone": {
+            k: v for k, v in blind_rig_002.items() if k != "series"
+        },
+        "blind_ep001_full_flexcomp": {
+            k: v for k, v in blind_flex_001.items() if k != "series"
+        },
     }
     calib["best_tank_x_m"] = best_cfg["tank_x"]
     calib["best_tank_y_m"] = best_cfg["tank_y"]
     calib["s3_params"]["pad_solref"] = [best_cfg["pad_tc"], 1.0]
     calib["s3_params"]["tank_xy_yaw"] = [best_cfg["tank_x"], best_cfg["tank_y"], 0.0]
-    CALIB_JSON.write_text(json.dumps(calib, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    CALIB_JSON.write_text(
+        json.dumps(calib, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     print(f"[1A] Updated {CALIB_JSON}")
 
 

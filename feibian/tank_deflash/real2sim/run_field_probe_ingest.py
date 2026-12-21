@@ -59,12 +59,16 @@ def _solve_table_friction(
         disp = np.linalg.norm(tank_disp_xy_m - tank_disp_xy_m[0], axis=1)
         slip_idxs = np.where(disp >= slip_thresh_m)[0]
         if not len(slip_idxs):
-            raise ValueError("Tank never exceeded slip threshold; push harder.") from None
+            raise ValueError(
+                "Tank never exceeded slip threshold; push harder."
+            ) from None
         k_slip = int(slip_idxs[0])
         w_s = slice(max(0, k_slip - 5), min(len(f_tan), k_slip + 4))
         mu_static = float(np.max(f_tan[w_s] / f_norm[w_s]))
         v_disp = np.gradient(disp)
-        moving = (np.arange(len(disp)) > k_slip + 3) & (v_disp > 0.25 * float(np.max(v_disp)))
+        moving = (np.arange(len(disp)) > k_slip + 3) & (
+            v_disp > 0.25 * float(np.max(v_disp))
+        )
         if int(np.sum(moving)) < 5:
             moving = np.arange(len(disp)) > k_slip + 3
         mu_kinetic = float(np.median(f_tan[moving] / f_norm[moving]))
@@ -118,7 +122,9 @@ def _solve_joint_coulomb_viscous_friction(
             solve_joint_coulomb_viscous_friction,
         )
 
-        return solve_joint_coulomb_viscous_friction(dq, tau_residual, vel_deadband=vel_deadband)
+        return solve_joint_coulomb_viscous_friction(
+            dq, tau_residual, vel_deadband=vel_deadband
+        )
     except ImportError:
         from scipy.optimize import least_squares
 
@@ -166,7 +172,9 @@ def project_cam_point_to_table_xy(
     u = u - np.dot(u, n) * n
     u /= max(float(np.linalg.norm(u)), 1e-9)
     v = np.cross(n, u)
-    return np.array([float(np.dot(p_world, u)), float(np.dot(p_world, v))], dtype=np.float64)
+    return np.array(
+        [float(np.dot(p_world, u)), float(np.dot(p_world, v))], dtype=np.float64
+    )
 
 
 def merge_field_probe_results(
@@ -253,7 +261,11 @@ def segment_static_holds(
             if b - a >= 5:
                 q_med = np.median(q_20[a:b, list(ARM_IDS)], axis=0)
                 if not holds or all(
-                    float(np.linalg.norm(q_med - np.median(q_20[pa:pb, list(ARM_IDS)], axis=0)))
+                    float(
+                        np.linalg.norm(
+                            q_med - np.median(q_20[pa:pb, list(ARM_IDS)], axis=0)
+                        )
+                    )
                     >= min_pose_sep_rad
                     for pa, pb in holds
                 ):
@@ -307,8 +319,12 @@ def ingest_probe1_ft_static(mcap_path: Path) -> dict[str, Any]:
                 continue
             q_list.append(np.median(ep.state_q[a:b], axis=0))
             ft_list.append(np.median(ep.ft_wrench[side][ft_m], axis=0))
-        out[side] = solve_ft_gravity_and_frame(np.asarray(q_list), np.asarray(ft_list), side=side)
-    FT_GRAVITY_JSON.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out[side] = solve_ft_gravity_and_frame(
+            np.asarray(q_list), np.asarray(ft_list), side=side
+        )
+    FT_GRAVITY_JSON.write_text(
+        json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     return out
 
 
@@ -321,7 +337,9 @@ def ingest_probe2_table_push(
 ) -> dict[str, Any]:
     """Ingest Probe 2 (bare Line-1 tank push with A4 ChArUco taped on top) -> table mu_s, mu_k."""
     ep = load_real_episode(mcap_path, load_video_bytes=True)
-    undist = StereoLeftUndistorter.from_json(DEFAULT_STEREO_CALIB_PATH, top_crop_frac=0.0, side_crop_frac=0.0)
+    undist = StereoLeftUndistorter.from_json(
+        DEFAULT_STEREO_CALIB_PATH, top_crop_frac=0.0, side_crop_frac=0.0
+    )
     board, detector = _make_charuco_detector()
     k_mat = undist.k_new
     dist0 = np.zeros(5, dtype=np.float64)
@@ -344,7 +362,9 @@ def ingest_probe2_table_push(
             table_normal = np.asarray(tn, dtype=np.float64)
 
     bindings = build_real2sim_model(
-        SysIdParams(controller_mode="xml_default", robot_only=True, camera_extrinsics=cam_ext),
+        SysIdParams(
+            controller_mode="xml_default", robot_only=True, camera_extrinsics=cam_ext
+        ),
         scene_xml=DEFAULT_ROBOT_XML,
     )
     model, data = bindings.model, bindings.data
@@ -364,7 +384,13 @@ def ingest_probe2_table_push(
         si = int(np.argmin(np.abs(ep.state_t - ti)))
         fi = int(np.argmin(np.abs(ep.ft_t[push_side] - ti)))
         f_ext = compensate_ft_world(
-            ep.state_q[si], ep.ft_wrench[push_side][fi], ft_calib[push_side], model, data, qadr, ft_sid
+            ep.state_q[si],
+            ep.ft_wrench[push_side][fi],
+            ft_calib[push_side],
+            model,
+            data,
+            qadr,
+            ft_sid,
         )
         # Project OpenCV camera-frame 3D board origin through calibrated camera-to-table rotation.
         xy_table = project_cam_point_to_table_xy(
@@ -378,9 +404,18 @@ def ingest_probe2_table_push(
         ft_w.append(f_ext)
 
     if len(ts_det) < 15:
-        raise RuntimeError(f"Probe 2 detected ChArUco on only {len(ts_det)} head_cam frames (>= 15 needed).")
-    sol = _solve_table_friction(np.asarray(ft_w), np.asarray(disp_xy), tank_mass_kg=tank_mass_kg)
-    return {"source_mcap": mcap_path.name, "tank_mass_kg": tank_mass_kg, "n_tracked_frames": len(ts_det), **sol}
+        raise RuntimeError(
+            f"Probe 2 detected ChArUco on only {len(ts_det)} head_cam frames (>= 15 needed)."
+        )
+    sol = _solve_table_friction(
+        np.asarray(ft_w), np.asarray(disp_xy), tank_mass_kg=tank_mass_kg
+    )
+    return {
+        "source_mcap": mcap_path.name,
+        "tank_mass_kg": tank_mass_kg,
+        "n_tracked_frames": len(ts_det),
+        **sol,
+    }
 
 
 def separate_pad_and_servo_compliance(
@@ -397,7 +432,9 @@ def separate_pad_and_servo_compliance(
     n_hat = np.median(f_world[indent_mask], axis=0)
     n_hat = n_hat / (np.linalg.norm(n_hat) + 1e-9)
     fn_all = np.abs(f_world @ n_hat)
-    ft_all = np.linalg.norm(f_world - (f_world @ n_hat)[:, None] * n_hat[None, :], axis=1)
+    ft_all = np.linalg.norm(
+        f_world - (f_world @ n_hat)[:, None] * n_hat[None, :], axis=1
+    )
 
     # Measured palm travel into the immobilized tank isolates silicone pad compression.
     p_touch = palm_pos[idx_indent[0]]
@@ -410,7 +447,10 @@ def separate_pad_and_servo_compliance(
     # Commanded-minus-actual palm deflection isolates closed-loop MIT servo compliance.
     delta_servo = np.abs((palm_cmd_pos - palm_pos) @ n_hat)
     sol = _solve_silicone_pad_compliance_and_friction(
-        delta_pad[indent_mask], fn_all[indent_mask], fn_all[drag_mask], ft_all[drag_mask]
+        delta_pad[indent_mask],
+        fn_all[indent_mask],
+        fn_all[drag_mask],
+        ft_all[drag_mask],
     )
     servo_pos = indent_mask & (delta_servo > 0.001) & (fn_all > 3.0)
     if int(np.sum(servo_pos)) >= 3:
@@ -421,8 +461,12 @@ def separate_pad_and_servo_compliance(
         k_servo = float("nan")
     return {
         **sol,
-        "total_compression_mm": round(float(np.max(delta_pad[indent_mask]) * 1000.0), 2),
-        "closed_loop_mit_stiffness_N_per_m": round(k_servo, 1) if np.isfinite(k_servo) else None,
+        "total_compression_mm": round(
+            float(np.max(delta_pad[indent_mask]) * 1000.0), 2
+        ),
+        "closed_loop_mit_stiffness_N_per_m": round(k_servo, 1)
+        if np.isfinite(k_servo)
+        else None,
         "normal_axis_world": [round(float(v), 4) for v in n_hat],
     }
 
@@ -436,7 +480,10 @@ def ingest_probe3_silicone_pad(
     ep = load_real_episode(mcap_path, load_video_bytes=False)
     model = mujoco.MjModel.from_xml_path(str(DEFAULT_ROBOT_XML))
     data = mujoco.MjData(model)
-    qadr = [int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)]) for jn in REAL_JOINT_NAMES]
+    qadr = [
+        int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+        for jn in REAL_JOINT_NAMES
+    ]
     ft_sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_ft_site")
     palm_sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, f"{side}_palm_site")
 
@@ -444,12 +491,20 @@ def ingest_probe3_silicone_pad(
     f_world = np.zeros((n, 3), dtype=np.float64)
     palm_pos = np.zeros((n, 3), dtype=np.float64)
     palm_cmd_pos = np.zeros((n, 3), dtype=np.float64)
-    q_cmd_s = np.column_stack([np.interp(ep.state_t, ep.cmd_t, ep.cmd_q[:, j]) for j in range(14)])
+    q_cmd_s = np.column_stack(
+        [np.interp(ep.state_t, ep.cmd_t, ep.cmd_q[:, j]) for j in range(14)]
+    )
 
     for i in range(n):
         fi = int(np.argmin(np.abs(ep.ft_t[side] - ep.state_t[i])))
         f_world[i] = compensate_ft_world(
-            ep.state_q[i], ep.ft_wrench[side][fi], ft_calib[side], model, data, qadr, ft_sid
+            ep.state_q[i],
+            ep.ft_wrench[side][fi],
+            ft_calib[side],
+            model,
+            data,
+            qadr,
+            ft_sid,
         )
         palm_pos[i] = data.site_xpos[palm_sid].copy()
         # Virtual target palm pose from MIT q_cmd (for reporting servo compliance separately)
@@ -508,9 +563,15 @@ def ingest_probe4_joints_friction(
     qadr = [int(a) for a in bindings.joint_qadr]
     arm_vadr = [int(v) for v in bindings.arm_vadr]
 
-    q_cmd_s = np.column_stack([np.interp(ep.state_t, ep.cmd_t, ep.cmd_q[:, j]) for j in range(14)])
-    dq_cmd_s = np.column_stack([np.interp(ep.state_t, ep.cmd_t, ep.cmd_dq[:, j]) for j in range(14)])
-    tau_cmd_s = np.column_stack([np.interp(ep.state_t, ep.cmd_t, ep.cmd_tau[:, j]) for j in range(14)])
+    q_cmd_s = np.column_stack(
+        [np.interp(ep.state_t, ep.cmd_t, ep.cmd_q[:, j]) for j in range(14)]
+    )
+    dq_cmd_s = np.column_stack(
+        [np.interp(ep.state_t, ep.cmd_t, ep.cmd_dq[:, j]) for j in range(14)]
+    )
+    tau_cmd_s = np.column_stack(
+        [np.interp(ep.state_t, ep.cmd_t, ep.cmd_tau[:, j]) for j in range(14)]
+    )
     kp = ep.cmd_kp if np.all(ep.cmd_kp > 0) else PHASE4_ARM_KP
     kd = ep.cmd_kd if np.all(ep.cmd_kd > 0) else PHASE4_ARM_KD
 
@@ -531,10 +592,14 @@ def ingest_probe4_joints_friction(
     per_joint: dict[str, Any] = {}
     fric_7, damp_7 = [], []
     for j7 in range(7):
-        dq_both = np.concatenate([ep.state_dq[:, ARM_IDS[j7]], ep.state_dq[:, ARM_IDS[j7 + 7]]])
+        dq_both = np.concatenate(
+            [ep.state_dq[:, ARM_IDS[j7]], ep.state_dq[:, ARM_IDS[j7 + 7]]]
+        )
         tr_both = np.concatenate([tau_res[:, j7], tau_res[:, j7 + 7]])
         if int(np.sum(np.abs(dq_both) >= 0.03)) < 30:
-            per_joint[REAL_JOINT_NAMES[ARM_IDS[j7]][2:]] = {"skipped": "insufficient_motion"}
+            per_joint[REAL_JOINT_NAMES[ARM_IDS[j7]][2:]] = {
+                "skipped": "insufficient_motion"
+            }
             fric_7.append(None)
             damp_7.append(None)
         else:
@@ -576,28 +641,39 @@ def run_synthetic_e2e_test() -> None:
             q_all.append(q_pose + rng.normal(0, 0.05, size=20))
             dq_all.append(np.full(20, 0.4))
             t_cur += dt
-    holds = segment_static_holds(np.asarray(t_all), np.asarray(q_all), np.asarray(dq_all))
+    holds = segment_static_holds(
+        np.asarray(t_all), np.asarray(q_all), np.asarray(dq_all)
+    )
     assert len(holds) == 8, f"Expected 8 holds, segmented {len(holds)}"
 
     # 2. Synthetic A4 ChArUco detection & PnP pose recovery test
     board, detector = _make_charuco_detector()
     board_img = board.generateImage((700, 500), marginSize=30, borderBits=1)
     # Place board on a white canvas with known pinhole projection
-    k_mat = np.array([[600.0, 0.0, 400.0], [0.0, 600.0, 300.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    k_mat = np.array(
+        [[600.0, 0.0, 400.0], [0.0, 600.0, 300.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
     # Warp board with a slight perspective view (0.75 m away, 15 deg tilt)
     h_b, w_b = board_img.shape[:2]
     src_pts = np.array([[0, 0], [w_b, 0], [w_b, h_b], [0, h_b]], dtype=np.float32)
-    dst_pts = np.array([[180, 110], [610, 130], [590, 440], [160, 420]], dtype=np.float32)
+    dst_pts = np.array(
+        [[180, 110], [610, 130], [590, 440], [160, 420]], dtype=np.float32
+    )
     H = cv2.getPerspectiveTransform(src_pts, dst_pts)
     warped = cv2.warpPerspective(board_img, H, (800, 600), borderValue=255)
     rgb_warped = cv2.cvtColor(warped, cv2.COLOR_GRAY2RGB)
-    ok, R_cb, t_cb, rmse = detect_charuco_pose(rgb_warped, k_mat, np.zeros(5), board, detector)
+    ok, R_cb, t_cb, rmse = detect_charuco_pose(
+        rgb_warped, k_mat, np.zeros(5), board, detector
+    )
     assert ok and rmse < 1.5, f"ChArUco synthetic detect failed: ok={ok}, rmse={rmse}"
 
     # 3. Verify F/T world compensation round-trip
     model = mujoco.MjModel.from_xml_path(str(DEFAULT_ROBOT_XML))
     data = mujoco.MjData(model)
-    qadr = [int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)]) for jn in REAL_JOINT_NAMES]
+    qadr = [
+        int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+        for jn in REAL_JOINT_NAMES
+    ]
     ft_sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "L_ft_site")
     q_test = np.zeros(20)
     q_test[4], q_test[7], q_test[9] = 0.5, -0.8, 0.4
@@ -615,8 +691,20 @@ def run_synthetic_e2e_test() -> None:
         + R_s_mj @ (R_ws.T @ f_ext_true_world)
         + f_bias
     )
-    ft_c = {"m_tool_kg": m_tool, "f_bias_N": f_bias.tolist(), "R_sensor_from_mjsite": R_s_mj.tolist()}
-    f_rec = compensate_ft_world(q_test, np.concatenate([f_raw_sensor, np.zeros(3)]), ft_c, model, data, qadr, ft_sid)
+    ft_c = {
+        "m_tool_kg": m_tool,
+        "f_bias_N": f_bias.tolist(),
+        "R_sensor_from_mjsite": R_s_mj.tolist(),
+    }
+    f_rec = compensate_ft_world(
+        q_test,
+        np.concatenate([f_raw_sensor, np.zeros(3)]),
+        ft_c,
+        model,
+        data,
+        qadr,
+        ft_sid,
+    )
     err_n = float(np.linalg.norm(f_rec - f_ext_true_world))
     assert err_n < 1e-6, f"World F/T compensation error {err_n}"
 
@@ -635,12 +723,25 @@ def run_synthetic_e2e_test() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="One-click ingest for 6214 non-destructive field probes.")
-    parser.add_argument("--probe-dir", type=Path, default=None, help="Directory with probe1..4_*.mcap")
-    parser.add_argument("--tank-mass-kg", type=float, default=6.2, help="Line-1 tank mass (6.2 net / 9.1 with flash)")
+    parser = argparse.ArgumentParser(
+        description="One-click ingest for 6214 non-destructive field probes."
+    )
+    parser.add_argument(
+        "--probe-dir", type=Path, default=None, help="Directory with probe1..4_*.mcap"
+    )
+    parser.add_argument(
+        "--tank-mass-kg",
+        type=float,
+        default=6.2,
+        help="Line-1 tank mass (6.2 net / 9.1 with flash)",
+    )
     parser.add_argument("--push-side", type=str, default="L", choices=("L", "R"))
     parser.add_argument("--pad-side", type=str, default="L", choices=("L", "R"))
-    parser.add_argument("--rerun-line2-priors", action="store_true", help="Re-clean 307 Line-2 MCAPs with new F/T calib")
+    parser.add_argument(
+        "--rerun-line2-priors",
+        action="store_true",
+        help="Re-clean 307 Line-2 MCAPs with new F/T calib",
+    )
     parser.add_argument("--synthetic-e2e-test", action="store_true")
     args = parser.parse_args()
 
@@ -665,24 +766,42 @@ def main() -> None:
 
     p2 = next(iter(sorted(args.probe_dir.glob("*probe2*.mcap"))), None)
     if p2 is not None and ft_calib is not None:
-        print(f"[Ingest] Running Probe 2 (table friction, mass={args.tank_mass_kg} kg) on {p2.name}...")
+        print(
+            f"[Ingest] Running Probe 2 (table friction, mass={args.tank_mass_kg} kg) on {p2.name}..."
+        )
         results["probe2_table_friction"] = ingest_probe2_table_push(
-            p2, tank_mass_kg=args.tank_mass_kg, ft_calib=ft_calib, push_side=args.push_side
+            p2,
+            tank_mass_kg=args.tank_mass_kg,
+            ft_calib=ft_calib,
+            push_side=args.push_side,
         )
 
     p3 = next(iter(sorted(args.probe_dir.glob("*probe3*.mcap"))), None)
     if p3 is not None and ft_calib is not None:
-        print(f"[Ingest] Running Probe 3 (silicone pad compliance & friction) on {p3.name}...")
-        results["probe3_silicone_pad"] = ingest_probe3_silicone_pad(p3, ft_calib=ft_calib, side=args.pad_side)
+        print(
+            f"[Ingest] Running Probe 3 (silicone pad compliance & friction) on {p3.name}..."
+        )
+        results["probe3_silicone_pad"] = ingest_probe3_silicone_pad(
+            p3, ft_calib=ft_calib, side=args.pad_side
+        )
 
     p4 = next(iter(sorted(args.probe_dir.glob("*probe4*.mcap"))), None)
     if p4 is not None:
-        print(f"[Ingest] Running Probe 4 (joint Coulomb/viscous friction) on {p4.name}...")
-        results["probe4_joint_friction"] = ingest_probe4_joints_friction(p4, ft_calib=ft_calib)
+        print(
+            f"[Ingest] Running Probe 4 (joint Coulomb/viscous friction) on {p4.name}..."
+        )
+        results["probe4_joint_friction"] = ingest_probe4_joints_friction(
+            p4, ft_calib=ft_calib
+        )
 
     calib = merge_field_probe_results(calib, results)
-    CALIB_JSON.write_text(json.dumps(calib, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[Ingest] Updated {CALIB_JSON}:", json.dumps(results, indent=2, ensure_ascii=False))
+    CALIB_JSON.write_text(
+        json.dumps(calib, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(
+        f"[Ingest] Updated {CALIB_JSON}:",
+        json.dumps(results, indent=2, ensure_ascii=False),
+    )
 
     if args.rerun_line2_priors and FT_GRAVITY_JSON.exists():
         cmd = [

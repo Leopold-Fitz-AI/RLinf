@@ -44,7 +44,15 @@ from feibian.tank_deflash.batch_datagen.tape import (
 
 
 @pytest.mark.parametrize(
-    ("label", "tank_x", "tank_y", "tank_yaw_deg", "table_friction", "pad_friction", "expect_motion"),
+    (
+        "label",
+        "tank_x",
+        "tank_y",
+        "tank_yaw_deg",
+        "table_friction",
+        "pad_friction",
+        "expect_motion",
+    ),
     [
         ("south_nominal", 0.90, -0.24, 0.0, 0.16, 0.47, False),
         ("south_skewed_offcenter", 0.80, -0.12, 16.0, 0.14, 0.46, True),
@@ -111,7 +119,9 @@ def test_funnel_south_drop_and_vla_replay(
             assert float(np.std(tape.tau_arm)) > 0.1
 
             replay = verify_tape_replay(tape, env, max_rmse_mm=2.0)
-            assert replay["passed"], f"South funnel open-loop VLA replay failed: {replay}"
+            assert replay["passed"], (
+                f"South funnel open-loop VLA replay failed: {replay}"
+            )
             assert replay["broken_match"] is True
             assert replay["max_tcp_rmse_mm"] < 2.0
     finally:

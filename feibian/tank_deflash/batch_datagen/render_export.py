@@ -43,6 +43,7 @@ from .config import (
     SKILL_TASK_PROMPTS,
     BatchGenConfig,
     SkillKind,
+    StationKind,
     VisualDRSpec,
     VlaContractConfig,
     load_calibration_bundle,
@@ -127,7 +128,9 @@ def _euler_xyz_to_quat(rx: float, ry: float, rz: float) -> np.ndarray:
         dtype=np.float64,
     )
     norm = float(np.linalg.norm(q))
-    return q / norm if norm > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    return (
+        q / norm if norm > 1e-12 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    )
 
 
 def _peak_rss_mb() -> float:
@@ -194,9 +197,13 @@ def _material_tex_id(model: mujoco.MjModel, mat_id: int, role: int) -> int:
     return -1
 
 
-def _material_roughness_texture_mean(model: mujoco.MjModel, mat_id: int) -> float | None:
+def _material_roughness_texture_mean(
+    model: mujoco.MjModel, mat_id: int
+) -> float | None:
     """Return mean value in ``[0, 1]`` of a material's roughness texture layer, or None if untextured."""
-    tex_id = _material_tex_id(model, mat_id, int(mujoco.mjtTextureRole.mjTEXROLE_ROUGHNESS))
+    tex_id = _material_tex_id(
+        model, mat_id, int(mujoco.mjtTextureRole.mjTEXROLE_ROUGHNESS)
+    )
     if tex_id < 0:
         return None
     adr = int(model.tex_adr[tex_id])
@@ -219,7 +226,9 @@ def assign_parent_splits(
 
     All DR copies and post-grasp branches sharing a ``parent_episode_id`` receive the same split.
     """
-    unique_parents = sorted(set(parent_ids), key=lambda x: (str(type(x).__name__), str(x)))
+    unique_parents = sorted(
+        set(parent_ids), key=lambda x: (str(type(x).__name__), str(x))
+    )
     n = len(unique_parents)
     if n == 0:
         return {}
@@ -271,8 +280,12 @@ def apply_calibrated_cameras(
         if fovy_deg is not None and fovy_deg > 1.0:
             model.cam_fovy[cid] = float(fovy_deg)
         if pos_delta_m is not None:
-            model.cam_pos[cid] = model.cam_pos[cid] + np.asarray(pos_delta_m, dtype=np.float64)
-        if rpy_delta_deg is not None and any(abs(float(v)) > 1e-9 for v in rpy_delta_deg):
+            model.cam_pos[cid] = model.cam_pos[cid] + np.asarray(
+                pos_delta_m, dtype=np.float64
+            )
+        if rpy_delta_deg is not None and any(
+            abs(float(v)) > 1e-9 for v in rpy_delta_deg
+        ):
             rx, ry, rz = np.deg2rad([float(v) for v in rpy_delta_deg])
             dq = _euler_xyz_to_quat(float(rx), float(ry), float(rz))
             q_out = np.zeros(4, dtype=np.float64)
@@ -325,7 +338,9 @@ def set_c2b_wrist_bracket_variant(
     elif v in ("al6061", "c2b_al6061", "c2b_al6061_cnc"):
         mesh_name, mat_name = "lg_cam_bracket_c2b_al6061", "lg_flange_mat"
     else:
-        raise ValueError(f"Expected C2b bracket variant 'pacf' or 'al6061', got {variant!r}")
+        raise ValueError(
+            f"Expected C2b bracket variant 'pacf' or 'al6061', got {variant!r}"
+        )
     mesh_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, mesh_name)
     mat_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MATERIAL, mat_name)
     if mesh_id < 0:
@@ -381,7 +396,9 @@ class CausalCameraDelayBuffer:
         self._buf: dict[str, deque[tuple[float, float, np.ndarray]]] = {
             cam: deque(maxlen=self.max_history) for cam in self.contract.cameras
         }
-        self._last_arrive_s: dict[str, float] = dict.fromkeys(self.contract.cameras, -math.inf)
+        self._last_arrive_s: dict[str, float] = dict.fromkeys(
+            self.contract.cameras, -math.inf
+        )
         self.reset(self.rng)
 
     def reset(self, rng: np.random.Generator | None = None) -> None:
@@ -393,7 +410,9 @@ class CausalCameraDelayBuffer:
             self._last_arrive_s[cam] = -math.inf
             base = self.nominal_s[cam]
             if self.randomize_jitter and self.jitter_s[cam] > 0.0:
-                offset = float(self.rng.uniform(-self.jitter_s[cam], self.jitter_s[cam]))
+                offset = float(
+                    self.rng.uniform(-self.jitter_s[cam], self.jitter_s[cam])
+                )
                 self.episode_delay_s[cam] = max(0.0, base + offset)
             else:
                 self.episode_delay_s[cam] = max(0.0, base)
@@ -406,7 +425,9 @@ class CausalCameraDelayBuffer:
         delay = self.episode_delay_s[cam]
         if self.randomize_jitter and self.jitter_s[cam] > 0.0:
             # Small per-frame micro-jitter (25% of episode jitter) preserving monotonic arrival
-            micro = float(self.rng.uniform(-0.25 * self.jitter_s[cam], 0.25 * self.jitter_s[cam]))
+            micro = float(
+                self.rng.uniform(-0.25 * self.jitter_s[cam], 0.25 * self.jitter_s[cam])
+            )
             delay = max(0.0, delay + micro)
         arrive_t = max(cap_t, cap_t + delay, self._last_arrive_s[cam])
         frame = np.asarray(rgb, dtype=np.uint8)
@@ -419,13 +440,17 @@ class CausalCameraDelayBuffer:
         self._last_arrive_s[cam] = arrive_t
         return arrive_t
 
-    def get_latest_with_meta(self, cam: str, query_time_s: float) -> tuple[np.ndarray, float]:
+    def get_latest_with_meta(
+        self, cam: str, query_time_s: float
+    ) -> tuple[np.ndarray, float]:
         """Return (latest_available_frame, capture_time_s) strictly respecting causality."""
         if cam not in self._buf:
             raise KeyError(f"Unknown camera {cam!r}; expected one of {list(self._buf)}")
         q = self._buf[cam]
         if not q:
-            raise RuntimeError(f"CausalCameraDelayBuffer[{cam}] is empty at t={query_time_s:.4f}s")
+            raise RuntimeError(
+                f"CausalCameraDelayBuffer[{cam}] is empty at t={query_time_s:.4f}s"
+            )
         qt = float(query_time_s) + 1e-9
         chosen_img: np.ndarray | None = None
         chosen_cap = -math.inf
@@ -472,8 +497,12 @@ class VisualDRSample:
     tank_roughness: float = 0.50
     flash_albedo_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     flash_roughness: float = 0.52
-    camera_pos_deltas_m: dict[str, tuple[float, float, float]] = field(default_factory=dict)
-    camera_rot_deltas_deg: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    camera_pos_deltas_m: dict[str, tuple[float, float, float]] = field(
+        default_factory=dict
+    )
+    camera_rot_deltas_deg: dict[str, tuple[float, float, float]] = field(
+        default_factory=dict
+    )
     exposure_gain: float = 1.0
     gamma: float = 1.0
     rgb_gain: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -515,7 +544,8 @@ class CoherentVisualDR:
         self._cam_ids: dict[str, int] = {}
         self._grid_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._tone_lut_cache: dict[
-            tuple[float, tuple[float, float, float], float], tuple[np.ndarray, np.ndarray, np.ndarray]
+            tuple[float, tuple[float, float, float], float],
+            tuple[np.ndarray, np.ndarray, np.ndarray],
         ] = {}
 
     def _capture_baseline(self, model: mujoco.MjModel) -> None:
@@ -539,7 +569,10 @@ class CoherentVisualDR:
         if hasattr(model, "light_intensity"):
             self._baseline["light_intensity"] = model.light_intensity.copy()
             self._calibrated_light_intensity = np.array(
-                [calibrated_filament_light_intensity(model, lid) for lid in range(model.nlight)],
+                [
+                    calibrated_filament_light_intensity(model, lid)
+                    for lid in range(model.nlight)
+                ],
                 dtype=np.float64,
             )
         if hasattr(model, "flex_rgba") and model.nflex > 0:
@@ -551,7 +584,9 @@ class CoherentVisualDR:
         rgb_role = int(mujoco.mjtTextureRole.mjTEXROLE_RGB)
 
         for mid in range(model.nmat):
-            name = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or "").lower()
+            name = (
+                mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or ""
+            ).lower()
             if "stainless" in name or "table" in name:
                 table_ids.add(mid)
             if "tank" in name:
@@ -571,7 +606,9 @@ class CoherentVisualDR:
         flash_flex_ids: list[int] = []
         if hasattr(model, "flex_rgba") and model.nflex > 0:
             for fi in range(model.nflex):
-                fname = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_FLEX, fi) or "").lower()
+                fname = (
+                    mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_FLEX, fi) or ""
+                ).lower()
                 if "flash" in fname or "ear" in fname:
                     flash_flex_ids.append(fi)
             if not flash_flex_ids:
@@ -586,7 +623,9 @@ class CoherentVisualDR:
             for c in self.cameras
         }
 
-    def sample_episode(self, dr_copy_idx: int, seed: int, n_lights: int = 4) -> VisualDRSample:
+    def sample_episode(
+        self, dr_copy_idx: int, seed: int, n_lights: int = 4
+    ) -> VisualDRSample:
         """Deterministically sample one episode's coherent PBR and imaging DR parameters."""
         if self.spec.clean_first_copy and dr_copy_idx == 0:
             return VisualDRSample(
@@ -597,10 +636,14 @@ class CoherentVisualDR:
                 camera_rot_deltas_deg=dict.fromkeys(self.cameras, (0.0, 0.0, 0.0)),
             )
 
-        rng = np.random.default_rng((int(seed) * 10007 + int(dr_copy_idx) * 97 + 31) & 0xFFFFFFFF)
+        rng = np.random.default_rng(
+            (int(seed) * 10007 + int(dr_copy_idx) * 97 + 31) & 0xFFFFFFFF
+        )
         sp = self.spec
 
-        ibl_scale = float(rng.uniform(sp.ibl_intensity_range[0], sp.ibl_intensity_range[1]))
+        ibl_scale = float(
+            rng.uniform(sp.ibl_intensity_range[0], sp.ibl_intensity_range[1])
+        )
         # Subtle warm/cool factory overhead LED temperature tint (pure chromaticity around 1.0
         # so Filament light_intensity carries irradiance scaling cleanly without double-scaling).
         temp_shift = float(rng.uniform(-0.09, 0.09))
@@ -610,23 +653,41 @@ class CoherentVisualDR:
             float(np.clip(1.0 - temp_shift, 0.80, 1.25)),
         )
         light_pos_jitter = [
-            [float(rng.uniform(-0.22, 0.22)), float(rng.uniform(-0.22, 0.22)), float(rng.uniform(-0.12, 0.12))]
+            [
+                float(rng.uniform(-0.22, 0.22)),
+                float(rng.uniform(-0.22, 0.22)),
+                float(rng.uniform(-0.12, 0.12)),
+            ]
             for _ in range(max(1, n_lights))
         ]
         light_dir_jitter = [
-            [float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.06, 0.06))]
+            [
+                float(rng.uniform(-0.18, 0.18)),
+                float(rng.uniform(-0.18, 0.18)),
+                float(rng.uniform(-0.06, 0.06)),
+            ]
             for _ in range(max(1, n_lights))
         ]
 
-        tbl_rough = float(rng.uniform(sp.table_roughness_range[0], sp.table_roughness_range[1]))
-        tbl_spec = float(np.clip(0.95 - 0.85 * tbl_rough + rng.uniform(-0.08, 0.08), 0.10, 0.95))
-        tbl_shine = float(np.clip(0.90 - 0.80 * tbl_rough + rng.uniform(-0.08, 0.08), 0.08, 0.92))
+        tbl_rough = float(
+            rng.uniform(sp.table_roughness_range[0], sp.table_roughness_range[1])
+        )
+        tbl_spec = float(
+            np.clip(0.95 - 0.85 * tbl_rough + rng.uniform(-0.08, 0.08), 0.10, 0.95)
+        )
+        tbl_shine = float(
+            np.clip(0.90 - 0.80 * tbl_rough + rng.uniform(-0.08, 0.08), 0.08, 0.92)
+        )
         tbl_albedo = float(rng.uniform(0.86, 1.16))
 
         tk_jit = float(sp.tank_albedo_jitter)
-        tank_albedo = tuple(float(rng.uniform(1.0 - tk_jit, 1.0 + tk_jit)) for _ in range(3))
+        tank_albedo = tuple(
+            float(rng.uniform(1.0 - tk_jit, 1.0 + tk_jit)) for _ in range(3)
+        )
         fl_jit = float(sp.flash_albedo_jitter)
-        flash_albedo = tuple(float(rng.uniform(1.0 - fl_jit, 1.0 + fl_jit)) for _ in range(3))
+        flash_albedo = tuple(
+            float(rng.uniform(1.0 - fl_jit, 1.0 + fl_jit)) for _ in range(3)
+        )
 
         hdpe_rough_lo, hdpe_rough_hi = (
             self.factory_priors.get("factory_photometry", {})
@@ -652,10 +713,14 @@ class CoherentVisualDR:
                 float(rng.uniform(-rj, rj)),
             )
 
-        exposure = float(rng.uniform(sp.exposure_gain_range[0], sp.exposure_gain_range[1]))
+        exposure = float(
+            rng.uniform(sp.exposure_gain_range[0], sp.exposure_gain_range[1])
+        )
         gamma = float(rng.uniform(sp.gamma_range[0], sp.gamma_range[1]))
         wb = tuple(float(rng.uniform(0.95, 1.05)) for _ in range(3))
-        noise_std = float(rng.uniform(sp.sensor_noise_std_range[0], sp.sensor_noise_std_range[1]))
+        noise_std = float(
+            rng.uniform(sp.sensor_noise_std_range[0], sp.sensor_noise_std_range[1])
+        )
 
         # Temporally coherent specular glare sampled ONCE per episode
         # Calibrated to match factory head_cam 4.55% specular saturation fraction on average.
@@ -665,8 +730,14 @@ class CoherentVisualDR:
             lo_s, hi_s = sp.specular_glare_strength_range
             # Primary overhead LED reflection on brushed stainless table in head_cam
             glare_params["head_cam"] = {
-                "center_uv": [float(rng.uniform(0.18, 0.82)), float(rng.uniform(0.20, 0.72))],
-                "radius_uv": [float(rng.uniform(0.11, 0.22)), float(rng.uniform(0.06, 0.14))],
+                "center_uv": [
+                    float(rng.uniform(0.18, 0.82)),
+                    float(rng.uniform(0.20, 0.72)),
+                ],
+                "radius_uv": [
+                    float(rng.uniform(0.11, 0.22)),
+                    float(rng.uniform(0.06, 0.14)),
+                ],
                 "angle_rad": float(rng.uniform(-0.45, 0.45)),
                 "strength": float(rng.uniform(lo_s, hi_s)),
                 "core_boost": float(rng.uniform(0.45, 0.90)),
@@ -683,8 +754,14 @@ class CoherentVisualDR:
             for wcam, scale in (("L_wrist_cam", 0.70), ("R_wrist_cam", 0.50)):
                 if rng.random() < 0.55:
                     glare_params[wcam] = {
-                        "center_uv": [float(rng.uniform(0.15, 0.85)), float(rng.uniform(0.15, 0.85))],
-                        "radius_uv": [float(rng.uniform(0.08, 0.16)), float(rng.uniform(0.06, 0.13))],
+                        "center_uv": [
+                            float(rng.uniform(0.15, 0.85)),
+                            float(rng.uniform(0.15, 0.85)),
+                        ],
+                        "radius_uv": [
+                            float(rng.uniform(0.08, 0.16)),
+                            float(rng.uniform(0.06, 0.13)),
+                        ],
                         "angle_rad": float(rng.uniform(-math.pi / 2.0, math.pi / 2.0)),
                         "strength": float(rng.uniform(lo_s, hi_s) * scale),
                         "core_boost": float(rng.uniform(0.25, 0.60)),
@@ -703,7 +780,8 @@ class CoherentVisualDR:
                     side_sign = -1.0 if rng.random() < 0.5 else 1.0
                     wrist_distractor_params[wcam] = {
                         "anchor_uv": [
-                            float(0.08 if side_sign < 0 else 0.92) + float(rng.uniform(-0.04, 0.04)),
+                            float(0.08 if side_sign < 0 else 0.92)
+                            + float(rng.uniform(-0.04, 0.04)),
                             float(rng.uniform(0.72, 0.95)),
                         ],
                         "angle_rad": float(rng.uniform(-0.9, 0.9)),
@@ -720,14 +798,11 @@ class CoherentVisualDR:
                         "drift_phase_rad": float(rng.uniform(0.0, 2.0 * math.pi)),
                     }
 
-        headlight_int = float(max(0.0, (ibl_scale - 0.85) * 18000.0)) if rng.random() < 0.5 else 0.0
-
         return VisualDRSample(
             dr_copy_idx=int(dr_copy_idx),
             is_clean=False,
             seed=int(seed),
             ibl_intensity_scale=ibl_scale,
-            headlight_intensity=headlight_int,
             light_diffuse_scale=light_rgb,
             light_ambient_delta=float(rng.uniform(-0.04, 0.06)),
             light_pos_jitter_m=light_pos_jitter,
@@ -756,7 +831,9 @@ class CoherentVisualDR:
         """Allow >1.0 multiplier on textured materials whose XML mat_rgba baseline is [1,1,1,1]."""
         return 2.0 if self._mat_has_rgb_tex.get(mat_id, False) else 1.0
 
-    def _roughness_factor(self, mat_id: int, target_effective_roughness: float) -> float:
+    def _roughness_factor(
+        self, mat_id: int, target_effective_roughness: float
+    ) -> float:
         """Convert desired effective roughness into ``mat_roughness`` compensating texture mean.
 
         Filament multiplies ``mat_roughness * roughness_texture``; setting ``mat_roughness``
@@ -769,7 +846,10 @@ class CoherentVisualDR:
 
     def _apply_calibrated_scene_light_baselines(self, model: mujoco.MjModel) -> None:
         """Populate zero-intensity XML scene lights with calibrated Filament baselines."""
-        if not hasattr(model, "light_intensity") or self._calibrated_light_intensity is None:
+        if (
+            not hasattr(model, "light_intensity")
+            or self._calibrated_light_intensity is None
+        ):
             return
         assert self._baseline is not None
         for lid in range(model.nlight):
@@ -797,7 +877,9 @@ class CoherentVisualDR:
             model.mat_specular[mid] = float(sample.table_specular)
             model.mat_shininess[mid] = float(sample.table_shininess)
             if hasattr(model, "mat_roughness"):
-                model.mat_roughness[mid] = self._roughness_factor(mid, float(sample.table_roughness))
+                model.mat_roughness[mid] = self._roughness_factor(
+                    mid, float(sample.table_roughness)
+                )
 
         # 2. Tank HDPE material(s)
         tk_scale = np.asarray(sample.tank_albedo_scale, dtype=np.float32)
@@ -808,7 +890,9 @@ class CoherentVisualDR:
                 self._albedo_upper(mid),
             )
             if hasattr(model, "mat_roughness"):
-                model.mat_roughness[mid] = self._roughness_factor(mid, float(sample.tank_roughness))
+                model.mat_roughness[mid] = self._roughness_factor(
+                    mid, float(sample.tank_roughness)
+                )
 
         # 3. Flash & clip HDPE materials + <flexcomp> flex_rgba override
         fl_scale = np.asarray(sample.flash_albedo_scale, dtype=np.float32)
@@ -819,7 +903,9 @@ class CoherentVisualDR:
                 self._albedo_upper(mid),
             )
             if hasattr(model, "mat_roughness"):
-                model.mat_roughness[mid] = self._roughness_factor(mid, float(sample.flash_roughness))
+                model.mat_roughness[mid] = self._roughness_factor(
+                    mid, float(sample.flash_roughness)
+                )
         if "flex_rgba" in self._baseline and hasattr(model, "flex_rgba"):
             for fi in self._flash_flex_ids:
                 model.flex_rgba[fi, :3] = np.clip(
@@ -833,21 +919,36 @@ class CoherentVisualDR:
         img_light_type = int(mujoco.mjtLightType.mjLIGHT_IMAGE)
         dir_light_type = int(mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
         for lid in range(model.nlight):
-            is_ibl = hasattr(model, "light_type") and int(model.light_type[lid]) == img_light_type
-            is_dir = hasattr(model, "light_type") and int(model.light_type[lid]) == dir_light_type
+            is_ibl = (
+                hasattr(model, "light_type")
+                and int(model.light_type[lid]) == img_light_type
+            )
+            is_dir = (
+                hasattr(model, "light_type")
+                and int(model.light_type[lid]) == dir_light_type
+            )
             model.light_diffuse[lid] = np.clip(
                 self._baseline["light_diffuse"][lid] * rgb_scale, 0.0, 2.0
             )
             model.light_specular[lid] = np.clip(
-                self._baseline["light_specular"][lid] * sample.ibl_intensity_scale, 0.0, 2.0
+                self._baseline["light_specular"][lid] * sample.ibl_intensity_scale,
+                0.0,
+                2.0,
             )
             model.light_ambient[lid] = np.clip(
-                self._baseline["light_ambient"][lid] + sample.light_ambient_delta, 0.0, 0.6
+                self._baseline["light_ambient"][lid] + sample.light_ambient_delta,
+                0.0,
+                0.6,
             )
-            if hasattr(model, "light_intensity") and self._calibrated_light_intensity is not None:
+            if (
+                hasattr(model, "light_intensity")
+                and self._calibrated_light_intensity is not None
+            ):
                 cal_i = float(self._calibrated_light_intensity[lid])
                 if cal_i > 0.0:
-                    model.light_intensity[lid] = cal_i * float(sample.ibl_intensity_scale)
+                    model.light_intensity[lid] = cal_i * float(
+                        sample.ibl_intensity_scale
+                    )
             dp_light: np.ndarray | None = None
             if (
                 lid < len(sample.light_pos_jitter_m)
@@ -862,7 +963,9 @@ class CoherentVisualDR:
                 elif is_dir and dp_light is not None:
                     # Directional lights in Filament use light_dir rather than light_pos;
                     # map overhead lamp lateral shift into an equivalent incident ray tilt.
-                    ddir = np.array([-0.5 * dp_light[0], -0.5 * dp_light[1], 0.0], dtype=np.float64)
+                    ddir = np.array(
+                        [-0.5 * dp_light[0], -0.5 * dp_light[1], 0.0], dtype=np.float64
+                    )
                 if ddir is not None and float(np.linalg.norm(ddir)) > 1e-9:
                     new_dir = self._baseline["light_dir"][lid] + ddir
                     nrm = float(np.linalg.norm(new_dir))
@@ -875,7 +978,9 @@ class CoherentVisualDR:
                 continue
             dp = sample.camera_pos_deltas_m.get(cam_name)
             if dp is not None:
-                model.cam_pos[cid] = self._baseline["cam_pos"][cid] + np.asarray(dp, dtype=np.float64)
+                model.cam_pos[cid] = self._baseline["cam_pos"][cid] + np.asarray(
+                    dp, dtype=np.float64
+                )
             dr_deg = sample.camera_rot_deltas_deg.get(cam_name)
             if dr_deg is not None and any(abs(v) > 1e-9 for v in dr_deg):
                 rx, ry, rz = np.deg2rad(dr_deg)
@@ -916,9 +1021,15 @@ class CoherentVisualDR:
         self._grid_cache[key] = (u, v)
         return u, v
 
-    def _get_tone_luts(self, sample: VisualDRSample) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _get_tone_luts(
+        self, sample: VisualDRSample
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return cached per-channel 256-entry float32 LUTs for exposure, white balance, and gamma."""
-        key = (float(sample.exposure_gain), tuple(float(v) for v in sample.rgb_gain), float(sample.gamma))
+        key = (
+            float(sample.exposure_gain),
+            tuple(float(v) for v in sample.rgb_gain),
+            float(sample.gamma),
+        )
         cached = self._tone_lut_cache.get(key)
         if cached is not None:
             return cached
@@ -966,7 +1077,9 @@ class CoherentVisualDR:
         gcfg = sample.glare_params.get(cam_name) if sample.glare_enabled else None
         if gcfg is not None:
             u, v = self._get_uv_grid(h, w)
-            phase = 2.0 * math.pi * float(gcfg["drift_freq_hz"]) * float(time_s) + float(gcfg["drift_phase_rad"])
+            phase = 2.0 * math.pi * float(gcfg["drift_freq_hz"]) * float(
+                time_s
+            ) + float(gcfg["drift_phase_rad"])
             amp_px = min(1.5, float(gcfg["drift_amp_px"]))
             du_px = amp_px * math.sin(phase)
             dv_px = amp_px * math.cos(0.73 * phase)
@@ -987,17 +1100,29 @@ class CoherentVisualDR:
             tint = np.asarray(gcfg["tint_rgb"], dtype=np.float32)
             strength = np.float32(gcfg["strength"])
             core_boost = np.float32(gcfg.get("core_boost", 0.65))
-            glare_add = (255.0 * (strength * lobe + strength * core_boost * core))[:, :, None] * tint[None, None, :]
+            glare_add = (255.0 * (strength * lobe + strength * core_boost * core))[
+                :, :, None
+            ] * tint[None, None, :]
             img += glare_add
 
         # 4. Optional subtle temporally coherent wrist cable/strap distractor overlay
-        dcfg = sample.wrist_distractor_params.get(cam_name) if sample.wrist_distractor_enabled else None
+        dcfg = (
+            sample.wrist_distractor_params.get(cam_name)
+            if sample.wrist_distractor_enabled
+            else None
+        )
         if dcfg is not None:
             u, v = self._get_uv_grid(h, w)
-            phase = 2.0 * math.pi * float(dcfg["drift_freq_hz"]) * float(time_s) + float(dcfg["drift_phase_rad"])
+            phase = 2.0 * math.pi * float(dcfg["drift_freq_hz"]) * float(
+                time_s
+            ) + float(dcfg["drift_phase_rad"])
             amp_px = min(1.0, float(dcfg["drift_amp_px"]))
-            ax = float(dcfg["anchor_uv"][0]) + (amp_px * math.sin(phase)) / max(1.0, float(w))
-            ay = float(dcfg["anchor_uv"][1]) + (amp_px * math.cos(phase)) / max(1.0, float(h))
+            ax = float(dcfg["anchor_uv"][0]) + (amp_px * math.sin(phase)) / max(
+                1.0, float(w)
+            )
+            ay = float(dcfg["anchor_uv"][1]) + (amp_px * math.cos(phase)) / max(
+                1.0, float(h)
+            )
             ang = float(dcfg["angle_rad"])
             ca, sa = math.cos(ang), math.sin(ang)
             dx = u - np.float32(ax)
@@ -1007,8 +1132,12 @@ class CoherentVisualDR:
             hw = max(1e-3, float(dcfg["half_width_uv"]))
             hl = max(1e-3, float(dcfg["length_uv"]) * 0.5)
             # Soft anti-aliased strap silhouette
-            edge_w = np.clip((np.float32(hw) - np.abs(across)) / np.float32(0.008), 0.0, 1.0)
-            edge_l = np.clip((np.float32(hl) - np.abs(along)) / np.float32(0.012), 0.0, 1.0)
+            edge_w = np.clip(
+                (np.float32(hw) - np.abs(across)) / np.float32(0.008), 0.0, 1.0
+            )
+            edge_l = np.clip(
+                (np.float32(hl) - np.abs(along)) / np.float32(0.012), 0.0, 1.0
+            )
             mask = (edge_w * edge_l * np.float32(dcfg["alpha"]))[:, :, None]
             strap_rgb = np.asarray(dcfg["color_rgb"], dtype=np.float32)[None, None, :]
             img = img * (1.0 - mask) + strap_rgb * mask
@@ -1018,8 +1147,12 @@ class CoherentVisualDR:
             rng = frame_rng
             if rng is None:
                 cam_code = sum(ord(ch) * (idx + 1) for idx, ch in enumerate(cam_name))
-                rng = np.random.default_rng((sample.seed * 65537 + step_idx * 131 + cam_code) & 0xFFFFFFFF)
-            img += rng.standard_normal(size=img.shape, dtype=np.float32) * np.float32(sample.sensor_noise_std)
+                rng = np.random.default_rng(
+                    (sample.seed * 65537 + step_idx * 131 + cam_code) & 0xFFFFFFFF
+                )
+            img += rng.standard_normal(size=img.shape, dtype=np.float32) * np.float32(
+                sample.sensor_noise_std
+            )
 
         np.clip(img, 0.0, 255.0, out=img)
         return img.astype(np.uint8)
@@ -1065,13 +1198,15 @@ class SharedSceneRenderer:
         self.allow_backend_fallback = bool(allow_backend_fallback)
         self.render_backend_used: str = self.requested_backend
         self.fallback_triggered: bool = False
-        self.headlight_intensity: float = 0.0
         # Screen-space reflections (SSR) sample across the shared multi-camera atlas,
         # bleeding wrist views into head_cam; keep disabled by default on shared atlas.
         self.reflections: bool = bool(reflections)
 
         self.cameras = tuple(self.contract.cameras)
-        self.out_w, self.out_h = int(self.contract.image_size[0]), int(self.contract.image_size[1])
+        self.out_w, self.out_h = (
+            int(self.contract.image_size[0]),
+            int(self.contract.image_size[1]),
+        )
         self.stereo_top_crop_frac = float(self.contract.stereo_top_crop_frac)
         self.stereo_bottom_crop_frac = float(self.contract.stereo_bottom_crop_frac)
         self.stereo_side_crop_frac = float(self.contract.stereo_side_crop_frac)
@@ -1086,7 +1221,10 @@ class SharedSceneRenderer:
                 raise ValueError(f"Camera {cam!r} not found in MuJoCo model")
             self.cam_ids[cam] = int(cid)
             if cam == "head_cam":
-                self.cam_render_wh[cam] = (int(head_render_wh[0]), int(head_render_wh[1]))
+                self.cam_render_wh[cam] = (
+                    int(head_render_wh[0]),
+                    int(head_render_wh[1]),
+                )
             else:
                 self.cam_render_wh[cam] = (int(w_wh[0]), int(w_wh[1]))
 
@@ -1187,6 +1325,7 @@ class SharedSceneRenderer:
                 self._fl_bufs[cam] = self._fl_atlas_buf[y0:y1, x0:x1]
                 self._fl_scns[cam] = mujoco.MjvScene(self.model, maxgeom=1)
                 x_off += w
+            init_calibrated_filament_lights(self.model)
             self._rebuild_filament_scene()
         finally:
             os.dup2(saved_stdout_fd, 1)
@@ -1204,9 +1343,13 @@ class SharedSceneRenderer:
         self._fl_ms = None
         self._fl_rend = None
         self._fl_rend = self._fl_mod.Renderer(self._fl_ctx)
-        self._fl_ms = self._model_scene_mod.ModelScene(self._fl_ctx, self.model, self._fl_rend.scene("main"))
+        self._fl_ms = self._model_scene_mod.ModelScene(
+            self._fl_ctx, self.model, self._fl_rend.scene("main")
+        )
         self._fl_ms._renderables.set_options(self._opt)
-        self._fl_rend.target("atlas", self._fl_atlas_buf, self._mjrf.PixelFormat.PIXEL_FORMAT_RGB8)
+        self._fl_rend.target(
+            "atlas", self._fl_atlas_buf, self._mjrf.PixelFormat.PIXEL_FORMAT_RGB8
+        )
 
     def _init_classic(self) -> None:
         self._close_classic()
@@ -1224,7 +1367,7 @@ class SharedSceneRenderer:
 
     def sync_model_changes(self, headlight_intensity: float = 0.0) -> None:
         """Synchronize material/light/IBL mutations on ``self.model`` with the active render backend."""
-        self.headlight_intensity = float(max(0.0, headlight_intensity))
+        del headlight_intensity
         if self.render_backend_used == "filament":
             self._rebuild_filament_scene()
         elif self.render_backend_used == "classic":
@@ -1240,14 +1383,26 @@ class SharedSceneRenderer:
             or self.stereo_side_crop_frac > 0.0
         ):
             h, w = arr.shape[:2]
-            y0 = int(round(h * self.stereo_top_crop_frac)) if self.stereo_top_crop_frac > 0.0 else 0
+            y0 = (
+                int(round(h * self.stereo_top_crop_frac))
+                if self.stereo_top_crop_frac > 0.0
+                else 0
+            )
             y1 = (
                 int(round(h * (1.0 - self.stereo_bottom_crop_frac)))
                 if self.stereo_bottom_crop_frac > 0.0
                 else h
             )
-            x0 = int(round(w * self.stereo_side_crop_frac)) if self.stereo_side_crop_frac > 0.0 else 0
-            x1 = int(round(w * (1.0 - self.stereo_side_crop_frac))) if self.stereo_side_crop_frac > 0.0 else w
+            x0 = (
+                int(round(w * self.stereo_side_crop_frac))
+                if self.stereo_side_crop_frac > 0.0
+                else 0
+            )
+            x1 = (
+                int(round(w * (1.0 - self.stereo_side_crop_frac)))
+                if self.stereo_side_crop_frac > 0.0
+                else w
+            )
             if 0 <= y0 < y1 <= h and 0 <= x0 < x1 <= w:
                 arr = arr[y0:y1, x0:x1, :]
         if arr.shape[1] == self.out_w and arr.shape[0] == self.out_h:
@@ -1289,8 +1444,6 @@ class SharedSceneRenderer:
                 )
                 # Shared SINGLE scene update + SINGLE batched GPU render/sync across all cameras
                 self._fl_ms.update(data)
-                use_hl = self.headlight_intensity > 1.0
-                hl_int = self.headlight_intensity if use_hl else 0.0
                 views = []
                 for cam in self.cameras:
                     scn = self._fl_scns[cam]
@@ -1306,15 +1459,16 @@ class SharedSceneRenderer:
                             reflections=self.reflections,
                             skybox=True,
                             haze=False,
-                            headlight=use_hl,
-                            headlight_intensity=hl_int,
+                            headlight=False,
                             post_processing=True,
                         )
                     )
                 self._fl_rend.render(views)
                 for cam in self.cameras:
                     y0, y1, x0, x1 = self._fl_slices[cam]
-                    out[cam] = self._postprocess_camera(cam, self._fl_atlas_buf[y0:y1, x0:x1])
+                    out[cam] = self._postprocess_camera(
+                        cam, self._fl_atlas_buf[y0:y1, x0:x1]
+                    )
                 return out
             except Exception as exc:
                 if not self.allow_backend_fallback:
@@ -1322,7 +1476,8 @@ class SharedSceneRenderer:
                         f"Filament render_step failed and allow_backend_fallback=False: {exc}"
                     ) from exc
                 _LOGGER.warning(
-                    "Filament render_step failed (%s); falling back to 'classic' OpenGL.", exc
+                    "Filament render_step failed (%s); falling back to 'classic' OpenGL.",
+                    exc,
                 )
                 self.fallback_triggered = True
                 self.render_backend_used = "classic"
@@ -1494,7 +1649,11 @@ class StreamingMp4Writer:
                 raise RuntimeError(
                     f"ffmpeg exited with non-zero code {rc} encoding {self.out_path}: {stderr_msg}"
                 )
-            if self.frames_written == 0 or not self.tmp_path.is_file() or self.tmp_path.stat().st_size == 0:
+            if (
+                self.frames_written == 0
+                or not self.tmp_path.is_file()
+                or self.tmp_path.stat().st_size == 0
+            ):
                 stderr_msg = self._drain_stderr()
                 self._cleanup_tmp()
                 raise RuntimeError(
@@ -1610,7 +1769,9 @@ class RunningStatsAccumulator:
             draws = self._rng.integers(0, indices + 1)
             replace_mask = draws < self.max_reservoir
             if np.any(replace_mask):
-                for src_i, dst_i in zip(np.flatnonzero(replace_mask), draws[replace_mask]):
+                for src_i, dst_i in zip(
+                    np.flatnonzero(replace_mask), draws[replace_mask]
+                ):
                     self._reservoir[int(dst_i)] = rem[int(src_i)]
 
     def _merge_moments(
@@ -1671,7 +1832,9 @@ class RunningStatsAccumulator:
             if res_b.shape[0] <= self.max_reservoir:
                 self._reservoir = res_b.copy()
             else:
-                pick = self._rng.choice(res_b.shape[0], size=self.max_reservoir, replace=False)
+                pick = self._rng.choice(
+                    res_b.shape[0], size=self.max_reservoir, replace=False
+                )
                 self._reservoir = res_b[pick].copy()
             return
 
@@ -1685,7 +1848,9 @@ class RunningStatsAccumulator:
         keep_a = max(1, min(self._reservoir.shape[0], keep_a))
         keep_b = min(res_b.shape[0], self.max_reservoir - keep_a)
         if keep_a + keep_b < self.max_reservoir:
-            extra_a = min(self._reservoir.shape[0] - keep_a, self.max_reservoir - keep_a - keep_b)
+            extra_a = min(
+                self._reservoir.shape[0] - keep_a, self.max_reservoir - keep_a - keep_b
+            )
             keep_a += extra_a
             extra_b = min(res_b.shape[0] - keep_b, self.max_reservoir - keep_a - keep_b)
             keep_b += extra_b
@@ -1787,8 +1952,12 @@ class ImageStatsAccumulator:
             var_v = max(float(np.dot(h, diff * diff)) / float(n_px), 0.0)
             std_v = max(math.sqrt(var_v), std_floor)
             cdf = np.cumsum(h)
-            q01_idx = int(np.searchsorted(cdf, max(1, int(math.ceil(0.01 * n_px))), side="left"))
-            q99_idx = int(np.searchsorted(cdf, max(1, int(math.ceil(0.99 * n_px))), side="left"))
+            q01_idx = int(
+                np.searchsorted(cdf, max(1, int(math.ceil(0.01 * n_px))), side="left")
+            )
+            q99_idx = int(
+                np.searchsorted(cdf, max(1, int(math.ceil(0.99 * n_px))), side="left")
+            )
             q01_v = float(vals[min(255, max(0, q01_idx))])
             q99_v = float(vals[min(255, max(0, q99_idx))])
             stats["mean"].append([[mean_v]])
@@ -1822,7 +1991,9 @@ def _write_episode_tabular(
 ) -> Path:
     """Atomically write episode tabular arrays to Parquet (if pyarrow) or compact HDF5."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    tmp_path = out_path.with_name(
+        f".{out_path.name}.tmp.{os.getpid()}.{time.time_ns()}"
+    )
     try:
         if use_parquet:
             assert _pa is not None and _pq is not None
@@ -1839,9 +2010,15 @@ def _write_episode_tabular(
                     action.astype(np.float32).tolist(),
                     type=_pa.list_(_pa.float32(), int(action.shape[1])),
                 ),
-                "timestamp": _pa.array(timestamp.astype(np.float32), type=_pa.float32()),
-                "frame_index": _pa.array(frame_index.astype(np.int64), type=_pa.int64()),
-                "episode_index": _pa.array(episode_index.astype(np.int64), type=_pa.int64()),
+                "timestamp": _pa.array(
+                    timestamp.astype(np.float32), type=_pa.float32()
+                ),
+                "frame_index": _pa.array(
+                    frame_index.astype(np.int64), type=_pa.int64()
+                ),
+                "episode_index": _pa.array(
+                    episode_index.astype(np.int64), type=_pa.int64()
+                ),
                 "index": _pa.array(global_index.astype(np.int64), type=_pa.int64()),
                 "task_index": _pa.array(task_index.astype(np.int64), type=_pa.int64()),
                 "phase_id": _pa.array(phase_id.astype(np.int64), type=_pa.int64()),
@@ -1852,11 +2029,19 @@ def _write_episode_tabular(
             with h5py.File(tmp_path, "w") as h5f:
                 h5f.attrs["format"] = "lerobot_v21_hdf5"
                 h5f.attrs["num_rows"] = int(len(timestamp))
-                h5f.create_dataset("observation.state", data=state.astype(np.float32), compression="lzf")
                 h5f.create_dataset(
-                    "observation.state_full56", data=state_full56.astype(np.float32), compression="lzf"
+                    "observation.state",
+                    data=state.astype(np.float32),
+                    compression="lzf",
                 )
-                h5f.create_dataset("action", data=action.astype(np.float32), compression="lzf")
+                h5f.create_dataset(
+                    "observation.state_full56",
+                    data=state_full56.astype(np.float32),
+                    compression="lzf",
+                )
+                h5f.create_dataset(
+                    "action", data=action.astype(np.float32), compression="lzf"
+                )
                 h5f.create_dataset("timestamp", data=timestamp.astype(np.float32))
                 h5f.create_dataset("frame_index", data=frame_index.astype(np.int64))
                 h5f.create_dataset("episode_index", data=episode_index.astype(np.int64))
@@ -1896,7 +2081,9 @@ def _init_pass2_worker(worker_init: dict[str, Any]) -> None:
     vla_contract = VlaContractConfig(**worker_init["vla_contract"])
     visual_dr_spec = VisualDRSpec(**worker_init["visual_dr"])
 
-    calib_bundle = load_calibration_bundle(calib_dir, station=worker_init.get("station"))
+    calib_bundle = load_calibration_bundle(
+        calib_dir, station=worker_init.get("station")
+    )
     real2sim_calib = calib_bundle.get("real2sim", {})
     factory_priors = calib_bundle.get("factory_priors", {})
 
@@ -1985,29 +2172,39 @@ def _execute_render_job(job: dict[str, Any]) -> dict[str, Any]:
 
     n_steps = int(len(sim_time))
     if n_steps == 0:
-        raise RuntimeError(f"Tape {tape_path} produced 0 policy steps at {contract.policy_hz} Hz")
+        raise RuntimeError(
+            f"Tape {tape_path} produced 0 policy steps at {contract.policy_hz} Hz"
+        )
 
     state_export = state_28 if openpi_compat else state_56
     timestamps = (sim_time - sim_time[0]).astype(np.float32)
     frame_indices = np.arange(n_steps, dtype=np.int64)
     ep_indices = np.full(n_steps, ep_idx, dtype=np.int64)
-    global_indices = np.arange(start_global_idx, start_global_idx + n_steps, dtype=np.int64)
+    global_indices = np.arange(
+        start_global_idx, start_global_idx + n_steps, dtype=np.int64
+    )
     task_indices = np.full(n_steps, task_idx, dtype=np.int64)
     next_done = np.zeros(n_steps, dtype=np.bool_)
     next_done[-1] = True
 
     # Apply episode-level temporally coherent PBR visual DR & sync Filament/GL scene
-    dr_sample = visual_dr.sample_episode(dr_copy_idx=dr_copy_idx, seed=seed, n_lights=model.nlight)
+    dr_sample = visual_dr.sample_episode(
+        dr_copy_idx=dr_copy_idx, seed=seed, n_lights=model.nlight
+    )
     visual_dr.apply_to_model(model, dr_sample)
-    renderer.sync_model_changes(headlight_intensity=dr_sample.headlight_intensity)
+    renderer.sync_model_changes()
 
-    delay_rng = np.random.default_rng((seed * 7919 + dr_copy_idx * 101 + 13) & 0xFFFFFFFF)
+    delay_rng = np.random.default_rng(
+        (seed * 7919 + dr_copy_idx * 101 + 13) & 0xFFFFFFFF
+    )
     delay_buf = CausalCameraDelayBuffer(
         vla_contract=contract,
         rng=delay_rng,
         randomize_jitter=not dr_sample.is_clean,
     )
-    noise_rng = np.random.default_rng((seed * 31337 + dr_copy_idx * 53 + 7) & 0xFFFFFFFF)
+    noise_rng = np.random.default_rng(
+        (seed * 31337 + dr_copy_idx * 53 + 7) & 0xFFFFFFFF
+    )
 
     out_w, out_h = int(contract.image_size[0]), int(contract.image_size[1])
     fps = float(contract.policy_hz)
@@ -2026,7 +2223,9 @@ def _execute_render_job(job: dict[str, Any]) -> dict[str, Any]:
             / f"episode_{ep_idx:06d}.mp4"
         )
         video_paths[cam] = vpath
-        video_writers[cam] = StreamingMp4Writer(vpath, width=out_w, height=out_h, fps=fps)
+        video_writers[cam] = StreamingMp4Writer(
+            vpath, width=out_w, height=out_h, fps=fps
+        )
         img_accum[cam] = ImageStatsAccumulator(max_reservoir=1024, seed=seed + ep_idx)
 
     render_time_s = 0.0
@@ -2065,7 +2264,9 @@ def _execute_render_job(job: dict[str, Any]) -> dict[str, Any]:
 
     # Write tabular episode file (Parquet or compact HDF5)
     ext = "parquet" if use_parquet else "h5"
-    data_path = lerobot_dir / "data" / f"chunk-{chunk_idx:03d}" / f"episode_{ep_idx:06d}.{ext}"
+    data_path = (
+        lerobot_dir / "data" / f"chunk-{chunk_idx:03d}" / f"episode_{ep_idx:06d}.{ext}"
+    )
     _write_episode_tabular(
         data_path,
         state=state_export,
@@ -2082,11 +2283,17 @@ def _execute_render_job(job: dict[str, Any]) -> dict[str, Any]:
     )
 
     # Local O(1) RAM stats for this episode (only compact vectors + bounded reservoir returned)
-    st_acc = RunningStatsAccumulator(dim=state_export.shape[1], max_reservoir=512, seed=seed + ep_idx)
+    st_acc = RunningStatsAccumulator(
+        dim=state_export.shape[1], max_reservoir=512, seed=seed + ep_idx
+    )
     st_acc.update_batch(state_export)
-    st56_acc = RunningStatsAccumulator(dim=state_56.shape[1], max_reservoir=512, seed=seed + ep_idx + 1)
+    st56_acc = RunningStatsAccumulator(
+        dim=state_56.shape[1], max_reservoir=512, seed=seed + ep_idx + 1
+    )
     st56_acc.update_batch(state_56)
-    act_acc = RunningStatsAccumulator(dim=action_16.shape[1], max_reservoir=512, seed=seed + ep_idx + 2)
+    act_acc = RunningStatsAccumulator(
+        dim=action_16.shape[1], max_reservoir=512, seed=seed + ep_idx + 2
+    )
     act_acc.update_batch(action_16)
 
     video_bytes = sum(p.stat().st_size for p in video_paths.values() if p.is_file())
@@ -2141,7 +2348,9 @@ def _execute_render_job(job: dict[str, Any]) -> dict[str, Any]:
     }
     for cam in contract.cameras:
         cam_key = _cam_export_name(cam, contract, openpi_compat)
-        ep_stats_dict[f"observation.images.{cam_key}"] = img_accum[cam].finalize_lerobot()
+        ep_stats_dict[f"observation.images.{cam_key}"] = img_accum[
+            cam
+        ].finalize_lerobot()
 
     return {
         "episode_index": ep_idx,
@@ -2171,7 +2380,9 @@ def _execute_render_job(job: dict[str, Any]) -> dict[str, Any]:
         "state_payload": st_acc.to_payload(),
         "state56_payload": st56_acc.to_payload(),
         "action_payload": act_acc.to_payload(),
-        "image_payloads": {cam: img_accum[cam].to_payload() for cam in contract.cameras},
+        "image_payloads": {
+            cam: img_accum[cam].to_payload() for cam in contract.cameras
+        },
     }
 
 
@@ -2206,7 +2417,10 @@ def _inspect_tape_header(tape_path: Path, policy_hz: float) -> dict[str, Any]:
     peak_ext_force = float(
         metrics.get(
             "peak_ext_force_max",
-            max(float(metrics.get("peak_ext_force_L", 0.0)), float(metrics.get("peak_ext_force_R", 0.0))),
+            max(
+                float(metrics.get("peak_ext_force_L", 0.0)),
+                float(metrics.get("peak_ext_force_R", 0.0)),
+            ),
         )
     )
     safety_ok = bool(metrics.get("safety_envelope_ok", True))
@@ -2214,7 +2428,9 @@ def _inspect_tape_header(tape_path: Path, policy_hz: float) -> dict[str, Any]:
     return {
         "tape_path": tape_path,
         "n_policy_steps": n_policy_steps,
-        "parent_episode_id": spec.get("parent_episode_id", spec.get("episode_id", tape_path.stem)),
+        "parent_episode_id": spec.get(
+            "parent_episode_id", spec.get("episode_id", tape_path.stem)
+        ),
         "episode_id": spec.get("episode_id", tape_path.stem),
         "seed": int(spec.get("seed", 0)),
         "skill": skill_str,
@@ -2278,7 +2494,9 @@ def run_parallel_render_and_export(
 
     # Parent-grouped deterministic splits
     parent_ids = [h["parent_episode_id"] for h in accepted_headers]
-    parent_splits = assign_parent_splits(parent_ids, val_fraction=cfg.val_fraction, seed=cfg.base_seed)
+    parent_splits = assign_parent_splits(
+        parent_ids, val_fraction=cfg.val_fraction, seed=cfg.base_seed
+    )
 
     # Distinct deterministic task_index mapping (preserving canonical SkillKind order first)
     task_to_idx: dict[str, int] = {}
@@ -2383,7 +2601,9 @@ def run_parallel_render_and_export(
             initializer=_init_pass2_worker,
             initargs=(sub_init,),
         ) as executor:
-            futures = [executor.submit(_execute_render_job, job) for job in scheduled_jobs]
+            futures = [
+                executor.submit(_execute_render_job, job) for job in scheduled_jobs
+            ]
             for fut in as_completed(futures):
                 res = fut.result()
                 results_by_ep[int(res["episode_index"])] = res
@@ -2392,7 +2612,9 @@ def run_parallel_render_and_export(
 
     # Aggregate train-only statistics (O(1) RAM parallel Welford + proportional reservoir merge)
     export_state_dim = (
-        cfg.vla_contract.state_dim_compact if cfg.openpi_compat else cfg.vla_contract.state_dim_full
+        cfg.vla_contract.state_dim_compact
+        if cfg.openpi_compat
+        else cfg.vla_contract.state_dim_full
     )
     export_state_names = STATE_NAMES_28 if cfg.openpi_compat else STATE_NAMES_56
 
@@ -2400,9 +2622,13 @@ def run_parallel_render_and_export(
     val_results = [r for r in ordered_results if r["split"] == "val"]
     stats_source = train_results if train_results else ordered_results
     if not train_results:
-        _LOGGER.warning("No train-split episodes present; computing norm_stats over all exported episodes.")
+        _LOGGER.warning(
+            "No train-split episodes present; computing norm_stats over all exported episodes."
+        )
 
-    agg_state = RunningStatsAccumulator(dim=export_state_dim, max_reservoir=4096, seed=cfg.base_seed)
+    agg_state = RunningStatsAccumulator(
+        dim=export_state_dim, max_reservoir=4096, seed=cfg.base_seed
+    )
     agg_state56 = RunningStatsAccumulator(
         dim=cfg.vla_contract.state_dim_full, max_reservoir=4096, seed=cfg.base_seed + 1
     )
@@ -2432,7 +2658,9 @@ def run_parallel_render_and_export(
     image_stats_lerobot: dict[str, dict[str, Any]] = {}
     for cam in cfg.vla_contract.cameras:
         cam_key = _cam_export_name(cam, cfg.vla_contract, cfg.openpi_compat)
-        image_stats_lerobot[f"observation.images.{cam_key}"] = agg_images[cam].finalize_lerobot()
+        image_stats_lerobot[f"observation.images.{cam_key}"] = agg_images[
+            cam
+        ].finalize_lerobot()
 
     # 1. meta/tasks.jsonl
     tasks_lines = [
@@ -2468,7 +2696,9 @@ def run_parallel_render_and_export(
             )
         )
     _atomic_write_text(meta_dir / "episodes.jsonl", "\n".join(ep_lines) + "\n")
-    _atomic_write_text(meta_dir / "episodes_stats.jsonl", "\n".join(ep_stat_lines) + "\n")
+    _atomic_write_text(
+        meta_dir / "episodes_stats.jsonl", "\n".join(ep_stat_lines) + "\n"
+    )
 
     # 3. meta/stats.json (train-only exact stats + real measured image channel stats)
     meta_stats: dict[str, Any] = {
@@ -2484,11 +2714,18 @@ def run_parallel_render_and_export(
     # image channel summaries live at top-level "image_stats" (and meta/stats.json).
     norm_stats_payload = {
         "norm_stats": {
-            "state": {k: state_stats_norm[k] for k in ("mean", "std", "min", "max", "q01", "q99")},
-            "state_full56": {
-                k: state56_stats_norm[k] for k in ("mean", "std", "min", "max", "q01", "q99")
+            "state": {
+                k: state_stats_norm[k]
+                for k in ("mean", "std", "min", "max", "q01", "q99")
             },
-            "actions": {k: action_stats_norm[k] for k in ("mean", "std", "min", "max", "q01", "q99")},
+            "state_full56": {
+                k: state56_stats_norm[k]
+                for k in ("mean", "std", "min", "max", "q01", "q99")
+            },
+            "actions": {
+                k: action_stats_norm[k]
+                for k in ("mean", "std", "min", "max", "q01", "q99")
+            },
         },
         "image_stats": image_stats_lerobot,
         "computed_on_split": "train" if train_results else "all",
@@ -2499,7 +2736,10 @@ def run_parallel_render_and_export(
 
     # 5. meta/info.json (standard slice-format splits, actual codec & data_format, frozen contract)
     fps_int = int(round(cfg.vla_contract.policy_hz))
-    out_w, out_h = int(cfg.vla_contract.image_size[0]), int(cfg.vla_contract.image_size[1])
+    out_w, out_h = (
+        int(cfg.vla_contract.image_size[0]),
+        int(cfg.vla_contract.image_size[1]),
+    )
     features: dict[str, Any] = {
         "observation.state": {
             "dtype": "float32",
@@ -2547,12 +2787,19 @@ def run_parallel_render_and_export(
         splits_dict["val"] = f"{n_train_ep}:{n_total_ep}"
 
     backends_used = sorted({str(r["render_backend_used"]) for r in ordered_results})
-    backend_summary = backends_used[0] if len(backends_used) == 1 else ",".join(backends_used)
+    backend_summary = (
+        backends_used[0] if len(backends_used) == 1 else ",".join(backends_used)
+    )
 
+    robot_type = (
+        "cruzr_s2_0980"
+        if station_spec.kind == StationKind.FRONT_95CM
+        else "cruzr_s2_6214"
+    )
     data_ext = "parquet" if use_parquet else "h5"
     info_payload = {
         "codebase_version": "v2.1",
-        "robot_type": "cruzr_s2_6214",
+        "robot_type": robot_type,
         "total_episodes": n_total_ep,
         "total_frames": running_global_idx,
         "total_tasks": len(task_to_idx),
@@ -2568,6 +2815,7 @@ def run_parallel_render_and_export(
         "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
         "contract_version": cfg.vla_contract.contract_version,
         "stereo_top_crop_frac": float(cfg.vla_contract.stereo_top_crop_frac),
+        "stereo_bottom_crop_frac": float(cfg.vla_contract.stereo_bottom_crop_frac),
         "stereo_side_crop_frac": float(cfg.vla_contract.stereo_side_crop_frac),
         "ft_canonical_frame": str(cfg.vla_contract.ft_canonical_frame),
         "ft_gravity_compensated": bool(cfg.vla_contract.ft_gravity_compensated),
@@ -2583,7 +2831,9 @@ def run_parallel_render_and_export(
     val_parents = {r["parent_episode_id"] for r in val_results}
     leak_parents = train_parents & val_parents
     if leak_parents:
-        raise RuntimeError(f"Parent episode split leakage detected: {sorted(map(str, leak_parents))}")
+        raise RuntimeError(
+            f"Parent episode split leakage detected: {sorted(map(str, leak_parents))}"
+        )
 
     wall_s = max(1e-6, time.perf_counter() - t_wall_start)
     total_video_bytes = sum(int(r["video_bytes"]) for r in ordered_results)
@@ -2591,8 +2841,12 @@ def run_parallel_render_and_export(
     meta_bytes = sum(p.stat().st_size for p in meta_dir.rglob("*") if p.is_file())
     if (lerobot_dir / "norm_stats.json").is_file():
         meta_bytes += (lerobot_dir / "norm_stats.json").stat().st_size
-    total_disk_mb = (total_video_bytes + total_data_bytes + meta_bytes) / (1024.0 * 1024.0)
-    peak_ram_mb = max([_peak_rss_mb()] + [float(r["worker_peak_rss_mb"]) for r in ordered_results])
+    total_disk_mb = (total_video_bytes + total_data_bytes + meta_bytes) / (
+        1024.0 * 1024.0
+    )
+    peak_ram_mb = max(
+        [_peak_rss_mb()] + [float(r["worker_peak_rss_mb"]) for r in ordered_results]
+    )
     policy_fps = running_global_idx / wall_s
     cam_renders_per_s = (running_global_idx * len(cfg.vla_contract.cameras)) / wall_s
 
@@ -2618,7 +2872,9 @@ def run_parallel_render_and_export(
         "pass2_workers": effective_workers,
         "render_backend_requested": cfg.visual_dr.render_backend,
         "render_backend_used": backend_summary,
-        "fallback_triggered": any(bool(r["fallback_triggered"]) for r in ordered_results),
+        "fallback_triggered": any(
+            bool(r["fallback_triggered"]) for r in ordered_results
+        ),
         "data_format": data_format,
         "pyarrow_available": use_parquet,
         "video_codec": "h264",
@@ -2636,23 +2892,31 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
     root = Path(lerobot_dir)
     info = json.loads((root / "meta" / "info.json").read_text(encoding="utf-8"))
     stats = json.loads((root / "meta" / "stats.json").read_text(encoding="utf-8"))
-    norm = json.loads((root / "norm_stats.json").read_text(encoding="utf-8"))["norm_stats"]
+    norm = json.loads((root / "norm_stats.json").read_text(encoding="utf-8"))[
+        "norm_stats"
+    ]
     episodes = [
         json.loads(line)
-        for line in (root / "meta" / "episodes.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (root / "meta" / "episodes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip()
     ]
     tasks = [
         json.loads(line)
-        for line in (root / "meta" / "tasks.jsonl").read_text(encoding="utf-8").splitlines()
+        for line in (root / "meta" / "tasks.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip()
     ]
 
     assert info["codebase_version"] == "v2.1"
     assert info["video_codec"] == "h264"
     assert 0.0 <= float(info["stereo_top_crop_frac"]) < 0.5
+    assert "stereo_bottom_crop_frac" in info
+    assert 0.0 <= float(info["stereo_bottom_crop_frac"]) < 0.5
     assert 0.0 <= float(info["stereo_side_crop_frac"]) < 0.49
-    assert info["ft_canonical_frame"] == "mj_ft_site"
+    assert info["ft_canonical_frame"] == "real_sensor_env_on_tool"
     assert info["ft_gravity_compensated"] is True
     assert len(episodes) == int(info["total_episodes"])
     assert len(tasks) == int(info["total_tasks"])
@@ -2670,32 +2934,47 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
         means = [float(x[0][0]) for x in im_s["mean"]]
         stds = [float(x[0][0]) for x in im_s["std"]]
         assert all(0.0 <= m <= 1.0 for m in means)
-        assert not (all(abs(m - 0.5) < 1e-6 for m in means) and all(abs(s - 0.25) < 1e-6 for s in stds)), (
-            f"Placeholder 0.5/0.25 image stats detected for {vk}"
-        )
+        assert not (
+            all(abs(m - 0.5) < 1e-6 for m in means)
+            and all(abs(s - 0.25) < 1e-6 for s in stds)
+        ), f"Placeholder 0.5/0.25 image stats detected for {vk}"
 
     # Verify OpenPI-compatible norm_stats (no nested "images" dict; every entry has finite arrays & std > 0)
-    assert "images" not in norm, "Nested 'images' dict inside norm_stats breaks openpi.shared.normalize.load()"
+    assert "images" not in norm, (
+        "Nested 'images' dict inside norm_stats breaks openpi.shared.normalize.load()"
+    )
     for nk, nval in norm.items():
-        assert isinstance(nval, dict), f"norm[{nk}] must be a NormStats dict, got {type(nval).__name__}"
+        assert isinstance(nval, dict), (
+            f"norm[{nk}] must be a NormStats dict, got {type(nval).__name__}"
+        )
         for sk in ("mean", "std", "q01", "q99"):
             assert sk in nval, f"norm[{nk}] missing required OpenPI key {sk!r}"
             vec = np.asarray(nval[sk], dtype=np.float64)
-            assert vec.ndim == 1 and vec.size > 0, f"norm[{nk}][{sk}] must be a non-empty 1-D vector"
+            assert vec.ndim == 1 and vec.size > 0, (
+                f"norm[{nk}][{sk}] must be a non-empty 1-D vector"
+            )
             assert np.all(np.isfinite(vec)), f"Non-finite norm[{nk}][{sk}]"
-        assert np.all(np.asarray(nval["std"], dtype=np.float64) > 0.0), f"Non-positive std in norm[{nk}]"
+        assert np.all(np.asarray(nval["std"], dtype=np.float64) > 0.0), (
+            f"Non-positive std in norm[{nk}]"
+        )
 
     state_dim = int(info["features"]["observation.state"]["shape"][0])
     for nk, dim in (("state", state_dim), ("state_full56", 56), ("actions", 16)):
         for sk in ("mean", "std", "min", "max", "q01", "q99"):
             vec = np.asarray(norm[nk][sk], dtype=np.float64)
-            assert vec.shape == (dim,), f"norm[{nk}][{sk}] shape {vec.shape} != ({dim},)"
+            assert vec.shape == (dim,), (
+                f"norm[{nk}][{sk}] shape {vec.shape} != ({dim},)"
+            )
             assert np.all(np.isfinite(vec)), f"Non-finite norm[{nk}][{sk}]"
-        assert np.all(np.asarray(norm[nk]["std"]) > 0.0), f"Non-positive std in norm[{nk}]"
+        assert np.all(np.asarray(norm[nk]["std"]) > 0.0), (
+            f"Non-positive std in norm[{nk}]"
+        )
 
     # Verify every tabular episode & video file
     data_fmt = str(info["data_format"])
-    assert data_fmt in ("parquet", "hdf5_fallback", "hdf5"), f"Unexpected data_format {data_fmt!r}"
+    assert data_fmt in ("parquet", "hdf5_fallback", "hdf5"), (
+        f"Unexpected data_format {data_fmt!r}"
+    )
     chunks_size = int(info["chunks_size"])
     total_frames = 0
     for ep in episodes:
@@ -2719,13 +2998,25 @@ def verify_lerobot_v21_export(lerobot_dir: Path | str) -> dict[str, Any]:
         assert ac.shape == (n_rows, 16) and np.all(np.isfinite(ac))
 
         for vk in video_keys:
-            vpath = root / "videos" / f"chunk-{chunk_idx:03d}" / vk / f"episode_{ep_idx:06d}.mp4"
+            vpath = (
+                root
+                / "videos"
+                / f"chunk-{chunk_idx:03d}"
+                / vk
+                / f"episode_{ep_idx:06d}.mp4"
+            )
             assert vpath.is_file(), f"Missing video {vpath}"
             vinfo = verify_mp4_stream(vpath)
-            assert vinfo["frames"] == n_rows, f"{vpath}: frames {vinfo['frames']} != {n_rows}"
+            assert vinfo["frames"] == n_rows, (
+                f"{vpath}: frames {vinfo['frames']} != {n_rows}"
+            )
             exp_h, exp_w = info["features"][vk]["shape"][:2]
-            assert vinfo["size"] == (exp_w, exp_h), f"{vpath}: size {vinfo['size']} != {(exp_w, exp_h)}"
-            assert "h264" in vinfo["codec"].lower(), f"{vpath}: codec {vinfo['codec']} is not h264"
+            assert vinfo["size"] == (exp_w, exp_h), (
+                f"{vpath}: size {vinfo['size']} != {(exp_w, exp_h)}"
+            )
+            assert "h264" in vinfo["codec"].lower(), (
+                f"{vpath}: codec {vinfo['codec']} is not h264"
+            )
         total_frames += n_rows
 
     assert total_frames == int(info["total_frames"])

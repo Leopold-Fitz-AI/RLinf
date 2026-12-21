@@ -89,7 +89,9 @@ def build_mass_compensated_rigid_tank_xml(
         added_mass = (
             float(flex_mass_kg)
             if flex_mass_kg is not None
-            else (removed_flex_mass if removed_flex_mass > 0.0 else FLEXCOMP_TOTAL_MASS_KG)
+            else (
+                removed_flex_mass if removed_flex_mass > 0.0 else FLEXCOMP_TOTAL_MASS_KG
+            )
         )
         if added_mass > 0.0:
             for b in wb.findall("body"):
@@ -102,12 +104,16 @@ def build_mass_compensated_rigid_tank_xml(
                         inert.attrib["mass"] = f"{new_m:.6f}"
                         for attr in ("diaginertia", "fullinertia"):
                             if attr in inert.attrib:
-                                vals = [float(v) * scale for v in inert.attrib[attr].split()]
+                                vals = [
+                                    float(v) * scale for v in inert.attrib[attr].split()
+                                ]
                                 inert.attrib[attr] = " ".join(f"{v:.6f}" for v in vals)
                     break
 
     for eq in list(root.findall("equality")):
         root.remove(eq)
+    for kf in list(root.findall("keyframe")):
+        root.remove(kf)
     dst_xml.parent.mkdir(parents=True, exist_ok=True)
     tree.write(dst_xml, encoding="utf-8")
     return dst_xml
@@ -130,7 +136,15 @@ def unpack_sysid_vector(
         controller_mode="mit_phase4",
         armature_7=(ar_sh, ar_sh, ar_sh * 0.7, ar_el, ar_el * 0.5, ar_wr, ar_wr * 0.7),
         damping_7=(dp_sh, dp_sh, dp_sh * 0.8, dp_el, dp_el * 0.6, dp_wr, dp_wr * 0.7),
-        frictionloss_7=(fl_sh, fl_sh * 0.8, fl_sh * 0.6, fl_el, fl_el * 0.5, fl_wr, fl_wr * 0.6),
+        frictionloss_7=(
+            fl_sh,
+            fl_sh * 0.8,
+            fl_sh * 0.6,
+            fl_el,
+            fl_el * 0.5,
+            fl_wr,
+            fl_wr * 0.6,
+        ),
         arm_mass_scale=arm_mass_scale,
         vel_ff_scale=vel_ff_scale,
         use_mcap_tau_ff=True,
@@ -143,7 +157,10 @@ def armature_regularization_penalty(x: np.ndarray) -> float:
     """Quadratic L2 prior penalty keeping reflected rotor inertia in a physical regime."""
     penalty = 0.0
     for idx, (lo, hi), ref, scale in zip(
-        (6, 7, 8), SYSID_ARMATURE_BOUNDS, SYSID_ARMATURE_PRIOR, SYSID_ARMATURE_PRIOR_SCALE
+        (6, 7, 8),
+        SYSID_ARMATURE_BOUNDS,
+        SYSID_ARMATURE_PRIOR,
+        SYSID_ARMATURE_PRIOR_SCALE,
     ):
         val = float(np.clip(x[idx], lo, hi))
         penalty += ((val - ref) / scale) ** 2
@@ -241,12 +258,15 @@ def replay_mit_with_bias(
                 if st_idx + 1 < n_st and ep.state_t[st_idx + 1] > ep.state_t[st_idx]:
                     alpha = float(
                         np.clip(
-                            (t_sim - ep.state_t[st_idx]) / (ep.state_t[st_idx + 1] - ep.state_t[st_idx]),
+                            (t_sim - ep.state_t[st_idx])
+                            / (ep.state_t[st_idx + 1] - ep.state_t[st_idx]),
                             0.0,
                             1.0,
                         )
                     )
-                    q_st_now = (1.0 - alpha) * ep.state_q[st_idx] + alpha * ep.state_q[st_idx + 1]
+                    q_st_now = (1.0 - alpha) * ep.state_q[st_idx] + alpha * ep.state_q[
+                        st_idx + 1
+                    ]
                 else:
                     q_st_now = ep.state_q[st_idx]
                 for jid, aid in non_arm_items:
@@ -257,7 +277,9 @@ def replay_mit_with_bias(
                 while gc_idx[side] < len(gct) and gct[gc_idx[side]] <= t_sim:
                     grip_target[side] = float(ep.grip_cmd_pos[side][gc_idx[side]])
                     gc_idx[side] += 1
-                qf = map_real_grip_to_finger_q(grip_target[side], b.finger_open, b.finger_closed)
+                qf = map_real_grip_to_finger_q(
+                    grip_target[side], b.finger_open, b.finger_closed
+                )
                 data.ctrl[b.finger_act[side][0]] = qf
                 data.ctrl[b.finger_act[side][1]] = qf
             mujoco.mj_step1(model, data)
@@ -273,7 +295,9 @@ def replay_mit_with_bias(
                 + tau_ff
                 + tau_bias_14
             )
-            data.ctrl[arm_act] = np.clip(tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT)
+            data.ctrl[arm_act] = np.clip(
+                tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT
+            )
             mujoco.mj_step2(model, data)
             t_sim += dt
 
@@ -303,7 +327,9 @@ def replay_mit_with_bias(
     }
 
 
-def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode]) -> dict[str, Any]:
+def fit_actuator_sysid(
+    cal_eps: list[RealEpisode], blind_eps: list[RealEpisode]
+) -> dict[str, Any]:
     """Compare SysID subsets S0..S3 on 6 cal episodes and evaluate blind on 2 held-out episodes."""
     # Step 1: Identify exact real-to-sim gravity mass scaling + residual bias from free-space static frames
     p_base = SysIdParams(
@@ -322,8 +348,12 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     for ep in cal_eps:
         rt_l, rw_l = ep.ft_t["L"], ep.ft_wrench["L"][:, :3]
         rt_r, rw_r = ep.ft_t["R"], ep.ft_wrench["R"][:, :3]
-        fl = np.column_stack([np.interp(ep.state_t, rt_l, rw_l[:, k]) for k in range(3)])
-        fr = np.column_stack([np.interp(ep.state_t, rt_r, rw_r[:, k]) for k in range(3)])
+        fl = np.column_stack(
+            [np.interp(ep.state_t, rt_l, rw_l[:, k]) for k in range(3)]
+        )
+        fr = np.column_stack(
+            [np.interp(ep.state_t, rt_r, rw_r[:, k]) for k in range(3)]
+        )
         tm = ep.state_t <= 0.5
         fn_l = np.linalg.norm(fl - np.mean(fl[tm], axis=0), axis=1)
         fn_r = np.linalg.norm(fr - np.mean(fr[tm], axis=0), axis=1)
@@ -359,11 +389,17 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     sg_flat = SG[:, grav_cols].ravel()
     tm_flat = TAU_MIT[:, grav_cols].ravel()
     tr_flat = TAU_REAL[:, grav_cols].ravel()
-    arm_mass_scale_mit = float(np.dot(sg_flat, tm_flat) / (np.dot(sg_flat, sg_flat) + 1e-6))
-    arm_mass_scale_meas = float(np.dot(sg_flat, tr_flat) / (np.dot(sg_flat, sg_flat) + 1e-6))
+    arm_mass_scale_mit = float(
+        np.dot(sg_flat, tm_flat) / (np.dot(sg_flat, sg_flat) + 1e-6)
+    )
+    arm_mass_scale_meas = float(
+        np.dot(sg_flat, tr_flat) / (np.dot(sg_flat, sg_flat) + 1e-6)
+    )
     # Clamp to physically sensible [1.0, 1.40]
     arm_mass_scale = float(np.clip(arm_mass_scale_mit, 1.0, 1.40))
-    print(f"[SysID] Identified arm_mass_scale: from_mit={arm_mass_scale_mit:.3f}, from_meas_tau={arm_mass_scale_meas:.3f} -> using {arm_mass_scale:.3f}")
+    print(
+        f"[SysID] Identified arm_mass_scale: from_mit={arm_mass_scale_mit:.3f}, from_meas_tau={arm_mass_scale_meas:.3f} -> using {arm_mass_scale:.3f}"
+    )
 
     # Now build S2 model with calibrated arm_mass_scale and raw MCAP cmd_tau
     p_s2 = SysIdParams(
@@ -382,7 +418,10 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     # Actually tau_bias_14 = mean(M_scale * SG - TAU_MIT) so that at q_real, net torque = 0!
     tau_bias_14 = np.median(arm_mass_scale * SG - TAU_MIT, axis=0)
     tau_bias_14 = np.clip(tau_bias_14, -6.0, 6.0)
-    print("[SysID] Fitted per-joint residual static torque bias (Nm):", np.round(tau_bias_14, 2).tolist())
+    print(
+        "[SysID] Fitted per-joint residual static torque bias (Nm):",
+        np.round(tau_bias_14, 2).tolist(),
+    )
 
     # Step 2: Optimize (frictionloss_7, damping_7, armature_7, vel_ff_scale, tau_bias_scale) on cal_eps.
     # Low-dimensional physical parameterization + L2 armature prior prevents boundary saturation.
@@ -397,14 +436,29 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
         losses = []
         for ep in opt_eps:
             r = replay_mit_with_bias(ep, b_s2, p, tb, stride=3)
-            losses.append(r["q_err_free_p95_rad"] + 0.5 * r["q_err_free_p50_rad"] + 0.002 * r["tau_err_free_p50_nm"])
+            losses.append(
+                r["q_err_free_p95_rad"]
+                + 0.5 * r["q_err_free_p50_rad"]
+                + 0.002 * r["tau_err_free_p50_nm"]
+            )
         return float(np.mean(losses)) + armature_regularization_penalty(x)
 
-    x0 = np.array([2.5, 2.5, 1.2, 1.5, 1.2, 0.8, 0.12, 0.08, 0.03, 1.0, 1.0], dtype=np.float64)
-    print("[SysID] Running Powell optimization on 3 cal episodes (11 physical params)...")
-    res_opt = minimize(obj, x0, method="Powell", options={"maxiter": 4, "maxfev": 65, "xtol": 0.05, "ftol": 0.001})
+    x0 = np.array(
+        [2.5, 2.5, 1.2, 1.5, 1.2, 0.8, 0.12, 0.08, 0.03, 1.0, 1.0], dtype=np.float64
+    )
+    print(
+        "[SysID] Running Powell optimization on 3 cal episodes (11 physical params)..."
+    )
+    res_opt = minimize(
+        obj,
+        x0,
+        method="Powell",
+        options={"maxiter": 4, "maxfev": 65, "xtol": 0.05, "ftol": 0.001},
+    )
     p_s3, tb_s3 = unpack_x(res_opt.x)
-    print(f"[SysID] Done: loss {obj(x0):.4f} -> {res_opt.fun:.4f} (nfev={res_opt.nfev})")
+    print(
+        f"[SysID] Done: loss {obj(x0):.4f} -> {res_opt.fun:.4f} (nfev={res_opt.nfev})"
+    )
     print(f"  frictionloss_7 = {[round(v, 2) for v in p_s3.frictionloss_7]}")
     print(f"  damping_7      = {[round(v, 2) for v in p_s3.damping_7]}")
     print(f"  armature_7     = {[round(v, 3) for v in p_s3.armature_7]}")
@@ -435,19 +489,46 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     eval_table: dict[str, Any] = {}
     for sname, (sp, sb, stb, is_mit) in suites.items():
         cal_res, blind_res = [], []
-        for grp_name, grp_eps, dst in (("cal", cal_eps, cal_res), ("blind", blind_eps, blind_res)):
+        for grp_name, grp_eps, dst in (
+            ("cal", cal_eps, cal_res),
+            ("blind", blind_eps, blind_res),
+        ):
             for ep in grp_eps:
                 if is_mit:
                     r = replay_mit_with_bias(ep, sb, sp, stb, stride=1)
                 else:
                     r = replay_episode_open_loop(ep, sp, sb)
-                dst.append({k: v for k, v in r.items() if k not in ("sim_q", "eval_q_real", "sim_tau", "eval_tau_real", "eval_t", "free_mask")})
+                dst.append(
+                    {
+                        k: v
+                        for k, v in r.items()
+                        if k
+                        not in (
+                            "sim_q",
+                            "eval_q_real",
+                            "sim_tau",
+                            "eval_tau_real",
+                            "eval_t",
+                            "free_mask",
+                        )
+                    }
+                )
         eval_table[sname] = {
-            "cal_free_q_p50_mean": float(np.mean([r["q_err_free_p50_rad"] for r in cal_res])),
-            "cal_free_q_p95_mean": float(np.mean([r["q_err_free_p95_rad"] for r in cal_res])),
-            "blind_free_q_p50_mean": float(np.mean([r["q_err_free_p50_rad"] for r in blind_res])),
-            "blind_free_q_p95_mean": float(np.mean([r["q_err_free_p95_rad"] for r in blind_res])),
-            "blind_tau_p50_mean": float(np.mean([r["tau_err_free_p50_nm"] for r in blind_res])),
+            "cal_free_q_p50_mean": float(
+                np.mean([r["q_err_free_p50_rad"] for r in cal_res])
+            ),
+            "cal_free_q_p95_mean": float(
+                np.mean([r["q_err_free_p95_rad"] for r in cal_res])
+            ),
+            "blind_free_q_p50_mean": float(
+                np.mean([r["q_err_free_p50_rad"] for r in blind_res])
+            ),
+            "blind_free_q_p95_mean": float(
+                np.mean([r["q_err_free_p95_rad"] for r in blind_res])
+            ),
+            "blind_tau_p50_mean": float(
+                np.mean([r["tau_err_free_p50_nm"] for r in blind_res])
+            ),
             "cal": cal_res,
             "blind": blind_res,
         }
@@ -466,15 +547,21 @@ def fit_actuator_sysid(cal_eps: list[RealEpisode], blind_eps: list[RealEpisode])
     }
 
 
-def estimate_real_tank_pose_from_contact_cloud(cal_eps: list[RealEpisode], b_robot: SimBindings) -> dict[str, Any]:
+def estimate_real_tank_pose_from_contact_cloud(
+    cal_eps: list[RealEpisode], b_robot: SimBindings
+) -> dict[str, Any]:
     """Compute exact 3D TCP contact cloud in base_link frame across all 6 cal episodes where |dF_ft| > 15 N."""
     model, data = b_robot.model, b_robot.data
     pts_l, pts_r, forces_l, forces_r = [], [], [], []
     for ep in cal_eps:
         rt_l, rw_l = ep.ft_t["L"], ep.ft_wrench["L"][:, :3]
         rt_r, rw_r = ep.ft_t["R"], ep.ft_wrench["R"][:, :3]
-        fl = np.column_stack([np.interp(ep.state_t, rt_l, rw_l[:, k]) for k in range(3)])
-        fr = np.column_stack([np.interp(ep.state_t, rt_r, rw_r[:, k]) for k in range(3)])
+        fl = np.column_stack(
+            [np.interp(ep.state_t, rt_l, rw_l[:, k]) for k in range(3)]
+        )
+        fr = np.column_stack(
+            [np.interp(ep.state_t, rt_r, rw_r[:, k]) for k in range(3)]
+        )
         tm = ep.state_t <= 0.5
         fn_l = np.linalg.norm(fl - np.mean(fl[tm], axis=0), axis=1)
         fn_r = np.linalg.norm(fr - np.mean(fr[tm], axis=0), axis=1)
@@ -501,14 +588,29 @@ def estimate_real_tank_pose_from_contact_cloud(cal_eps: list[RealEpisode], b_rob
     stats = {
         "n_pts_L": len(pl),
         "n_pts_R": len(pr),
-        "contact_x_range_m": [round(float(np.percentile(all_pts[:, 0], 5)), 3), round(float(np.percentile(all_pts[:, 0], 95)), 3)],
-        "contact_y_range_m": [round(float(np.percentile(all_pts[:, 1], 5)), 3), round(float(np.percentile(all_pts[:, 1], 95)), 3)],
-        "contact_z_range_m": [round(float(np.percentile(all_pts[:, 2], 5)), 3), round(float(np.percentile(all_pts[:, 2], 95)), 3)],
+        "contact_x_range_m": [
+            round(float(np.percentile(all_pts[:, 0], 5)), 3),
+            round(float(np.percentile(all_pts[:, 0], 95)), 3),
+        ],
+        "contact_y_range_m": [
+            round(float(np.percentile(all_pts[:, 1], 5)), 3),
+            round(float(np.percentile(all_pts[:, 1], 95)), 3),
+        ],
+        "contact_z_range_m": [
+            round(float(np.percentile(all_pts[:, 2], 5)), 3),
+            round(float(np.percentile(all_pts[:, 2], 95)), 3),
+        ],
         "contact_mean_xyz_m": [round(float(v), 3) for v in np.mean(all_pts, axis=0)],
-        "L_mean_xyz_m": [round(float(v), 3) for v in np.mean(pl, axis=0)] if len(pl) else None,
-        "R_mean_xyz_m": [round(float(v), 3) for v in np.mean(pr, axis=0)] if len(pr) else None,
+        "L_mean_xyz_m": [round(float(v), 3) for v in np.mean(pl, axis=0)]
+        if len(pl)
+        else None,
+        "R_mean_xyz_m": [round(float(v), 3) for v in np.mean(pr, axis=0)]
+        if len(pr)
+        else None,
     }
-    print("\n=== REAL 3D TANK CONTACT CLOUD (base_link frame, |dF_ft|>=15N across 6 cal eps) ===")
+    print(
+        "\n=== REAL 3D TANK CONTACT CLOUD (base_link frame, |dF_ft|>=15N across 6 cal eps) ==="
+    )
     print(json.dumps(stats, indent=2))
     return stats
 
@@ -533,11 +635,19 @@ def calibrate_cameras_and_render(
     def _prep_real(ep: RealEpisode, t_s: float) -> dict[str, Any]:
         s_idx = int(np.argmin(np.abs(ep.state_t - t_s)))
         q20 = ep.state_q[s_idx]
-        gl = float(ep.grip_state_pos["L"][np.argmin(np.abs(ep.grip_state_t["L"] - t_s))])
-        gr = float(ep.grip_state_pos["R"][np.argmin(np.abs(ep.grip_state_t["R"] - t_s))])
+        gl = float(
+            ep.grip_state_pos["L"][np.argmin(np.abs(ep.grip_state_t["L"] - t_s))]
+        )
+        gr = float(
+            ep.grip_state_pos["R"][np.argmin(np.abs(ep.grip_state_t["R"] - t_s))]
+        )
         imgs = {}
         edges = {}
-        for cam, (rw, rh) in (("head_cam", (640, 360)), ("L_wrist_cam", (320, 240)), ("R_wrist_cam", (320, 240))):
+        for cam, (rw, rh) in (
+            ("head_cam", (640, 360)),
+            ("L_wrist_cam", (320, 240)),
+            ("R_wrist_cam", (320, 240)),
+        ):
             ci = int(np.argmin(np.abs(ep.cam_t[cam] - t_s)))
             raw = decode_h264_rgb(ep.cam_h264[cam][ci])
             if cam == "head_cam":
@@ -557,7 +667,9 @@ def calibrate_cameras_and_render(
     blind_frame = _prep_real(blind_ep, 12.0)
 
     # Compile ONE full scene model and mutate cam_pos / cam_quat / cam_fovy / base_qpos IN PLACE -> blazing fast!
-    b_scene = build_real2sim_model(SysIdParams(controller_mode="xml_default", robot_only=False))
+    b_scene = build_real2sim_model(
+        SysIdParams(controller_mode="xml_default", robot_only=False)
+    )
     model, data = b_scene.model, b_scene.data
 
     head_cid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
@@ -571,29 +683,41 @@ def calibrate_cameras_and_render(
     rend_head = mujoco.Renderer(model, height=360, width=640)
     rend_wrist = mujoco.Renderer(model, height=240, width=320)
 
-    def _rot_quat(q_orig: np.ndarray, rx_d: float, ry_d: float, rz_d: float) -> np.ndarray:
+    def _rot_quat(
+        q_orig: np.ndarray, rx_d: float, ry_d: float, rz_d: float
+    ) -> np.ndarray:
         rx, ry, rz = np.deg2rad([rx_d, ry_d, rz_d])
         cx, sx = np.cos(rx * 0.5), np.sin(rx * 0.5)
         cy, sy = np.cos(ry * 0.5), np.sin(ry * 0.5)
         cz, sz = np.cos(rz * 0.5), np.sin(rz * 0.5)
-        dq = np.array([
-            cx * cy * cz - sx * sy * sz,
-            sx * cy * cz + cx * sy * sz,
-            cx * sy * cz - sx * cy * sz,
-            cx * cy * sz + sx * sy * cz,
-        ])
+        dq = np.array(
+            [
+                cx * cy * cz - sx * sy * sz,
+                sx * cy * cz + cx * sy * sz,
+                cx * sy * cz - sx * cy * sz,
+                cx * cy * sz + sx * sy * cz,
+            ]
+        )
         out = np.zeros(4)
         mujoco.mju_mulQuat(out, q_orig, dq)
         return out
 
-    def _eval_cam(frame: dict[str, Any], cam: str, cid: int, rend: mujoco.Renderer, base_xy: tuple[float, float]) -> tuple[float, np.ndarray]:
+    def _eval_cam(
+        frame: dict[str, Any],
+        cam: str,
+        cid: int,
+        rend: mujoco.Renderer,
+        base_xy: tuple[float, float],
+    ) -> tuple[float, np.ndarray]:
         mujoco.mj_resetData(model, data)
         data.qpos[b_scene.joint_qadr] = frame["q20"]
         data.qpos[b_scene.base_qadr[0]] = base_xy[0]
         data.qpos[b_scene.base_qadr[1]] = base_xy[1]
         data.qpos[b_scene.base_qadr[2]] = 0.0
         for side, gm in (("L", frame["gl"]), ("R", frame["gr"])):
-            qf = map_real_grip_to_finger_q(gm, b_scene.finger_open, b_scene.finger_closed)
+            qf = map_real_grip_to_finger_q(
+                gm, b_scene.finger_open, b_scene.finger_closed
+            )
             data.qpos[b_scene.finger_qadr[side][0]] = qf
             data.qpos[b_scene.finger_qadr[side][1]] = qf
         mujoco.mj_forward(model, data)
@@ -611,19 +735,32 @@ def calibrate_cameras_and_render(
     # 1. Measure baseline scores on blind_frame
     base_scores = {}
     base_renders = {}
-    for cam, cid, rend in (("head_cam", head_cid, rend_head), ("L_wrist_cam", lw_cid, rend_wrist), ("R_wrist_cam", rw_cid, rend_wrist)):
+    for cam, cid, rend in (
+        ("head_cam", head_cid, rend_head),
+        ("L_wrist_cam", lw_cid, rend_wrist),
+        ("R_wrist_cam", rw_cid, rend_wrist),
+    ):
         sc, img = _eval_cam(blind_frame, cam, cid, rend, (0.0, 0.0))
         base_scores[cam] = sc
         base_renders[cam] = img
 
     # 2. Optimize head_cam (fovy fixed to exact undistorted stereo_params 82.5 deg; tune rx, ry, rz, base_x, base_y)
     model.cam_fovy[head_cid] = undist.full_fovy_deg
+
     def head_obj(v: np.ndarray) -> float:
         rx, ry, rz, bx, by = v
-        if abs(rx) > 25 or abs(ry) > 15 or abs(rz) > 15 or abs(bx) > 0.55 or abs(by) > 0.30:
+        if (
+            abs(rx) > 25
+            or abs(ry) > 15
+            or abs(rz) > 15
+            or abs(bx) > 0.55
+            or abs(by) > 0.30
+        ):
             return 1.0
         model.cam_quat[head_cid] = _rot_quat(orig_quat[head_cid], rx, ry, rz)
-        sc, _ = _eval_cam(cal_frame, "head_cam", head_cid, rend_head, (float(bx), float(by)))
+        sc, _ = _eval_cam(
+            cal_frame, "head_cam", head_cid, rend_head, (float(bx), float(by))
+        )
         return -sc
 
     # Coarse grid search over head pitch (rx) & base_x first (avoids local minima!)
@@ -633,16 +770,26 @@ def calibrate_cameras_and_render(
             val = head_obj(np.array([rx, 0.0, 0.0, bx, 0.0]))
             if val < best_h[0]:
                 best_h = (val, np.array([rx, 0.0, 0.0, bx, 0.0]))
-    res_h = minimize(head_obj, best_h[1], method="Nelder-Mead", options={"maxfev": 60, "xatol": 0.4, "fatol": 0.002})
+    res_h = minimize(
+        head_obj,
+        best_h[1],
+        method="Nelder-Mead",
+        options={"maxfev": 60, "xatol": 0.4, "fatol": 0.002},
+    )
     h_rx, h_ry, h_rz, opt_bx, opt_by = [float(x) for x in res_h.x]
     model.cam_quat[head_cid] = _rot_quat(orig_quat[head_cid], h_rx, h_ry, h_rz)
 
     # 3. Optimize L_wrist_cam & R_wrist_cam (fovy, dx, dy, dz, rx, ry, rz) on cal_frame
     wrist_opt = {}
     for cam, cid in (("L_wrist_cam", lw_cid), ("R_wrist_cam", rw_cid)):
+
         def w_obj(v: np.ndarray) -> float:
             fovy, dx, dy, dz, rx, ry, rz = v
-            if not (45.0 <= fovy <= 82.0) or max(abs(dx), abs(dy), abs(dz)) > 0.045 or max(abs(rx), abs(ry), abs(rz)) > 15.0:
+            if (
+                not (45.0 <= fovy <= 82.0)
+                or max(abs(dx), abs(dy), abs(dz)) > 0.045
+                or max(abs(rx), abs(ry), abs(rz)) > 15.0
+            ):
                 return 1.0
             model.cam_fovy[cid] = float(fovy)
             model.cam_pos[cid] = orig_pos[cid] + np.array([dx, dy, dz])
@@ -659,14 +806,23 @@ def calibrate_cameras_and_render(
                     val = w_obj(cand)
                     if val < best_w[0]:
                         best_w = (val, cand)
-        res_w = minimize(w_obj, best_w[1], method="Nelder-Mead", options={"maxfev": 75, "xatol": 0.002, "fatol": 0.002})
+        res_w = minimize(
+            w_obj,
+            best_w[1],
+            method="Nelder-Mead",
+            options={"maxfev": 75, "xatol": 0.002, "fatol": 0.002},
+        )
         w_fovy, dx, dy, dz, rx, ry, rz = [float(x) for x in res_w.x]
         model.cam_fovy[cid] = w_fovy
         model.cam_pos[cid] = orig_pos[cid] + np.array([dx, dy, dz])
         model.cam_quat[cid] = _rot_quat(orig_quat[cid], rx, ry, rz)
         wrist_opt[cam] = {
             "fovy": round(w_fovy, 2),
-            "pos_delta_mm": [round(dx * 1000, 1), round(dy * 1000, 1), round(dz * 1000, 1)],
+            "pos_delta_mm": [
+                round(dx * 1000, 1),
+                round(dy * 1000, 1),
+                round(dz * 1000, 1),
+            ],
             "rpy_delta_deg": [round(rx, 2), round(ry, 2), round(rz, 2)],
         }
 
@@ -675,47 +831,79 @@ def calibrate_cameras_and_render(
     after_renders = {}
     px_shift_before = {}
     px_shift_after = {}
-    for cam, cid, rend in (("head_cam", head_cid, rend_head), ("L_wrist_cam", lw_cid, rend_wrist), ("R_wrist_cam", rw_cid, rend_wrist)):
+    for cam, cid, rend in (
+        ("head_cam", head_cid, rend_head),
+        ("L_wrist_cam", lw_cid, rend_wrist),
+        ("R_wrist_cam", rw_cid, rend_wrist),
+    ):
         sc, img = _eval_cam(blind_frame, cam, cid, rend, (opt_bx, opt_by))
         after_scores[cam] = sc
         after_renders[cam] = img
         # Estimate residual translation (px) between real and sim edge maps via OpenCV phaseCorrelate
         r_gray = cv2.cvtColor(blind_frame["imgs"][cam], cv2.COLOR_RGB2GRAY)
-        r_e = cv2.GaussianBlur(cv2.Canny(r_gray, 55, 130).astype(np.float32), (9, 9), 2.5)
-        for tag, sim_img, dst in (("bef", base_renders[cam], px_shift_before), ("aft", img, px_shift_after)):
+        r_e = cv2.GaussianBlur(
+            cv2.Canny(r_gray, 55, 130).astype(np.float32), (9, 9), 2.5
+        )
+        for tag, sim_img, dst in (
+            ("bef", base_renders[cam], px_shift_before),
+            ("aft", img, px_shift_after),
+        ):
             s_gray = cv2.cvtColor(sim_img, cv2.COLOR_RGB2GRAY)
-            s_e = cv2.GaussianBlur(cv2.Canny(s_gray, 55, 130).astype(np.float32), (9, 9), 2.5)
+            s_e = cv2.GaussianBlur(
+                cv2.Canny(s_gray, 55, 130).astype(np.float32), (9, 9), 2.5
+            )
             if cam == "head_cam":
-                r_use, s_use = r_e[int(360 * 0.35):, :], s_e[int(360 * 0.35):, :]
+                r_use, s_use = r_e[int(360 * 0.35) :, :], s_e[int(360 * 0.35) :, :]
             else:
                 r_use, s_use = r_e, s_e
             (sx, sy), resp = cv2.phaseCorrelate(r_use, s_use)
             # Scale wrist shift to native 640x480 (x2 from 320x240)
             scale = 2.0 if "wrist" in cam else 2.0
-            dst[cam] = {"shift_norm_px": round(float(math.hypot(sx, sy) * scale), 1), "dx_px": round(float(sx * scale), 1), "dy_px": round(float(sy * scale), 1), "resp": round(float(resp), 3)}
+            dst[cam] = {
+                "shift_norm_px": round(float(math.hypot(sx, sy) * scale), 1),
+                "dx_px": round(float(sx * scale), 1),
+                "dy_px": round(float(sy * scale), 1),
+                "resp": round(float(resp), 3),
+            }
 
     # 5. Render clean Before-vs-After Visual Alignment Sheet on blind ep001
     def _blend_edges(real_rgb: np.ndarray, sim_rgb: np.ndarray) -> np.ndarray:
-        blend = (0.55 * real_rgb.astype(np.float32) + 0.45 * sim_rgb.astype(np.float32)).astype(np.uint8)
+        blend = (
+            0.55 * real_rgb.astype(np.float32) + 0.45 * sim_rgb.astype(np.float32)
+        ).astype(np.uint8)
         e = cv2.Canny(cv2.cvtColor(sim_rgb, cv2.COLOR_RGB2GRAY), 55, 130)
         blend[e > 0] = np.array([0, 255, 220], dtype=np.uint8)
         return blend
 
     tile_w, tile_h = 400, 270
     pad, hdr_h = 10, 34
-    canvas = Image.new("RGB", (3 * tile_w + 4 * pad + 150, 3 * (tile_h + hdr_h) + pad), (18, 20, 24))
+    canvas = Image.new(
+        "RGB", (3 * tile_w + 4 * pad + 150, 3 * (tile_h + hdr_h) + pad), (18, 20, 24)
+    )
     draw = ImageDraw.Draw(canvas)
     for row_i, cam in enumerate(("head_cam", "L_wrist_cam", "R_wrist_cam")):
         y0 = pad + row_i * (tile_h + hdr_h)
-        draw.text((10, y0 + hdr_h + tile_h // 2 - 12), f"{cam}\n(blind ep001)", fill=(230, 235, 245))
+        draw.text(
+            (10, y0 + hdr_h + tile_h // 2 - 12),
+            f"{cam}\n(blind ep001)",
+            fill=(230, 235, 245),
+        )
         panels = [
             ("Real MCAP frame", blind_frame["imgs"][cam]),
-            (f"BEFORE (edge={base_scores[cam]:.3f}, shift={px_shift_before[cam]['shift_norm_px']:.1f}px)", _blend_edges(blind_frame["imgs"][cam], base_renders[cam])),
-            (f"AFTER SysID (edge={after_scores[cam]:.3f}, shift={px_shift_after[cam]['shift_norm_px']:.1f}px)", _blend_edges(blind_frame["imgs"][cam], after_renders[cam])),
+            (
+                f"BEFORE (edge={base_scores[cam]:.3f}, shift={px_shift_before[cam]['shift_norm_px']:.1f}px)",
+                _blend_edges(blind_frame["imgs"][cam], base_renders[cam]),
+            ),
+            (
+                f"AFTER SysID (edge={after_scores[cam]:.3f}, shift={px_shift_after[cam]['shift_norm_px']:.1f}px)",
+                _blend_edges(blind_frame["imgs"][cam], after_renders[cam]),
+            ),
         ]
         for col_i, (lbl, arr) in enumerate(panels):
             x0 = 150 + pad + col_i * (tile_w + pad)
-            im = Image.fromarray(arr).resize((tile_w, tile_h), Image.Resampling.BILINEAR)
+            im = Image.fromarray(arr).resize(
+                (tile_w, tile_h), Image.Resampling.BILINEAR
+            )
             canvas.paste(im, (x0, y0 + hdr_h))
             draw.text((x0 + 4, y0 + 10), lbl, fill=(205, 225, 255))
 
@@ -737,7 +925,9 @@ def calibrate_cameras_and_render(
         "blind_phase_shift_after_px": px_shift_after,
         "sheet_path": str(sheet_path),
     }
-    print("\n=== CAMERA & WORKSTATION ALIGNMENT (calibrated on ep007, blind-tested on ep001) ===")
+    print(
+        "\n=== CAMERA & WORKSTATION ALIGNMENT (calibrated on ep007, blind-tested on ep001) ==="
+    )
     print(json.dumps(res, indent=2))
     return res
 
@@ -746,21 +936,28 @@ def main() -> None:
     DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
     mcaps = sorted(DEFAULT_MCAP_DIR.glob("*.mcap"))
     # Load video bytes ONLY for ep001 (blind) and ep007 (cal) to keep memory small
-    eps = [load_real_episode(p, load_video_bytes=(i in (0, 6))) for i, p in enumerate(mcaps)]
+    eps = [
+        load_real_episode(p, load_video_bytes=(i in (0, 6)))
+        for i, p in enumerate(mcaps)
+    ]
     blind_eps = eps[:2]  # 001, 002
-    cal_eps = eps[2:]    # 003..008
+    cal_eps = eps[2:]  # 003..008
 
     # 1A. Actuator & Harmonic-Drive SysID (S0..S3)
     print("=== EXPERIMENT 1A: ACTUATOR & HARMONIC-DRIVE SYSID (6 cal, 2 blind) ===")
     sysid_res = fit_actuator_sysid(cal_eps, blind_eps)
 
     # 1B. Real 3D Contact Cloud -> Tank Pose Discovery
-    b_rob = build_real2sim_model(SysIdParams(controller_mode="xml_default", robot_only=True))
+    b_rob = build_real2sim_model(
+        SysIdParams(controller_mode="xml_default", robot_only=True)
+    )
     contact_stats = estimate_real_tank_pose_from_contact_cloud(cal_eps, b_rob)
 
     # 1C. 3-Camera Extrinsic & FOV Calibration (cal on ep007, blind on ep001)
     undist = StereoLeftUndistorter.from_json(DEFAULT_STEREO_CALIB_PATH)
-    cam_res = calibrate_cameras_and_render(eps[6], eps[0], undist, contact_stats, DEFAULT_OUT_DIR)
+    cam_res = calibrate_cameras_and_render(
+        eps[6], eps[0], undist, contact_stats, DEFAULT_OUT_DIR
+    )
 
     # Save unified Stage-1 calibrated parameter JSON
     full_out = {
@@ -779,9 +976,9 @@ def main() -> None:
         "wrist_cam_opt": cam_res["wrist_cam_opt"],
         "contact_cloud_base_link": contact_stats,
     }
-    (Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json").write_text(
-        json.dumps(calib_profile, indent=2), encoding="utf-8"
-    )
+    (
+        Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
+    ).write_text(json.dumps(calib_profile, indent=2), encoding="utf-8")
     print(f"\nSaved full Stage-1 SysID report to {out_json}")
 
 

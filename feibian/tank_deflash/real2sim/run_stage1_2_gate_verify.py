@@ -66,7 +66,13 @@ def lowpass_1pole(x: np.ndarray, dt: float, cutoff_hz: float = 12.0) -> np.ndarr
     return out
 
 
-def set_tank_pose_in_xml(src_xml: Path, dst_xml: Path, tank_x: float, tank_y: float = 0.0, tank_z: float = 0.817) -> Path:
+def set_tank_pose_in_xml(
+    src_xml: Path,
+    dst_xml: Path,
+    tank_x: float,
+    tank_y: float = 0.0,
+    tank_z: float = 0.817,
+) -> Path:
     """Build rigid-tank XML (with 2.9 kg flexcomp mass compensated -> 9.1 kg gross) shifted to real tank pose."""
     build_mass_compensated_rigid_tank_xml(src_xml, dst_xml)
     tree = ET.parse(dst_xml)
@@ -80,7 +86,9 @@ def set_tank_pose_in_xml(src_xml: Path, dst_xml: Path, tank_x: float, tank_y: fl
             bname = b.attrib.get("name", "")
             if bname == "tank" or bname.startswith(("clip_boss", "negx_bolster")):
                 pos = [float(v) for v in b.attrib.get("pos", "0 0 0").split()]
-                b.attrib["pos"] = f"{pos[0] + dx:.6f} {pos[1] + dy:.6f} {pos[2] + dz:.6f}"
+                b.attrib["pos"] = (
+                    f"{pos[0] + dx:.6f} {pos[1] + dy:.6f} {pos[2] + dz:.6f}"
+                )
         # Keep tank rigid & fixtured on table so we isolate contact force cleanly (no unmodeled sliding)
         for b in wb.findall("body"):
             if b.attrib.get("name") == "tank":
@@ -177,7 +185,9 @@ def replay_contact_clean(
                 while gc_idx[side] < len(gct) and gct[gc_idx[side]] <= t_sim:
                     grip_target[side] = float(ep.grip_cmd_pos[side][gc_idx[side]])
                     gc_idx[side] += 1
-                qf = map_real_grip_to_finger_q(grip_target[side], b.finger_open, b.finger_closed)
+                qf = map_real_grip_to_finger_q(
+                    grip_target[side], b.finger_open, b.finger_closed
+                )
                 data.ctrl[b.finger_act[side][0]] = qf
                 data.ctrl[b.finger_act[side][1]] = qf
             mujoco.mj_step1(model, data)
@@ -189,7 +199,9 @@ def replay_contact_clean(
                 + ep.cmd_tau[cmd_idx]
                 + tau_bias_14
             )
-            data.ctrl[arm_act] = np.clip(tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT)
+            data.ctrl[arm_act] = np.clip(
+                tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT
+            )
             mujoco.mj_step2(model, data)
             t_sim += dt
 
@@ -209,21 +221,36 @@ def replay_contact_clean(
         rt, rw = ep.ft_t[side], ep.ft_wrench[side]
         rwi6 = np.column_stack([np.interp(eval_t, rt, rw[:, k]) for k in range(6)])
         r_net6, _ = compensate_real_ft_gravity(
-            eval_t, ep.state_q, rwi6, side, ft_calib, tare_window_s=0.5, apply_residual_tare=True
+            eval_t,
+            ep.state_q,
+            rwi6,
+            side,
+            ft_calib,
+            tare_window_s=0.5,
+            apply_residual_tare=True,
         )
         real_ft_net[side] = np.linalg.norm(r_net6[:, :3], axis=1)
         sim_ft_net[side] = np.linalg.norm(sft, axis=1)
 
     q_err = np.abs(sim_q - eval_q_real)
     # Free-space frames: real F/T < 6 N on both hands AND sim F/T < 6 N
-    strict_free = (real_ft_net["L"] < 6.0) & (real_ft_net["R"] < 6.0) & (sim_ft_net["L"] < 12.0) & (sim_ft_net["R"] < 12.0)
+    strict_free = (
+        (real_ft_net["L"] < 6.0)
+        & (real_ft_net["R"] < 6.0)
+        & (sim_ft_net["L"] < 12.0)
+        & (sim_ft_net["R"] < 12.0)
+    )
     if np.sum(strict_free) < 15:
         strict_free = (real_ft_net["L"] < 10.0) & (real_ft_net["R"] < 10.0)
 
     ft_out = {}
     for side in ("L", "R"):
         rn, sn = real_ft_net[side], sim_ft_net[side]
-        r_corr = float(np.corrcoef(rn, sn)[0, 1]) if np.std(rn) > 1e-6 and np.std(sn) > 1e-6 else 0.0
+        r_corr = (
+            float(np.corrcoef(rn, sn)[0, 1])
+            if np.std(rn) > 1e-6 and np.std(sn) > 1e-6
+            else 0.0
+        )
         r_pk, s_pk = float(np.max(rn)), float(np.max(sn))
         r_p95, s_p95 = float(np.percentile(rn, 95)), float(np.percentile(sn, 95))
         ft_out[side] = {
@@ -268,7 +295,9 @@ def verify_stage2_sim_vs_real_parity(
     real_h5 = out_dir / "ep001_real_vla25hz.h5"
     sim_h5 = out_dir / "ep001_sim_vla25hz.h5"
 
-    real_meta = export_real_mcap_to_vla_h5(mcap_path, real_h5, spec=spec, decode_images=True)
+    real_meta = export_real_mcap_to_vla_h5(
+        mcap_path, real_h5, spec=spec, decode_images=True
+    )
 
     # Now produce a 25 Hz calibrated MuJoCo rollout (first 5 seconds = 125 steps for fast full-image render parity)
     ep = load_real_episode(mcap_path, load_video_bytes=False)
@@ -304,7 +333,10 @@ def verify_stage2_sim_vs_real_parity(
 
     sim_states = np.zeros((n_sim_steps, spec.state_dim), dtype=np.float32)
     sim_actions = np.zeros((n_sim_steps, spec.action_dim), dtype=np.float32)
-    sim_imgs = {c: np.zeros((n_sim_steps, out_h, out_w, 3), dtype=np.uint8) for c in spec.cameras}
+    sim_imgs = {
+        c: np.zeros((n_sim_steps, out_h, out_w, 3), dtype=np.uint8)
+        for c in spec.cameras
+    }
     sim_ts = np.zeros(n_sim_steps, dtype=np.float64)
 
     kp_14 = np.asarray(spec.mit_kp_14, dtype=np.float64)
@@ -326,10 +358,16 @@ def verify_stage2_sim_vs_real_parity(
             q_arm = b.data.qpos[b.arm_qadr]
             dq_arm = b.data.qvel[b.arm_vadr]
             tau_arm = b.data.ctrl[b.arm_act_id]
-            gl_norm = (b.data.qpos[b.finger_qadr["L"][0]] - b.finger_closed) / (b.finger_open - b.finger_closed)
-            gr_norm = (b.data.qpos[b.finger_qadr["R"][0]] - b.finger_closed) / (b.finger_open - b.finger_closed)
+            gl_norm = (b.data.qpos[b.finger_qadr["L"][0]] - b.finger_closed) / (
+                b.finger_open - b.finger_closed
+            )
+            gr_norm = (b.data.qpos[b.finger_qadr["R"][0]] - b.finger_closed) / (
+                b.finger_open - b.finger_closed
+            )
             ft_l, ft_r = sample_sim_ft_dynamic(b, sensor_rotations)
-            sim_states[k_step] = np.concatenate([q_arm, dq_arm, tau_arm, [gl_norm, gr_norm], ft_l, ft_r]).astype(np.float32)
+            sim_states[k_step] = np.concatenate(
+                [q_arm, dq_arm, tau_arm, [gl_norm, gr_norm], ft_l, ft_r]
+            ).astype(np.float32)
 
             # Sample real command as policy stand-in, run through identical SafetyEnvelope
             c_idx = int(np.argmin(np.abs(ep.cmd_t - t_now)))
@@ -342,8 +380,14 @@ def verify_stage2_sim_vs_real_parity(
                 mujoco.mj_step1(b.model, b.data)
                 q = b.data.qpos[b.arm_qadr]
                 dq = b.data.qvel[b.arm_vadr]
-                tau = kp_14 * (prev_q_cmd - q) + kd_14 * (0.0 - dq) + b.data.qfrc_bias[b.arm_vadr]
-                b.data.ctrl[b.arm_act_id] = np.clip(tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT)
+                tau = (
+                    kp_14 * (prev_q_cmd - q)
+                    + kd_14 * (0.0 - dq)
+                    + b.data.qfrc_bias[b.arm_vadr]
+                )
+                b.data.ctrl[b.arm_act_id] = np.clip(
+                    tau, -PHASE4_ARM_TORQUE_LIMIT, PHASE4_ARM_TORQUE_LIMIT
+                )
                 mujoco.mj_step2(b.model, b.data)
     finally:
         rend.close()
@@ -361,8 +405,12 @@ def verify_stage2_sim_vs_real_parity(
             g_obs.create_dataset(f"images/{cam}", data=arr)
         g_act = h5f.create_group("action")
         g_act.create_dataset("mit_cmd", data=sim_actions)
-        g_act.create_dataset("mit_kp", data=np.asarray(spec.mit_kp_14, dtype=np.float32))
-        g_act.create_dataset("mit_kd", data=np.asarray(spec.mit_kd_14, dtype=np.float32))
+        g_act.create_dataset(
+            "mit_kp", data=np.asarray(spec.mit_kp_14, dtype=np.float32)
+        )
+        g_act.create_dataset(
+            "mit_kd", data=np.asarray(spec.mit_kd_14, dtype=np.float32)
+        )
 
     # Strict contract parity assertions between Real HDF5 and Sim HDF5
     with h5py.File(real_h5, "r") as fr, h5py.File(sim_h5, "r") as fs:
@@ -375,8 +423,16 @@ def verify_stage2_sim_vs_real_parity(
         assert np.allclose(fr["action/mit_kp"][:], fs["action/mit_kp"][:])
         assert np.allclose(fr["action/mit_kd"][:], fs["action/mit_kd"][:])
         for cam in spec.cameras:
-            assert fr[f"obs/images/{cam}"].shape[1:] == fs[f"obs/images/{cam}"].shape[1:] == (out_h, out_w, 3)
-            assert fr[f"obs/images/{cam}"].dtype == fs[f"obs/images/{cam}"].dtype == np.uint8
+            assert (
+                fr[f"obs/images/{cam}"].shape[1:]
+                == fs[f"obs/images/{cam}"].shape[1:]
+                == (out_h, out_w, 3)
+            )
+            assert (
+                fr[f"obs/images/{cam}"].dtype
+                == fs[f"obs/images/{cam}"].dtype
+                == np.uint8
+            )
 
     # Save a side-by-side 3-camera parity strip (Real cropped 224x224 vs Sim calibrated 224x224 at t=0)
     strip = Image.new("RGB", (3 * 224 + 40, 2 * 224 + 60), (18, 20, 24))
@@ -400,7 +456,9 @@ def verify_stage2_sim_vs_real_parity(
 
 
 def main() -> None:
-    calib_path = Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
+    calib_path = (
+        Path(__file__).resolve().parent / "calib" / "real2sim_6214_calibrated.json"
+    )
     calib = json.loads(calib_path.read_text(encoding="utf-8"))
     s3 = calib["s3_params"]
     tau_bias = np.asarray(calib["s3_tau_bias_14"], dtype=np.float64)
@@ -411,10 +469,16 @@ def main() -> None:
     ep002 = load_real_episode(mcaps[1], load_video_bytes=False)
     ep003 = load_real_episode(mcaps[2], load_video_bytes=False)
 
-    print("=== SWEEP tank_x ON CAL ep003 (robot fixed at base_x=0.0, no table collision!) ===")
+    print(
+        "=== SWEEP tank_x ON CAL ep003 (robot fixed at base_x=0.0, no table collision!) ==="
+    )
     sweep_rows = []
     for tx in (0.64, 0.70, 0.76, 0.82, 0.88, 0.94):
-        xml_tx = set_tank_pose_in_xml(DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / f"rigid_tank_x{int(tx*100)}.xml", tank_x=tx)
+        xml_tx = set_tank_pose_in_xml(
+            DEFAULT_SCENE_XML,
+            DEFAULT_OUT_DIR / f"rigid_tank_x{int(tx * 100)}.xml",
+            tank_x=tx,
+        )
         p = SysIdParams(
             controller_mode="mit_phase4",
             armature_7=tuple(s3["armature_7"]),
@@ -440,14 +504,20 @@ def main() -> None:
     # Pick tank_x maximizing correlation while keeping peak error reasonable
     def score_row(row: dict[str, Any]) -> float:
         r_sum = row["ft"]["L"]["corr_r"] + row["ft"]["R"]["corr_r"]
-        p_pen = 0.003 * (row["ft"]["L"]["p95_rel_err_pct"] + row["ft"]["R"]["p95_rel_err_pct"])
+        p_pen = 0.003 * (
+            row["ft"]["L"]["p95_rel_err_pct"] + row["ft"]["R"]["p95_rel_err_pct"]
+        )
         return r_sum - p_pen
 
     best_row = max(sweep_rows, key=score_row)
     best_tx = best_row["tank_x"]
-    print(f"\nSelected best tank_x = {best_tx:.2f} m (vs XML default 0.94 m); evaluating BLIND on ep001 & ep002...")
+    print(
+        f"\nSelected best tank_x = {best_tx:.2f} m (vs XML default 0.94 m); evaluating BLIND on ep001 & ep002..."
+    )
 
-    best_xml = set_tank_pose_in_xml(DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / "rigid_tank_best.xml", tank_x=best_tx)
+    best_xml = set_tank_pose_in_xml(
+        DEFAULT_SCENE_XML, DEFAULT_OUT_DIR / "rigid_tank_best.xml", tank_x=best_tx
+    )
     p_best = SysIdParams(
         controller_mode="mit_phase4",
         armature_7=tuple(s3["armature_7"]),
@@ -475,12 +545,39 @@ def main() -> None:
     # Update Stage-1 blind validation plot
     s = r1["series"]
     fig, axes = plt.subplots(3, 1, figsize=(13, 9.5), dpi=130, sharex=True)
-    axes[0].plot(s["t"], s["q_real"][:, 0], color="#1f77b4", lw=1.6, label="Real L_sh_pit")
-    axes[0].plot(s["t"], s["q_sim"][:, 0], color="#1f77b4", lw=1.3, ls="--", label="Sim  L_sh_pit")
-    axes[0].plot(s["t"], s["q_real"][:, 3], color="#d62728", lw=1.6, label="Real L_elb_rol")
-    axes[0].plot(s["t"], s["q_sim"][:, 3], color="#d62728", lw=1.3, ls="--", label="Sim  L_elb_rol")
-    axes[0].plot(s["t"], s["q_real"][:, 10], color="#2ca02c", lw=1.6, label="Real R_elb_rol")
-    axes[0].plot(s["t"], s["q_sim"][:, 10], color="#2ca02c", lw=1.3, ls="--", label="Sim  R_elb_rol")
+    axes[0].plot(
+        s["t"], s["q_real"][:, 0], color="#1f77b4", lw=1.6, label="Real L_sh_pit"
+    )
+    axes[0].plot(
+        s["t"],
+        s["q_sim"][:, 0],
+        color="#1f77b4",
+        lw=1.3,
+        ls="--",
+        label="Sim  L_sh_pit",
+    )
+    axes[0].plot(
+        s["t"], s["q_real"][:, 3], color="#d62728", lw=1.6, label="Real L_elb_rol"
+    )
+    axes[0].plot(
+        s["t"],
+        s["q_sim"][:, 3],
+        color="#d62728",
+        lw=1.3,
+        ls="--",
+        label="Sim  L_elb_rol",
+    )
+    axes[0].plot(
+        s["t"], s["q_real"][:, 10], color="#2ca02c", lw=1.6, label="Real R_elb_rol"
+    )
+    axes[0].plot(
+        s["t"],
+        s["q_sim"][:, 10],
+        color="#2ca02c",
+        lw=1.3,
+        ls="--",
+        label="Sim  R_elb_rol",
+    )
     axes[0].set_ylabel("Joint Angle (rad)")
     axes[0].set_title(
         f"Stage-1 Blind Validation (ep001, tank_x={best_tx:.2f}m, base_x=0): "
@@ -489,14 +586,40 @@ def main() -> None:
     axes[0].legend(ncol=3, fontsize=8)
     axes[0].grid(alpha=0.3)
 
-    axes[1].plot(s["t"], s["real_ft_L"], color="#d62728", lw=1.5, label=f"Real Left |dF_ft| (peak={r1['ft']['L']['real_peak_n']}N, p95={r1['ft']['L']['real_p95_n']}N)")
-    axes[1].plot(s["t"], s["sim_ft_L"], color="#ff7f0e", lw=1.3, alpha=0.85, label=f"Sim Left |dF_ft| (peak={r1['ft']['L']['sim_peak_n']}N, p95={r1['ft']['L']['sim_p95_n']}N, r={r1['ft']['L']['corr_r']:+.2f})")
+    axes[1].plot(
+        s["t"],
+        s["real_ft_L"],
+        color="#d62728",
+        lw=1.5,
+        label=f"Real Left |dF_ft| (peak={r1['ft']['L']['real_peak_n']}N, p95={r1['ft']['L']['real_p95_n']}N)",
+    )
+    axes[1].plot(
+        s["t"],
+        s["sim_ft_L"],
+        color="#ff7f0e",
+        lw=1.3,
+        alpha=0.85,
+        label=f"Sim Left |dF_ft| (peak={r1['ft']['L']['sim_peak_n']}N, p95={r1['ft']['L']['sim_p95_n']}N, r={r1['ft']['L']['corr_r']:+.2f})",
+    )
     axes[1].set_ylabel("Left F/T Net (N)")
     axes[1].legend(fontsize=8)
     axes[1].grid(alpha=0.3)
 
-    axes[2].plot(s["t"], s["real_ft_R"], color="#1f77b4", lw=1.5, label=f"Real Right |dF_ft| (peak={r1['ft']['R']['real_peak_n']}N, p95={r1['ft']['R']['real_p95_n']}N)")
-    axes[2].plot(s["t"], s["sim_ft_R"], color="#17becf", lw=1.3, alpha=0.85, label=f"Sim Right |dF_ft| (peak={r1['ft']['R']['sim_peak_n']}N, p95={r1['ft']['R']['sim_p95_n']}N, r={r1['ft']['R']['corr_r']:+.2f})")
+    axes[2].plot(
+        s["t"],
+        s["real_ft_R"],
+        color="#1f77b4",
+        lw=1.5,
+        label=f"Real Right |dF_ft| (peak={r1['ft']['R']['real_peak_n']}N, p95={r1['ft']['R']['real_p95_n']}N)",
+    )
+    axes[2].plot(
+        s["t"],
+        s["sim_ft_R"],
+        color="#17becf",
+        lw=1.3,
+        alpha=0.85,
+        label=f"Sim Right |dF_ft| (peak={r1['ft']['R']['sim_peak_n']}N, p95={r1['ft']['R']['sim_p95_n']}N, r={r1['ft']['R']['corr_r']:+.2f})",
+    )
     axes[2].set_xlabel("Episode Time (s)")
     axes[2].set_ylabel("Right F/T Net (N)")
     axes[2].legend(fontsize=8)
@@ -507,9 +630,15 @@ def main() -> None:
     plt.close(fig)
 
     # Run Stage-2 Contract Parity Verification (Real MCAP ep001 <-> Calibrated MuJoCo 25 Hz)
-    print("\n=== STAGE-2 CONTRACT PARITY VERIFICATION (Real ep001 <-> Calibrated MuJoCo) ===")
-    spec = VlaContractSpec(control_hz=25, image_size=(224, 224), causal_camera_alignment=True)
-    parity = verify_stage2_sim_vs_real_parity(mcaps[0], best_xml, p_best, tau_bias, spec, DEFAULT_OUT_DIR)
+    print(
+        "\n=== STAGE-2 CONTRACT PARITY VERIFICATION (Real ep001 <-> Calibrated MuJoCo) ==="
+    )
+    spec = VlaContractSpec(
+        control_hz=25, image_size=(224, 224), causal_camera_alignment=True
+    )
+    parity = verify_stage2_sim_vs_real_parity(
+        mcaps[0], best_xml, p_best, tau_bias, spec, DEFAULT_OUT_DIR
+    )
     print(json.dumps(parity, indent=2))
 
     # Update calibrated JSON profile with final tank_x & contract spec

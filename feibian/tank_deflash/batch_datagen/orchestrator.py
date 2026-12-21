@@ -37,6 +37,7 @@ from .config import (
     EpisodeSpec,
     PhysicsDRSpec,
     QualityGateSpec,
+    SkillKind,
     StationKind,
 )
 from .sampler import (
@@ -83,7 +84,9 @@ def _json_safe(value: Any) -> Any:
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    tmp_path = target.with_name(
+        f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    )
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(_json_safe(payload), f, indent=2, sort_keys=True)
@@ -188,11 +191,17 @@ def _merge_branch_rollout(
     branch_spec: EpisodeSpec,
 ) -> dict[str, Any]:
     """Combine prefix steps with suffix branch steps so every branch tape is self-contained from t=0."""
-    branch_steps = _extract_attr_or_key(branch_result, ("steps", "telemetry", "step_records", "records"), [])
+    branch_steps = _extract_attr_or_key(
+        branch_result, ("steps", "telemetry", "step_records", "records"), []
+    )
     prefix_steps = _extract_attr_or_key(base_result, ("prefix_steps",))
     if prefix_steps is None:
-        prefix_count = _extract_attr_or_key(base_result, ("prefix_step_count", "branch_step_index"))
-        base_steps = _extract_attr_or_key(base_result, ("steps", "telemetry", "step_records", "records"), [])
+        prefix_count = _extract_attr_or_key(
+            base_result, ("prefix_step_count", "branch_step_index")
+        )
+        base_steps = _extract_attr_or_key(
+            base_result, ("steps", "telemetry", "step_records", "records"), []
+        )
         if prefix_count is not None and base_steps:
             prefix_steps = list(base_steps[: int(prefix_count)])
         else:
@@ -200,8 +209,12 @@ def _merge_branch_rollout(
 
     merged_steps = list(branch_steps)
     if prefix_steps and branch_steps:
-        t_pref_last = float(prefix_steps[-1].get("sim_time", prefix_steps[-1].get("t", 0.0)))
-        t_br_first = float(branch_steps[0].get("sim_time", branch_steps[0].get("t", 0.0)))
+        t_pref_last = float(
+            prefix_steps[-1].get("sim_time", prefix_steps[-1].get("t", 0.0))
+        )
+        t_br_first = float(
+            branch_steps[0].get("sim_time", branch_steps[0].get("t", 0.0))
+        )
         # Only prepend prefix when run_from_snapshot returned the post-snapshot suffix.
         if t_br_first > t_pref_last - 1e-6:
             merged_steps = list(prefix_steps) + list(branch_steps)
@@ -209,15 +222,15 @@ def _merge_branch_rollout(
     init_snap = _extract_attr_or_key(base_result, ("init_snapshot", "init_state"))
     if init_snap is None:
         init_snap = _extract_attr_or_key(branch_result, ("init_snapshot", "init_state"))
-    init_qpos = _extract_attr_or_key(branch_result, ("init_qpos",))
+    init_qpos = _extract_attr_or_key(base_result, ("init_qpos",))
     if init_qpos is None:
-        init_qpos = _extract_attr_or_key(base_result, ("init_qpos",))
-    init_qvel = _extract_attr_or_key(branch_result, ("init_qvel",))
+        init_qpos = _extract_attr_or_key(branch_result, ("init_qpos",))
+    init_qvel = _extract_attr_or_key(base_result, ("init_qvel",))
     if init_qvel is None:
-        init_qvel = _extract_attr_or_key(base_result, ("init_qvel",))
-    init_eq_active = _extract_attr_or_key(branch_result, ("init_eq_active",))
+        init_qvel = _extract_attr_or_key(branch_result, ("init_qvel",))
+    init_eq_active = _extract_attr_or_key(base_result, ("init_eq_active",))
     if init_eq_active is None:
-        init_eq_active = _extract_attr_or_key(base_result, ("init_eq_active",))
+        init_eq_active = _extract_attr_or_key(branch_result, ("init_eq_active",))
 
     metrics = dict(_extract_attr_or_key(branch_result, ("metrics",), {}) or {})
     metrics["branch_index"] = int(branch_spec.branch_index)
@@ -236,15 +249,31 @@ def _merge_branch_rollout(
 _WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
 
 
+_CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.FUNNEL_SOUTH_DROP,
+    SkillKind.FUNNEL_WEST_ALIGN,
+    SkillKind.ALIGN_SOUTH_FIXED,
+)
+
+
 def _compute_safety_envelope_ok(
     tape: CompactPhysicsTape,
     metrics: dict[str, Any],
+    gate_spec: QualityGateSpec | QualityGate | None = None,
 ) -> bool:
-    """Evaluate the physical safety envelope across all 6 contact channels and load/tilt limits."""
-    if metrics.get("safety_envelope_ok") is False:
+    """Evaluate the physical safety envelope against ``gate_spec`` across all 6 contact channels and load/tilt limits."""
+    if "safety_envelope_ok" in metrics and not bool(metrics["safety_envelope_ok"]):
         return False
 
+    if isinstance(gate_spec, QualityGate):
+        gs = gate_spec.spec
+    elif gate_spec is not None:
+        gs = gate_spec
+    else:
+        gs = QualityGateSpec()
+
     peak_force = float(metrics.get("peak_ext_force_max", 0.0))
+    peak_wrist_ext_moment = float(metrics.get("peak_wrist_ext_moment_nm", 0.0))
     if (
         len(tape.sim_time) > 0
         and np.all(np.isfinite(tape.ft_ext_L))
@@ -254,6 +283,11 @@ def _compute_safety_envelope_ok(
             peak_force,
             float(np.max(np.linalg.norm(tape.ft_ext_L[:, :3], axis=1))),
             float(np.max(np.linalg.norm(tape.ft_ext_R[:, :3], axis=1))),
+        )
+        peak_wrist_ext_moment = max(
+            peak_wrist_ext_moment,
+            float(np.max(np.linalg.norm(tape.ft_ext_L[:, 3:], axis=1))),
+            float(np.max(np.linalg.norm(tape.ft_ext_R[:, 3:], axis=1))),
         )
     peak_brace = float(metrics.get("peak_brace_force", 0.0))
     peak_wrist = max(
@@ -266,17 +300,39 @@ def _compute_safety_envelope_ok(
             float(np.max(np.abs(tape.tau_arm[:, _WRIST_J4_J6_INDICES]))),
         )
     max_tilt = float(metrics.get("max_tank_tilt_deg", 0.0))
+
+    raw_cam_flash = metrics.get("camera_flash_peak_n", 0.0)
+    if isinstance(raw_cam_flash, dict):
+        camera_flash_peak_n = max(
+            (float(v) for v in raw_cam_flash.values()), default=0.0
+        )
+    else:
+        camera_flash_peak_n = float(raw_cam_flash or 0.0)
+    cam_flash_exempt = False
+    if tape.spec_json:
+        try:
+            cam_flash_exempt = tape.spec.skill in _CAM_FLASH_EXEMPT_SKILLS
+        except Exception:
+            cam_flash_exempt = False
+    cam_flash_ok = cam_flash_exempt or (
+        camera_flash_peak_n <= gs.max_camera_flash_peak_n
+    )
+
     return bool(
-        peak_force <= 75.0
-        and peak_brace <= 52.0
-        and peak_wrist <= 20.5
-        and max_tilt <= 3.0
-        and int(metrics.get("robot_table_contacts", 0)) == 0
-        and int(metrics.get("robot_conveyor_contacts", 0)) == 0
-        and int(metrics.get("robot_plc_contacts", 0)) == 0
-        and int(metrics.get("robot_self_contacts", 0)) == 0
-        and int(metrics.get("metal_tank_contacts", 0)) == 0
-        and int(metrics.get("non_hand_tank_contacts", 0)) == 0
+        peak_force <= gs.max_single_arm_ext_force_n
+        and peak_brace <= gs.max_brace_force_n
+        and peak_wrist <= gs.max_wrist_torque_nm
+        and peak_wrist_ext_moment <= gs.max_wrist_ext_moment_nm
+        and max_tilt <= gs.max_tank_tilt_deg
+        and cam_flash_ok
+        and int(metrics.get("robot_table_contacts", 0)) <= gs.max_robot_table_contacts
+        and int(metrics.get("robot_conveyor_contacts", 0))
+        <= gs.max_robot_conveyor_contacts
+        and int(metrics.get("robot_plc_contacts", 0)) <= gs.max_robot_plc_contacts
+        and int(metrics.get("robot_self_contacts", 0)) <= gs.max_robot_self_contacts
+        and int(metrics.get("metal_tank_contacts", 0)) <= gs.max_metal_tank_contacts
+        and int(metrics.get("non_hand_tank_contacts", 0))
+        <= gs.max_non_hand_tank_contacts
     )
 
 
@@ -294,7 +350,7 @@ def _evaluate_and_save_tape(
     gate_ok, reasons = gate.evaluate(tape)
 
     metrics = tape.metrics
-    safety_ok = _compute_safety_envelope_ok(tape, metrics)
+    safety_ok = _compute_safety_envelope_ok(tape, metrics, gate.spec)
     metrics["safety_envelope_ok"] = bool(safety_ok)
     all_reasons = list(reasons)
     if not safety_ok and "safety_envelope_violated" not in all_reasons:
@@ -310,7 +366,9 @@ def _evaluate_and_save_tape(
         write_tape_h5(tape, tape_path)
         tape_path_str = str(tape_path)
 
-    duration_s = float(tape.sim_time[-1] - tape.sim_time[0]) if len(tape.sim_time) > 1 else 0.0
+    duration_s = (
+        float(tape.sim_time[-1] - tape.sim_time[0]) if len(tape.sim_time) > 1 else 0.0
+    )
     return {
         "episode_id": int(spec.episode_id),
         "parent_episode_id": int(spec.parent_episode_id),
@@ -347,7 +405,12 @@ def _execute_spec_with_ctx(
         wall0 = time.perf_counter() - t0
         outcomes.append(_evaluate_and_save_tape(ctx, base_result, spec, wall0))
     except Exception as exc:
-        logger.warning("Episode %d (%s) raised exception during rollout: %s", spec.episode_id, spec.skill.value, exc)
+        logger.warning(
+            "Episode %d (%s) raised exception during rollout: %s",
+            spec.episode_id,
+            spec.skill.value,
+            exc,
+        )
         outcomes.append(
             {
                 "episode_id": int(spec.episode_id),
@@ -369,7 +432,9 @@ def _execute_spec_with_ctx(
         return outcomes
 
     if branches_per_prefix > 1:
-        snap = _extract_attr_or_key(base_result, ("branch_snapshot", "prefix_snapshot", "snapshot"))
+        snap = _extract_attr_or_key(
+            base_result, ("branch_snapshot", "prefix_snapshot", "snapshot")
+        )
         if snap is not None and hasattr(executor, "run_from_snapshot"):
             branch_specs = make_branch_specs(
                 spec,
@@ -383,7 +448,9 @@ def _execute_spec_with_ctx(
                     b_raw = executor.run_from_snapshot(b_spec, snap)
                     merged = _merge_branch_rollout(base_result, b_raw, b_spec)
                     wall_b = time.perf_counter() - tb
-                    outcomes.append(_evaluate_and_save_tape(ctx, merged, b_spec, wall_b))
+                    outcomes.append(
+                        _evaluate_and_save_tape(ctx, merged, b_spec, wall_b)
+                    )
                 except Exception as exc:
                     logger.warning(
                         "Branch episode %d (parent=%d, b=%d) failed: %s",
@@ -402,7 +469,9 @@ def _execute_spec_with_ctx(
                             "adhesion_level": b_spec.adhesion_level,
                             "recovery_kind": b_spec.recovery_kind.value,
                             "accepted": False,
-                            "reject_reasons": [f"branch_exception:{type(exc).__name__}"],
+                            "reject_reasons": [
+                                f"branch_exception:{type(exc).__name__}"
+                            ],
                             "tape_path": None,
                             "num_steps_50hz": 0,
                             "duration_s": 0.0,
@@ -454,7 +523,9 @@ def run_stage1_batch(
         raise ValueError(f"BatchGenConfig.num_episodes must be > 0, got {num_target}")
 
     dagger_specs = (
-        load_dagger_seeds(dagger_seeds_path, cfg=cfg) if dagger_seeds_path is not None else None
+        load_dagger_seeds(dagger_seeds_path, cfg=cfg)
+        if dagger_seeds_path is not None
+        else None
     )
 
     # Build lightweight local context for < 2 ms pre-filtering (and in-process reuse when workers <= 1).
@@ -470,7 +541,9 @@ def run_stage1_batch(
             physics_dr=cfg.physics_dr,
             tapes_dir=tapes_dir,
         )
-        if eff_reachability is None and hasattr(local_ctx["ik"], "check_pose_reachability"):
+        if eff_reachability is None and hasattr(
+            local_ctx["ik"], "check_pose_reachability"
+        ):
             eff_reachability = local_ctx["ik"].check_pose_reachability
 
     sampler = FeasibleStratifiedSampler(
@@ -480,7 +553,9 @@ def run_stage1_batch(
         dagger_seeds=dagger_specs,
     )
 
-    max_episode_attempts = max(num_target, int(math.ceil(num_target * cfg.max_oversample_factor)))
+    max_episode_attempts = max(
+        num_target, int(math.ceil(num_target * cfg.max_oversample_factor))
+    )
     max_parent_attempts = max(1, int(math.ceil(max_episode_attempts / float(branches))))
 
     accepted_records: list[dict[str, Any]] = []
@@ -504,7 +579,10 @@ def run_stage1_batch(
 
     if cfg.pass1_workers <= 1:
         assert local_ctx is not None
-        while len(accepted_records) < num_target and parents_submitted < max_parent_attempts:
+        while (
+            len(accepted_records) < num_target
+            and parents_submitted < max_parent_attempts
+        ):
             spec = sampler.next_spec(id_stride=branches)
             if spec is None:
                 sampler_exhausted = True
@@ -536,7 +614,9 @@ def run_stage1_batch(
                 remaining_needed = num_target - len(accepted_records)
                 if remaining_needed <= 0 or sampler_exhausted:
                     return
-                needed_parents = max(1, int(math.ceil(remaining_needed / float(branches))))
+                needed_parents = max(
+                    1, int(math.ceil(remaining_needed / float(branches)))
+                )
                 target_in_flight = min(int(cfg.pass1_workers), needed_parents)
                 while (
                     len(in_flight) < target_in_flight
@@ -591,7 +671,9 @@ def run_stage1_batch(
     per_skill_attempted = Counter(r["skill"] for r in all_outcomes)
     per_skill_accepted = Counter(r["skill"] for r in accepted_records)
     per_skill_yield: dict[str, dict[str, Any]] = {}
-    for sk_name in sorted(set(per_skill_attempted.keys()) | set(per_skill_accepted.keys())):
+    for sk_name in sorted(
+        set(per_skill_attempted.keys()) | set(per_skill_accepted.keys())
+    ):
         att = int(per_skill_attempted.get(sk_name, 0))
         acc = int(per_skill_accepted.get(sk_name, 0))
         per_skill_yield[sk_name] = {
@@ -601,7 +683,11 @@ def run_stage1_batch(
         }
     telemetry_distributions = {
         key: _summarize_distribution(
-            [float(r["metrics"][key]) for r in accepted_records if key in r.get("metrics", {}) and r["metrics"][key] is not None]
+            [
+                float(r["metrics"][key])
+                for r in accepted_records
+                if key in r.get("metrics", {}) and r["metrics"][key] is not None
+            ]
         )
         for key in (
             "broken_neg_y",
@@ -618,13 +704,19 @@ def run_stage1_batch(
     )
 
     prefilter_stats = sampler.get_stats()
-    peak_force_max = float(telemetry_distributions["peak_ext_force_max"].get("max", 0.0))
+    peak_force_max = float(
+        telemetry_distributions["peak_ext_force_max"].get("max", 0.0)
+    )
     max_tilt_deg = float(telemetry_distributions["max_tank_tilt_deg"].get("max", 0.0))
     physics_summary = {
         "peak_ext_force_max_n": round(peak_force_max, 4),
         "max_tank_tilt_deg": round(max_tilt_deg, 4),
-        "peak_brace_force_max_n": float(telemetry_distributions["peak_brace_force"].get("max", 0.0)),
-        "peak_wrist_torque_max_nm": float(telemetry_distributions["peak_wrist_torque_nm"].get("max", 0.0)),
+        "peak_brace_force_max_n": float(
+            telemetry_distributions["peak_brace_force"].get("max", 0.0)
+        ),
+        "peak_wrist_torque_max_nm": float(
+            telemetry_distributions["peak_wrist_torque_nm"].get("max", 0.0)
+        ),
     }
     manifest = {
         "stage": "pass1",
@@ -654,7 +746,9 @@ def run_stage1_batch(
         "per_skill_yield": per_skill_yield,
         "physics_summary": physics_summary,
         "telemetry_distributions": telemetry_distributions,
-        "accepted_tapes": [str(r["tape_path"]) for r in accepted_records if r.get("tape_path")],
+        "accepted_tapes": [
+            str(r["tape_path"]) for r in accepted_records if r.get("tape_path")
+        ],
         "episodes": [
             {k: v for k, v in r.items() if k != "metrics"}
             | {
@@ -682,7 +776,9 @@ def run_stage1_batch(
     return manifest
 
 
-def _resolve_tape_paths(cfg: BatchGenConfig, tape_paths: list[Path] | None) -> list[Path]:
+def _resolve_tape_paths(
+    cfg: BatchGenConfig, tape_paths: list[Path] | None
+) -> list[Path]:
     if tape_paths is not None:
         return [Path(p) for p in tape_paths]
     manifest_path = Path(cfg.out_dir) / "manifest_pass1.json"
@@ -707,7 +803,9 @@ def run_stage2_render_export(
 
     resolved = _resolve_tape_paths(cfg, tape_paths)
     if not resolved:
-        logger.warning("Stage 2 skipped: no valid Pass-1 tapes found in %s", cfg.out_dir)
+        logger.warning(
+            "Stage 2 skipped: no valid Pass-1 tapes found in %s", cfg.out_dir
+        )
         return {"skipped": True, "reason": "no_tapes", "num_tapes": 0}
     return run_parallel_render_and_export(cfg, resolved)
 
@@ -733,7 +831,9 @@ def run_replay_audit(
 
     n_audit = min(len(tape_paths), max(1, int(math.ceil(len(tape_paths) * frac))))
     rng = np.random.default_rng(cfg.base_seed + 4242)
-    chosen_idx = sorted(int(i) for i in rng.choice(len(tape_paths), size=n_audit, replace=False))
+    chosen_idx = sorted(
+        int(i) for i in rng.choice(len(tape_paths), size=n_audit, replace=False)
+    )
     chosen_paths = [Path(tape_paths[i]) for i in chosen_idx]
 
     env = CalibratedDeflashEnv(
@@ -742,14 +842,19 @@ def run_replay_audit(
         calib_dir=cfg.calib_dir,
         assets_root=cfg.assets_root,
     )
-    verifier = TapeReplayVerifier(env, max_rmse_mm=cfg.quality_gate.max_replay_tcp_rmse_mm)
+    try:
+        verifier = TapeReplayVerifier(
+            env, max_rmse_mm=cfg.quality_gate.max_replay_tcp_rmse_mm
+        )
 
-    results: list[dict[str, Any]] = []
-    for p in chosen_paths:
-        tape = read_tape_h5(p)
-        rep = verifier.verify(tape)
-        rep["tape_path"] = str(p)
-        results.append(rep)
+        results: list[dict[str, Any]] = []
+        for p in chosen_paths:
+            tape = read_tape_h5(p)
+            rep = verifier.verify(tape)
+            rep["tape_path"] = str(p)
+            results.append(rep)
+    finally:
+        env.close()
 
     num_passed = sum(1 for r in results if r["passed"])
     max_rmse = max((float(r["max_tcp_rmse_mm"]) for r in results), default=0.0)
@@ -767,6 +872,7 @@ def run_full_batch(
     *,
     dagger_seeds_path: Path | None = None,
     reachability_fn: ReachabilityFn | None = None,
+    block_export_on_replay_fail: bool = True,
 ) -> dict[str, Any]:
     """Run Stage-1 physics batch -> optional replay audit -> Stage-2 render/export -> report."""
     t_start = time.perf_counter()
@@ -781,7 +887,38 @@ def run_full_batch(
     accepted_paths = [Path(p) for p in stage1.get("accepted_tapes", [])]
 
     replay_audit = run_replay_audit(cfg, accepted_paths)
-    stage2 = run_stage2_render_export(cfg, accepted_paths)
+    replay_num_audited = int(replay_audit.get("num_audited", 0))
+    replay_num_passed = int(replay_audit.get("num_passed", 0))
+    replay_num_failed = replay_num_audited - replay_num_passed
+    should_block = bool(
+        getattr(cfg, "block_export_on_replay_fail", block_export_on_replay_fail)
+        and block_export_on_replay_fail
+    )
+    if should_block and replay_num_failed > 0:
+        failed_tapes = [
+            str(r.get("tape_path", ""))
+            for r in replay_audit.get("results", [])
+            if not r.get("passed", False)
+        ]
+        logger.error(
+            "Stage 2 export aborted: replay audit failed on %d/%d tapes "
+            "(max_tcp_rmse_mm=%.4f, failed_tapes=%s)",
+            replay_num_failed,
+            replay_num_audited,
+            float(replay_audit.get("max_tcp_rmse_mm", 0.0)),
+            failed_tapes,
+        )
+        stage2: dict[str, Any] = {
+            "skipped": True,
+            "blocked": True,
+            "reason": "replay_audit_failed",
+            "num_tapes": len(accepted_paths),
+            "replay_num_audited": replay_num_audited,
+            "replay_num_failed": replay_num_failed,
+            "failed_tapes": failed_tapes,
+        }
+    else:
+        stage2 = run_stage2_render_export(cfg, accepted_paths)
 
     total_wall_s = time.perf_counter() - t_start
     report = {
