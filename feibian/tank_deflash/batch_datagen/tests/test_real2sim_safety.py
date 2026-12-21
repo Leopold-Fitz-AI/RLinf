@@ -1548,3 +1548,79 @@ def test_phase1_policy_server_openpi_dataconfig_and_scene_builders(
 
     decoded = out_tf({"actions": np.ones((25, 32), dtype=np.float32) * 0.5})
     assert decoded["actions"].shape == (25, 16)
+
+
+# ---------------------------------------------------------------------------
+# 15. Phase 2: 0980 calibrated dynamics & metal jaw solref=[0.008, 1.0]
+# ---------------------------------------------------------------------------
+def test_phase2_0980_dynamics_cutover_and_metal_jaw_solref() -> None:
+    from feibian.tank_deflash.batch_datagen.config import ControlMode
+    from feibian.tank_deflash.batch_datagen.env_adapter import CalibratedDeflashEnv
+    from feibian.tank_deflash.real2sim.mit_controller import (
+        build_real2sim_model,
+        load_calibrated_sysid_params,
+    )
+
+    metal_names = (
+        "L_jaw1_serrated_pad_col",
+        "L_jaw1_hook_tip_col",
+        "L_jaw1_root_col",
+        "L_jaw1_shank_col",
+        "R_jaw2_serrated_pad_col",
+        "R_jaw2_hook_tip_col",
+    )
+    silicone_names = (
+        "L_jaw1_silicone_flank_shank_col",
+        "L_side_palm_pad_col",
+        "R_jaw2_silicone_flank_pad_col",
+    )
+
+    env95 = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM, control_mode=ControlMode.MIT_PHASE4
+    )
+    try:
+        assert env95.calib["calib_pack"] == "0980_95cm_c2b"
+        assert env95.mit_params.arm_mass_scale == pytest.approx(1.0627, abs=1e-3)
+        assert env95.mit_params.transport_lag_s == pytest.approx(0.007, abs=1e-6)
+        assert env95._mit_delay_steps == 4
+        assert all(float(v) < 0.25 for v in env95._mit_armature_7)
+        assert len(env95._metal_jaw_gids) == 28
+        assert len(env95._silicone_pad_gids) == 22
+        for gname in metal_names:
+            gid = mujoco.mj_name2id(env95.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            assert env95.model.geom_solref[gid, 0] == pytest.approx(0.008, abs=1e-6)
+        for gname in silicone_names:
+            gid = mujoco.mj_name2id(env95.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            assert env95.model.geom_solref[gid, 0] == pytest.approx(0.018, abs=1e-6)
+    finally:
+        env95.close()
+
+    env77 = CalibratedDeflashEnv(
+        station=StationKind.FRONT_77CM, control_mode=ControlMode.MIT_PHASE4
+    )
+    try:
+        assert env77.calib["calib_pack"] == "6214_77cm"
+        assert env77.mit_params.arm_mass_scale == pytest.approx(1.0908, abs=1e-3)
+        assert env77.mit_params.transport_lag_s == pytest.approx(0.006, abs=1e-6)
+        for gname in metal_names:
+            gid = mujoco.mj_name2id(env77.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            assert env77.model.geom_solref[gid, 0] == pytest.approx(0.008, abs=1e-6)
+    finally:
+        env77.close()
+
+    params_6214 = load_calibrated_sysid_params()
+    b95 = build_real2sim_model(
+        params_6214,
+        scene_xml=REPO_ROOT
+        / "feibian"
+        / "tank_deflash"
+        / "assets"
+        / "scene_95cm_front"
+        / "tank_deflash_95cm_front.xml",
+    )
+    for gname in metal_names:
+        gid = mujoco.mj_name2id(b95.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+        assert b95.model.geom_solref[gid, 0] == pytest.approx(0.008, abs=1e-6)
+    for gname in silicone_names:
+        gid = mujoco.mj_name2id(b95.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+        assert b95.model.geom_solref[gid, 0] == pytest.approx(0.018, abs=1e-6)

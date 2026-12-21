@@ -1234,7 +1234,7 @@ class TwoStageLongFlashPeeler:
                 if obs_stiff >= 0.5
                 else (
                     float(det_pre_10["d_table"]) < 0.016
-                    or p6_10_h < 0.0975
+                    or p6_10_h < 0.099
                     or (max_ac == 10 and p6_10_h < 0.106)
                 )
             )
@@ -1400,7 +1400,7 @@ class TwoStageLongFlashPeeler:
         _, det_b, *_ = self.ik.clearance_breakdown(
             ik_b.q, "L", allow_tank_contact=False
         )
-        bite_lifted = is_mit_pre and col >= 10 and float(det_b["d_table"]) < 0.020
+        bite_lifted = col >= 10 and float(det_b["d_table"]) < 0.020
         if bite_lifted:
             p_bite[2] = float(p_bite[2]) + (0.022 - float(det_b["d_table"]))
             ik_b = self.ik.solve_arm_ik(

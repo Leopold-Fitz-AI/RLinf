@@ -188,21 +188,30 @@ def build_front_robot_xml(
         elif an == "base_y_act":
             a.set("ctrlrange", by_str)
 
-    # Apply calibrated silicone pad friction & compliance (keep inner serrated metal ribs crisp).
+    # Apply calibrated silicone pad friction & compliance (keep inner metal jaw teeth crisp at 0.008).
     pad_mu = overrides.get("pad_friction_mu")
     pad_sr = overrides.get("pad_solref")
+    _silicone_solref_tokens = (
+        "silicone",
+        "side_palm_pad",
+        "palm_pad",
+        "sponge",
+        "nose_bumper",
+        "dorsal_bumper",
+        "side_bumper",
+    )
+    _metal_jaw_tokens = ("serrated", "hook_tip", "_root_col", "_shank_col")
     for g in root.iter("geom"):
-        gn = (g.get("name") or "").lower()
-        if "serrated_rib" in gn:
+        if g.get("contype", "1") == "0":
             continue
-        if pad_sr is not None and any(
-            tok in gn for tok in ("silicone", "side_palm_pad", "sponge", "pad", "jaw")
-        ):
-            if g.get("contype", "1") != "0":
+        gn = (g.get("name") or "").lower()
+        if pad_sr is not None:
+            if any(tok in gn for tok in _silicone_solref_tokens):
                 g.set("solref", f"{pad_sr[0]:.4g} {pad_sr[1]:.4g}")
+            elif any(tok in gn for tok in _metal_jaw_tokens):
+                g.set("solref", "0.008 1")
         if pad_mu is not None and ("side_palm_pad" in gn or "_silicone_" in gn):
-            if g.get("contype", "1") != "0":
-                g.set("friction", f"{pad_mu:.4f} 0.015 0.002")
+            g.set("friction", f"{pad_mu:.4f} 0.015 0.002")
 
     # Apply calibrated real arm mass scale (automatically gravity-compensated by TankDeflashTask).
     arm_mass_scale = (

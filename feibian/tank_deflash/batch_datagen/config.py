@@ -631,6 +631,19 @@ def load_calibration_bundle(
             vla["stereo_top_crop_frac"] = 0.15
             vla["stereo_bottom_crop_frac"] = 0.10
             vla["stereo_side_crop_frac"] = 0.0
+
+            r2s_0980 = bundle.get("real2sim_0980")
+            if isinstance(r2s_0980, dict) and r2s_0980:
+                s3_0980 = r2s_0980.get("s3_params")
+                if isinstance(s3_0980, dict) and s3_0980:
+                    r2s["s3_params"] = dict(s3_0980)
+                    if s3_0980.get("arm_mass_scale") is not None:
+                        r2s["arm_mass_scale"] = float(s3_0980["arm_mass_scale"])
+                if r2s_0980.get("identified_transport_delay_s") is not None:
+                    r2s["identified_transport_delay_s"] = float(
+                        r2s_0980["identified_transport_delay_s"]
+                    )
+                r2s["dynamics_calib_source"] = "real2sim_0980_calibrated.json"
         else:
             hopt["stereo_calib_source"] = "stereo_params.json"
             hopt["native_wh"] = [1280, 720]

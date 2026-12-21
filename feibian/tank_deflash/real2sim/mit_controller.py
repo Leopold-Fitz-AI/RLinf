@@ -433,17 +433,26 @@ def build_real2sim_model(
                         0.05, float(g.mass) + float(params.extra_gripper_mass_kg)
                     )
 
-    # 2. Optional silicone pad contact compliance & friction overrides (keep inner serrated metal ribs crisp)
+    # 2. Optional silicone pad contact compliance & friction overrides (keep inner metal jaw teeth crisp at 0.008)
+    _silicone_solref_tokens = (
+        "silicone",
+        "side_palm_pad",
+        "palm_pad",
+        "sponge",
+        "nose_bumper",
+        "dorsal_bumper",
+        "side_bumper",
+    )
+    _metal_jaw_tokens = ("serrated", "hook_tip", "_root_col", "_shank_col")
     if params.pad_solref is not None:
         for g in spec.geoms:
-            low = g.name.lower()
-            if "serrated_rib" in low:
+            if g.contype == 0:
                 continue
-            if any(
-                tok in low
-                for tok in ("silicone", "side_palm_pad", "sponge", "pad", "jaw")
-            ):
+            low = g.name.lower()
+            if any(tok in low for tok in _silicone_solref_tokens):
                 g.solref = [float(params.pad_solref[0]), float(params.pad_solref[1])]
+            elif any(tok in low for tok in _metal_jaw_tokens):
+                g.solref = [0.008, 1.0]
     if params.pad_friction is not None:
         for g in spec.geoms:
             low = g.name.lower()

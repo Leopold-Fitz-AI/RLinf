@@ -1582,6 +1582,8 @@ class PlanarSE2Funnel:
             d_hf = float(np.dot(cand_hov - p_base, u_fwd))
             if d_hf > 0.895:
                 cand_hov = cand_hov - (d_hf - 0.895) * u_fwd
+            elif d_hf < 0.44:
+                cand_hov = cand_hov + (0.44 - d_hf) * u_fwd
             if float(cand_hov[0]) > 1.46:
                 cand_hov[0] = 1.46
             sol_h = self.ik.solve_arm_ik(
@@ -1790,7 +1792,9 @@ class PlanarSE2Funnel:
         idle_arm = "R" if push_arm == "L" else "L"
         q_idle = q_ready[idle_arm]
         p_w, n_w, rot_w = frame_fn()
-        p_pre = p_w + 0.125 * n_w
+        _, u_fwd_p, _, _ = _get_base_frame(self.env)
+        pre_backoff = 0.085 if float(np.dot(n_w, -u_fwd_p)) > 0.7 else 0.125
+        p_pre = p_w + pre_backoff * n_w
 
         ok, q_push = self._hover_and_descend(
             push_arm, p_pre, rot_w, q_idle, step_cb, n_out=n_w
@@ -2191,7 +2195,7 @@ class PlanarSE2Funnel:
                     stall_ticks += 10
                 elif moved_xy >= 0.002 or moved_yaw >= math.radians(0.35):
                     stall_ticks = 0
-                if stall_ticks >= 90 and tick >= 120:
+                if stall_ticks >= 60 and tick >= 90:
                     break
 
             tfn_map = getattr(self.env.task, "_filtered_tank_fn", {})
@@ -2521,8 +2525,8 @@ class PlanarSE2Funnel:
             if (
                 cycle > 0
                 and err_pre["e_fwd"] > fwd_tol
-                and abs(err_pre["e_left"]) <= 1.5 * left_tol
-                and abs(err_pre["e_yaw"]) <= 1.6 * yaw_tol_rad
+                and abs(err_pre["e_left"]) <= 1.8 * left_tol
+                and abs(err_pre["e_yaw"]) <= 2.2 * yaw_tol_rad
             ):
                 pick_f = self._pick_front_contact(err_pre["e_yaw"])
                 if pick_f is not None:
@@ -2544,7 +2548,7 @@ class PlanarSE2Funnel:
                         did_stroke = True
 
             if not did_stroke and self._bimanual_se2_pinch(
-                basin, q_ready, step_cb, max_ticks=300 if cycle == 0 else 220
+                basin, q_ready, step_cb, max_ticks=300 if cycle == 0 else 190
             ):
                 strokes_used += 1
                 did_stroke = True
@@ -2697,7 +2701,7 @@ class PlanarSE2Funnel:
             _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
 
             basin = self.env.station_spec.get_basin(spec.skill)
-            info = self.align_to_basin(basin, _step_cb, max_cycles=4)
+            info = self.align_to_basin(basin, _step_cb, max_cycles=5)
 
             metrics = dict(self.env.get_safety_metrics())
             metrics["regrasps"] = 0

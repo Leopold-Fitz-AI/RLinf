@@ -76,7 +76,13 @@ _SILICONE_PAD_TOKENS: tuple[str, ...] = (
     "side_bumper",
     "sponge",
 )
-_SERRATED_JAW_TOKENS: tuple[str, ...] = ("serrated", "hook_tip")
+_METAL_JAW_TOKENS: tuple[str, ...] = (
+    "serrated",
+    "hook_tip",
+    "_root_col",
+    "_shank_col",
+)
+_METAL_JAW_SOLREF: tuple[float, float] = (0.008, 1.0)
 
 
 def _euler_xyz_to_quat(rx: float, ry: float, rz: float) -> np.ndarray:
@@ -145,15 +151,34 @@ def _resolve_mit_params(calib: dict[str, Any]) -> MitPhase4Params:
         if kd_raw and len(kd_raw) >= 7
         else MitPhase4Params.kd_arm_7
     )
-    arm_mass_scale = float(r2s.get("arm_mass_scale", MitPhase4Params.arm_mass_scale))
+    s3 = r2s.get("s3_params", {}) or {}
+    arm_mass_scale = float(
+        s3.get(
+            "arm_mass_scale",
+            r2s.get("arm_mass_scale", MitPhase4Params.arm_mass_scale),
+        )
+    )
+    transport_lag_s = float(
+        s3.get(
+            "arm_transport_delay_s",
+            r2s.get("identified_transport_delay_s", MitPhase4Params.transport_lag_s),
+        )
+    )
+    grip_dyn = s3.get("gripper_dynamics") or {}
+    grip_deadtime_s = float(
+        grip_dyn.get("deadtime_s", MitPhase4Params.gripper_deadtime_s)
+    )
+    grip_speed_mps = float(
+        grip_dyn.get("max_speed_mps", MitPhase4Params.gripper_speed_mps)
+    )
     return MitPhase4Params(
         kp_arm_7=kp_7,
         kd_arm_7=kd_7,
         torque_limit_7=MitPhase4Params.torque_limit_7,
         arm_mass_scale=arm_mass_scale,
-        transport_lag_s=MitPhase4Params.transport_lag_s,
-        gripper_deadtime_s=MitPhase4Params.gripper_deadtime_s,
-        gripper_speed_mps=MitPhase4Params.gripper_speed_mps,
+        transport_lag_s=transport_lag_s,
+        gripper_deadtime_s=grip_deadtime_s,
+        gripper_speed_mps=grip_speed_mps,
         gripper_stroke_m=MitPhase4Params.gripper_stroke_m,
     )
 
@@ -364,15 +389,23 @@ class CalibratedDeflashEnv:
             sorted(int(g) for g in self.task.tank_geom_ids)
         )
         self._silicone_pad_gids: list[int] = []
+        self._metal_jaw_gids: list[int] = []
         all_hand_geoms = self.task.hand_geom_ids["L"] | self.task.hand_geom_ids["R"]
         for gi in sorted(all_hand_geoms):
             gn = (
                 mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gi) or ""
             ).lower()
-            if any(tok in gn for tok in _SERRATED_JAW_TOKENS):
-                continue
             if any(tok in gn for tok in _SILICONE_PAD_TOKENS):
                 self._silicone_pad_gids.append(int(gi))
+            elif any(tok in gn for tok in _METAL_JAW_TOKENS):
+                self._metal_jaw_gids.append(int(gi))
+        # Restore crisp steel contact compliance [0.008, 1.0] on inner metal jaw teeth/root/shank
+        # so pre-baked XMLs that over-softened metal jaw geoms to silicone 0.018 stay physically stiff.
+        for gi in self._metal_jaw_gids:
+            self._base_geom_solref[gi, 0] = float(_METAL_JAW_SOLREF[0])
+            self._base_geom_solref[gi, 1] = float(_METAL_JAW_SOLREF[1])
+            self.model.geom_solref[gi, 0] = float(_METAL_JAW_SOLREF[0])
+            self.model.geom_solref[gi, 1] = float(_METAL_JAW_SOLREF[1])
 
         # Precompute gripper subtree bodies/geoms for exact F/T gravity & contact accounting
         self._ee_subtree_bodies: dict[str, list[int]] = {}
@@ -406,6 +439,9 @@ class CalibratedDeflashEnv:
         self._mit_qd_lim_funnel_7 = np.array(
             [2.5, 2.5, 2.5, 2.5, 1.2, 1.0, 1.2], dtype=np.float64
         )
+        # Per-control-step wrist velocity-FF slew limit so low-inertia 0980 wrists never suffer 20 Nm bang-bang braking spikes.
+        # Proximal joints j0..j3 keep immediate velocity FF so open-air TCP tracking lag stays <8 mm.
+        self._mit_qd_slew_wrist_3 = np.array([0.50, 0.45, 0.50], dtype=np.float64)
         self.use_vel_ff: bool = bool(use_vel_ff)
         s3 = (self.calib.get("real2sim") or {}).get("s3_params") or {}
         self._mit_armature_7 = np.asarray(
@@ -433,6 +469,9 @@ class CalibratedDeflashEnv:
             s: self.home_q[s].copy() for s in _ARM_SIDES
         }
         self._qd_cmd: dict[str, np.ndarray] = {
+            s: np.zeros(7, dtype=np.float64) for s in _ARM_SIDES
+        }
+        self._qd_cmd_prev_step: dict[str, np.ndarray] = {
             s: np.zeros(7, dtype=np.float64) for s in _ARM_SIDES
         }
         self._qd_explicit: dict[str, bool] = {"L": False, "R": False}
@@ -989,6 +1028,7 @@ class CalibratedDeflashEnv:
             self._q_cmd[s] = init_home_q[s].copy()
             self._q_cmd_prev_step[s] = init_home_q[s].copy()
             self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+            self._qd_cmd_prev_step[s] = np.zeros(7, dtype=np.float64)
             self._qd_explicit[s] = False
             self._grip_cmd_frac[s] = 1.0
         self._init_controllers(
@@ -1322,6 +1362,8 @@ class CalibratedDeflashEnv:
         vel_ff_on = self.use_vel_ff if use_vel_ff is None else bool(use_vel_ff)
         held_set = set(hold_arms) | self._vel_ff_hold_arms
         hold_mask = (1 if "L" in held_set else 0) | (2 if "R" in held_set else 0)
+        mit_interp_qd0: dict[str, np.ndarray] = {}
+        mit_interp_dqd: dict[str, np.ndarray] = {}
         if self.control_mode == ControlMode.MIT_PHASE4:
             use_funnel_qd = phase == SkillPhase.ALIGN_TANK or (
                 self._current_spec is not None
@@ -1333,25 +1375,38 @@ class CalibratedDeflashEnv:
                 )
             )
             qd_lim = self._mit_qd_lim_funnel_7 if use_funnel_qd else self._mit_qd_lim_7
+            wrist_slew = self._mit_qd_slew_wrist_3 * (dt_ctrl / 0.02)
             for s in _ARM_SIDES:
                 if not self._qd_explicit[s]:
-                    if vel_ff_on and s not in held_set:
-                        dq_step = self._q_cmd[s] - self._q_cmd_prev_step[s]
+                    dq_step = self._q_cmd[s] - self._q_cmd_prev_step[s]
+                    if (
+                        vel_ff_on
+                        and s not in held_set
+                        and float(np.max(np.abs(dq_step))) <= 0.35
+                    ):
                         f_ext_prev = float(np.linalg.norm(self._last_ft_ext[s][:3]))
                         tfn_prev = float(self.task._filtered_tank_fn.get(s, 0.0))
-                        if (
-                            float(np.max(np.abs(dq_step))) <= 0.35
-                            and max(f_ext_prev, tfn_prev) < 4.0
-                        ):
-                            self._qd_cmd[s] = np.clip(
-                                dq_step / max(dt_ctrl, 1e-6),
-                                -qd_lim,
-                                qd_lim,
-                            )
-                        else:
-                            self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+                        # Smooth contact taper [2 N -> 6 N] instead of a binary 4 N cliff
+                        # so low-inertia 0980 wrists never slam +-20 Nm braking spikes on contact entry.
+                        contact_scale = float(
+                            np.clip((6.0 - max(f_ext_prev, tfn_prev)) / 4.0, 0.0, 1.0)
+                        )
+                        qd_raw = np.clip(
+                            (dq_step / max(dt_ctrl, 1e-6)) * contact_scale,
+                            -qd_lim,
+                            qd_lim,
+                        )
                     else:
-                        self._qd_cmd[s] = np.zeros(7, dtype=np.float64)
+                        qd_raw = np.zeros(7, dtype=np.float64)
+                    qd_prev = self._qd_cmd_prev_step[s]
+                    qd_tgt = qd_raw.copy()
+                    qd_tgt[4:] = qd_prev[4:] + np.clip(
+                        qd_raw[4:] - qd_prev[4:], -wrist_slew, wrist_slew
+                    )
+                    self._qd_cmd[s] = qd_tgt
+                    if n > 1 and float(np.max(np.abs(qd_tgt[4:] - qd_prev[4:]))) > 1e-9:
+                        mit_interp_qd0[s] = qd_prev[4:].copy()
+                        mit_interp_dqd[s] = (qd_tgt[4:] - qd_prev[4:]).copy()
 
         acc_ft_L = np.zeros(6, dtype=np.float64)
         acc_ft_R = np.zeros(6, dtype=np.float64)
@@ -1376,7 +1431,11 @@ class CalibratedDeflashEnv:
         lim_L = self.task._arm_force_lim["L"]
         lim_R = self.task._arm_force_lim["R"]
 
-        for _ in range(n):
+        for sub_i in range(n):
+            if mit_interp_qd0:
+                frac = float(sub_i + 1) / float(n)
+                for s in mit_interp_qd0:
+                    self._qd_cmd[s][4:] = mit_interp_qd0[s] + frac * mit_interp_dqd[s]
             (
                 _wrenches,
                 hand_tfn,
@@ -1433,6 +1492,7 @@ class CalibratedDeflashEnv:
 
         for s in _ARM_SIDES:
             self._q_cmd_prev_step[s] = self._q_cmd[s].copy()
+            self._qd_cmd_prev_step[s] = self._qd_cmd[s].copy()
             self._qd_explicit[s] = False
 
         inv_n = 1.0 / float(n)
@@ -2294,6 +2354,9 @@ class CalibratedDeflashEnv:
             "q_cmd": {s: self._q_cmd[s].copy() for s in _ARM_SIDES},
             "q_cmd_prev_step": {s: self._q_cmd_prev_step[s].copy() for s in _ARM_SIDES},
             "qd_cmd": {s: self._qd_cmd[s].copy() for s in _ARM_SIDES},
+            "qd_cmd_prev_step": {
+                s: self._qd_cmd_prev_step[s].copy() for s in _ARM_SIDES
+            },
             "qd_explicit": dict(self._qd_explicit),
             "vel_ff_hold_arms": sorted(self._vel_ff_hold_arms),
             "active_front_press": getattr(t, "_active_front_press", None),
@@ -2428,6 +2491,11 @@ class CalibratedDeflashEnv:
                 else snap["q_cmd"][s].copy()
             )
             self._qd_cmd[s] = snap["qd_cmd"][s].copy()
+            self._qd_cmd_prev_step[s] = (
+                snap["qd_cmd_prev_step"][s].copy()
+                if "qd_cmd_prev_step" in snap
+                else snap["qd_cmd"][s].copy()
+            )
             self._qd_explicit[s] = bool(snap.get("qd_explicit", {}).get(s, False))
             self._grip_cmd_frac[s] = float(snap["grip_cmd_frac"][s])
             self._mit_q_buf[s] = snap["mit_q_buf"][s].copy()
