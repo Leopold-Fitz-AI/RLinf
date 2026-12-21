@@ -86,7 +86,7 @@ class TwoStageLongConfig:
     stage1_brace_force_n: float = 38.0
     stage1_brace_bleed_thresh_n: float = 40.0
     brace_jaw_lift_rad: float = 0.02
-    stage2_brace_jaw_lift_rad: float = 0.00
+    stage2_brace_jaw_lift_rad: float = 0.04
 
     # Stage-1 Right outward-C2b +X ear north-tip bite in tank-local frame.
     ear_bite_local: tuple[float, float, float] = (0.264, -0.240, 0.078)

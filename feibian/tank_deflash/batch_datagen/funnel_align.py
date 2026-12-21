@@ -1718,13 +1718,22 @@ class PlanarSE2Funnel:
     ) -> np.ndarray:
         """Lift cleanly above tank top and flash, then return to ``q_ready_arm``."""
         th = float(self.env.station_spec.table_height_m)
-        p_base, _, u_left, _ = _get_base_frame(self.env)
+        p_base, u_fwd, u_left, _ = _get_base_frame(self.env)
         p_now, _ = self.env.get_site_pose(self.env.pad_site_id[arm])
         lat_now = float(np.dot(p_now - p_base, u_left))
         # Avoid hyper-extending laterally past arm reach when lifting off extreme off-center drops.
         out_step = 0.06 if abs(lat_now) < 0.56 else 0.0
         p_lift = p_now + out_step * n_w
+        # Never lift back into the robot's own torso/head when retreating from the front nose (n_w ~ -u_fwd).
+        d_fwd_lift = float(np.dot(p_lift - p_base, u_fwd))
+        if d_fwd_lift < 0.48:
+            p_lift = p_lift + (0.48 - d_fwd_lift) * u_fwd
+            d_fwd_lift = 0.48
         lat_lift = float(np.dot(p_lift - p_base, u_left))
+        if d_fwd_lift < 0.56 and abs(lat_lift) < 0.22:
+            lat_target = 0.22 if arm == "L" else -0.22
+            p_lift = p_lift + (lat_target - lat_lift) * u_left
+            lat_lift = lat_target
         if abs(lat_lift) > 0.62:
             p_lift = p_lift - (lat_lift - math.copysign(0.62, lat_lift)) * u_left
         p_lift[2] = max(float(p_now[2]) + 0.24, th + 0.50)
@@ -2000,8 +2009,11 @@ class PlanarSE2Funnel:
             self.env.command_gripper(idle_arm, 0.0)
             step_cb(SkillPhase.RETREAT)
 
-        self._lift_and_park(push_arm, n_w, q_ready[push_arm], q_idle, step_cb)
-        self._settle_tank(q_ready, step_cb)
+        q_push_park = self._lift_and_park(
+            push_arm, n_w, q_ready[push_arm], q_idle, step_cb
+        )
+        q_park = {push_arm: q_push_park, idle_arm: q_idle}
+        self._settle_tank(q_park, step_cb)
         return True
 
     def _bimanual_se2_pinch(
