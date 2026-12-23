@@ -51,9 +51,16 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .config import ControlMode, EpisodeSpec, RecoveryKind, SkillPhase
+from .config import (
+    ControlMode,
+    EpisodeSpec,
+    RecoveryKind,
+    SkillPhase,
+    is_point_in_tank_hard_zone,
+)
 from .env_adapter import CalibratedDeflashEnv
 from .ik_solver import (
+    SILICONE_BEVEL_OFFSET_IN_TCP,
     UPRIGHT_ERGO_SEED,
     GuardedDiffIK,
     human_forehand_clamp_orientation,
@@ -81,15 +88,18 @@ _Q_SEED_R_EAR = np.array(
 class TwoStageLongConfig:
     """Physical and safety parameters for two-stage long-flash (``neg_y``) removal."""
 
-    # Unified Stage-1 Left flat_pad brace on right-center lower shelf (pre-contact unimodal).
-    stage1_brace_xy_local: tuple[float, float] = (0.06, -0.28)
-    stage1_brace_force_n: float = 38.0
-    stage1_brace_bleed_thresh_n: float = 40.0
+    # Unified Stage-1 Left closed-jaw 45-deg bevel brace on right hard boss long_X_B
+    # (x=[+0.076,+0.138], y=[-0.406,-0.342]) at -49.5 deg pitch.
+    stage1_brace_xy_local: tuple[float, float] = (0.122, -0.364)
+    stage1_brace_force_n: float = 36.0
+    stage1_brace_bleed_thresh_n: float = 38.0
+    brace_press_mode: str = "bevel_closed"
     brace_jaw_lift_rad: float = 0.02
     stage2_brace_jaw_lift_rad: float = 0.04
 
-    # Stage-1 Right outward-C2b +X ear north-tip bite in tank-local frame.
-    ear_bite_local: tuple[float, float, float] = (0.264, -0.240, 0.078)
+    # Stage-1 Right outward-C2b +X ear north-tip bite in tank-local frame (+3 mm deeper along
+    # ear_z_in_local to keep full serrated jaw engagement on cooled ears with -4.9 mm recessed teeth).
+    ear_bite_local: tuple[float, float, float] = (0.262, -0.237, 0.078)
     ear_z_in_local: tuple[float, float, float] = (-0.34, 0.91, -0.24)
     ear_roll_deg: float = -5.0
     ear_pry_deg: float = 34.0
@@ -112,11 +122,13 @@ class TwoStageLongConfig:
     max_world_x_m: float = 1.48
     min_world_y_from_base_m: float = 0.38
 
-    # Unified Stage-2 Right flat_pad brace on flat left high dome + Left peel.
+    # Unified Stage-2 Right closed-jaw 45-deg bevel brace on left hard boss long_X_A
+    # (x=[-0.176,-0.112], y=[-0.306,-0.234]): -2 mm South + -48.5 deg pitch keeps both
+    # jaw2_bevel (y <= -0.234) and jaw1_back (lifted +1.6 mm above y = -0.306) inside long_X_A.
     enable_stage2: bool = True
-    stage2_brace_xy_local: tuple[float, float] = (-0.118, -0.270)
-    stage2_brace_force_n: float = 38.0
-    stage2_brace_bleed_thresh_n: float = 38.5
+    stage2_brace_xy_local: tuple[float, float] = (-0.144, -0.254)
+    stage2_brace_force_n: float = 34.0
+    stage2_brace_bleed_thresh_n: float = 36.0
     stage2_peel_speed_mps: float = 0.27
     stage2_peel_speed_stiff_mps: float = 0.25
     stage2_f_soft_base_n: float = 44.0
@@ -566,39 +578,26 @@ class TwoStageLongFlashPeeler:
         v_ap = self.cfg.apron_speed_mps * spd_scale
         f_soft_ear_base = self.cfg.peel_f_soft_ear_base_n
         f_cap_ear_base = self.cfg.peel_f_cap_ear_base_n
-        f_soft_base = 50.0 if is_pos else self.cfg.peel_f_soft_base_n
-        f_cap_base = 60.0 if is_pos else self.cfg.peel_f_cap_base_n
+        f_soft_base = self.cfg.peel_f_soft_base_n
+        f_cap_base = self.cfg.peel_f_cap_base_n
 
         rot_r0_loc = self._ear_rot_local()
-        pry_deg = 25.0 if is_pos else self.cfg.ear_pry_deg
-        rot_pry_loc = self._ear_pitch_local(pry_deg)
+        rot_pry_loc = self._ear_pitch_local(self.cfg.ear_pry_deg)
         rot_curl_loc = self._ear_pitch_local(self.cfg.ear_capstan_curl_deg)
         rot_post_clip1_loc = self._ear_pitch_local(6.0)
 
         # Phase 1a (wp 0): wrist-pry ear north tip col 7 upward with minimal +Y tank drag;
         # Phase 1b (wp 1): briskly unzip ear 8/8; Phase 1c (wp 2..7): South-Up arc with
         # gentle 25 deg capstan curl to pop Clip 1 + unzip past Clip 1.
-        w0_target = np.array(
-            [0.285, -0.21, 0.215] if is_pos else [0.285, -0.21, 0.205],
-            dtype=np.float64,
+        w0_target = np.array([0.285, -0.21, 0.205], dtype=np.float64)
+        v_w0 = v_ear
+        ap_wps = (
+            [0.235, -0.46, 0.38],
+            [0.235, -0.49, 0.52],
+            [0.245, -0.50, 0.63],
+            [0.255, -0.49, 0.73],
+            [0.275, -0.48, 0.79],
         )
-        v_w0 = 0.34 if is_pos else v_ear
-        if is_pos:
-            ap_wps = (
-                [0.295, -0.44, 0.39],
-                [0.295, -0.46, 0.53],
-                [0.28, -0.46, 0.64],
-                [0.28, -0.45, 0.74],
-                [0.29, -0.44, 0.80],
-            )
-        else:
-            ap_wps = (
-                [0.275, -0.46, 0.38],
-                [0.275, -0.49, 0.52],
-                [0.275, -0.50, 0.63],
-                [0.275, -0.49, 0.73],
-                [0.285, -0.48, 0.79],
-            )
         # Under sustained post-contact clip resistance (live F/T > 40 N without breaking),
         # blend toward a lower 45-50 deg South-Up arc to reduce vertical Fz tipping torque.
         ap_wps_stiff: dict[int, np.ndarray] = {
@@ -642,28 +641,16 @@ class TwoStageLongFlashPeeler:
         )
         # Strictly South-East progressive East-Up ramp after Clip 1 so detached ribbon clears
         # L_wrist_pitch_link across all poses.
-        post_clip1_wps = (
-            {
-                2: (0.295, -0.46, 0.56),
-                3: (0.275, -0.46, 0.65),
-                4: (0.275, -0.45, 0.73),
-                5: (0.275, -0.44, 0.78),
-                6: (0.29, -0.44, 0.82),
-                7: (0.24, -0.44, 0.80),
-            }
-            if is_pos
-            else {
-                2: (0.295, -0.51, 0.55),
-                3: (0.295, -0.51, 0.64),
-                4: (0.295, -0.50, 0.72),
-                5: (0.295, -0.49, 0.78),
-                6: (0.295, -0.49, 0.82),
-                7: (0.265, -0.50, 0.80),
-            }
-        )
+        post_clip1_wps = {
+            2: (0.295, -0.51, 0.55),
+            3: (0.295, -0.51, 0.64),
+            4: (0.295, -0.50, 0.72),
+            5: (0.295, -0.49, 0.78),
+            6: (0.295, -0.49, 0.82),
+            7: (0.265, -0.50, 0.80),
+        }
         # Track live tank pose with yaw tracking capped at +/-4.5 deg from Stage-1 start.
         _, _, yaw0, _ = self.env.get_tank_pose_se2()
-        at_clip1_ticks = 0
         prev_tilt_s1 = 0.0
         prev_intact_s1 = int(self.env.get_seam_state("neg_y")["intact"])
         stall_ticks_s1 = 0
@@ -728,23 +715,15 @@ class TwoStageLongFlashPeeler:
                 _, _, yaw_now, tilt = self.env.get_tank_pose_se2()
                 tfn_l = float(task._filtered_tank_fn.get("L", 0.0))
 
-                # Keep L brace solid when high peel load or tilt is active prior to Clip 1;
-                # arm smooth snap-unload once Clip 1 is live or load is light.
-                if (not clip1_done) and (resist_s1 > 0.20 or fm > 38.0 or tilt > 0.85):
-                    if sm["active_cols"] and max(sm["active_cols"]) <= 17:
-                        at_clip1_ticks += 1
-                        if at_clip1_ticks >= 3:
-                            self.brace.snap_shed_n = 8.0
-                            self.brace.snap_shed_ticks = 3
-                        else:
-                            self.brace.snap_shed_n = 0.0
-                            self.brace.snap_shed_ticks = 0
-                    else:
-                        self.brace.snap_shed_n = 0.0
-                        self.brace.snap_shed_ticks = 0
+                # Keep L brace solid on long_X_B during Stage-1 ear & Clip-1 peel so rapid ear
+                # fractures never trigger repeated snap-shed drops (<20 N) that let the tank yaw
+                # and drag L off long_X_B; only apply light shed (4 N / 2 ticks) post-Clip-1.
+                if (not clip1_done) or int(sm["ear_broken"]) < 8:
+                    self.brace.snap_shed_n = 0.0
+                    self.brace.snap_shed_ticks = 0
                 else:
-                    self.brace.snap_shed_n = 8.0 if clip1_done else 10.0
-                    self.brace.snap_shed_ticks = 3 if clip1_done else 4
+                    self.brace.snap_shed_n = 4.0
+                    self.brace.snap_shed_ticks = 2
 
                 dyaw = math.atan2(math.sin(yaw_now - yaw0), math.cos(yaw_now - yaw0))
                 dyaw_clamped = float(
@@ -776,11 +755,7 @@ class TwoStageLongFlashPeeler:
                         # Escape R elbow -2.65 rad hard stop on far-SW poses.
                         eff_wp[0] = max(float(eff_wp[0]), 0.24)
                         eff_wp[1] = max(float(eff_wp[1]), -0.52)
-                min_y_off = (
-                    self.cfg.min_world_y_from_base_m
-                    if is_pos
-                    else (0.34 - 0.06 * resist_s1)
-                )
+                min_y_off = 0.34 - 0.06 * resist_s1
                 p_tgt = p_tk + r_eff @ eff_wp
                 p_tgt[0] = min(float(p_tgt[0]), self.cfg.max_world_x_m)
                 p_tgt[1] = max(float(p_tgt[1]), float(base_pos[1]) + min_y_off)
@@ -941,7 +916,7 @@ class TwoStageLongFlashPeeler:
                 shear_alpha = float(np.clip(1.0 - (f_l_mag - 37.5) / 3.0, 0.25, 1.0))
                 brace_hold(
                     fm=(None if tilt > 1.80 else fm),
-                    fw=shear_alpha * fw,
+                    fw=(0.28 * shear_alpha) * fw,
                     f_ov=f1_ov,
                 )
                 step_cb(
@@ -949,9 +924,18 @@ class TwoStageLongFlashPeeler:
                     if int(sm["ear_broken"]) < 8
                     else SkillPhase.SEAM_PEEL
                 )
+                if is_pos and wp_i >= 2:
+                    sm_chk = self.env.get_seam_state("neg_y")
+                    if (
+                        int(sm_chk["ear_broken"]) == 8
+                        and sm_chk["active_cols"]
+                        and max(sm_chk["active_cols"]) <= 13
+                        and int(task.metrics.clips_broken) >= 1
+                    ):
+                        break
 
             sm = self.env.get_seam_state("neg_y")
-            s1_stop_col = 12
+            s1_stop_col = 13 if is_pos else 12
             if (
                 int(sm["ear_broken"]) == 8
                 and sm["active_cols"]
@@ -1046,13 +1030,13 @@ class TwoStageLongFlashPeeler:
         self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self.brace.release(step_cb, hold_other_arm_q=q_r)
 
-        # Lift L straight up well above the 29 cm tank dome before traversing West in Cartesian space.
+        # Lift L cleanly above the 29 cm tank dome (forward & below head_pitch_link) before traversing West.
         p_l_now, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
         p_l_up = np.array(
             [
-                float(p_l_now[0]),
-                float(p_l_now[1]),
-                max(float(p_l_now[2]) + 0.14, th + 0.62),
+                float(p_l_now[0]) - 0.06,
+                float(p_l_now[1]) + 0.06,
+                min(max(float(p_l_now[2]) + 0.10, th + 0.44), th + 0.49),
             ],
             dtype=np.float64,
         )
@@ -1962,22 +1946,40 @@ class TwoStageLongFlashPeeler:
                             step_cb(SkillPhase.RETREAT)
                         self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
                         self.brace.release(step_cb, hold_other_arm_q=q_l)
-                        # Lift R high above the draped ribbon before shifting over (-0.10, -0.21)
-                        # keeping flat_pad orientation so engage() approaches from clear air
-                        # (fR ~ 0 N) and stays in the same joint branch (never swings toward PLC).
+                        # Lift R high above the draped ribbon before re-engaging on long_X_A hard zone.
                         fwd_re = _normalize(0.81 * u_fwd + 0.58 * u_left)
+                        re_xy = self.cfg.stage2_brace_xy_local
+                        re_mode = str(self.cfg.brace_press_mode)
+                        re_is_bevel = re_mode in ("bevel_closed", "bevel_open")
+                        re_site_kind = "tcp" if re_is_bevel else "pad"
+                        re_grip = 1.0 if re_mode == "bevel_open" else 0.0
                         hit_re = self.env.raycast_tank_surface_local(
-                            -0.10, -0.21, normal_out=True
+                            re_xy[0], re_xy[1], normal_out=True
                         )
                         if hit_re is not None:
                             p_surf_re, n_surf_re = hit_re
-                            rot_re = self.ik.pad_brace_orientation(
-                                n_surf_re, "R", forward_hint=fwd_re, jaw_lift_rad=0.0
-                            )
-                            p_r_rel_now, _ = self.env.get_site_pose(
-                                self.env.pad_site_id["R"]
-                            )
-                            z_clr_re = max(float(p_surf_re[2]) + 0.24, th + 0.56)
+                            if re_is_bevel:
+                                rot_re = self.ik.bevel_brace_orientation(
+                                    n_surf_re, "R", forward_hint=fwd_re
+                                )
+                                p_tgt_re = (
+                                    p_surf_re - rot_re @ SILICONE_BEVEL_OFFSET_IN_TCP
+                                )
+                                p_r_rel_now, _ = self.env.get_site_pose(
+                                    self.env.tcp_site_id["R"]
+                                )
+                            else:
+                                rot_re = self.ik.pad_brace_orientation(
+                                    n_surf_re,
+                                    "R",
+                                    forward_hint=fwd_re,
+                                    jaw_lift_rad=0.0,
+                                )
+                                p_tgt_re = p_surf_re
+                                p_r_rel_now, _ = self.env.get_site_pose(
+                                    self.env.pad_site_id["R"]
+                                )
+                            z_clr_re = max(float(p_tgt_re[2]) + 0.24, th + 0.56)
                             p_r_up_re = np.array(
                                 [
                                     float(p_r_rel_now[0]),
@@ -1992,8 +1994,8 @@ class TwoStageLongFlashPeeler:
                                 "R",
                                 p_r_up_re,
                                 rot_re,
-                                "pad",
-                                0.0,
+                                re_site_kind,
+                                re_grip,
                                 SkillPhase.RETREAT,
                                 step_cb,
                                 max_speed_mps=0.38,
@@ -2006,8 +2008,8 @@ class TwoStageLongFlashPeeler:
                             )
                             p_hov_re = np.array(
                                 [
-                                    float(p_surf_re[0]),
-                                    float(p_surf_re[1]),
+                                    float(p_tgt_re[0]),
+                                    float(p_tgt_re[1]),
                                     z_clr_re,
                                 ],
                                 dtype=np.float64,
@@ -2018,8 +2020,8 @@ class TwoStageLongFlashPeeler:
                                 "R",
                                 p_hov_re,
                                 rot_re,
-                                "pad",
-                                0.0,
+                                re_site_kind,
+                                re_grip,
                                 SkillPhase.APPROACH,
                                 step_cb,
                                 max_speed_mps=0.38,
@@ -2039,8 +2041,8 @@ class TwoStageLongFlashPeeler:
                             15.0,
                             step_cb,
                             hold_other_arm_q=q_l,
-                            target_local_xy=(-0.10, -0.21),
-                            press_mode="flat_pad",
+                            target_local_xy=re_xy,
+                            press_mode=re_mode,
                             jaw_lift_rad=0.0,
                             forward_hint=fwd_re,
                         )
@@ -2382,32 +2384,31 @@ class TwoStageLongFlashPeeler:
                     or clip_cushion_rem > 0
                     or tilted_clip_snap
                 ):
-                    self.brace.snap_shed_n = 10.0
+                    self.brace.snap_shed_n = 8.0
                     self.brace.snap_shed_ticks = 3
                 elif clips_done:
-                    # Stiff post-clip seams store higher elastic snapback energy than
-                    # compliant seams, so shed 6 N / 3 ticks on stiff flash vs 4 N / 2 ticks.
-                    self.brace.snap_shed_n = 6.0 if obs_stiff >= 0.5 else 4.0
+                    # Smooth post-clip rebound cushion without unloading below static friction.
+                    self.brace.snap_shed_n = 5.5 if obs_stiff >= 0.5 else 4.0
                     self.brace.snap_shed_ticks = 3 if obs_stiff >= 0.5 else 2
                 elif obs_stiff < 0.5 and clips_now >= 2 and fm < 28.0 and tilt < 1.2:
-                    self.brace.snap_shed_n = 5.0
+                    self.brace.snap_shed_n = 4.5
                     self.brace.snap_shed_ticks = 2
                 else:
                     self.brace.snap_shed_n = 0.0
                     self.brace.snap_shed_ticks = 0
                 if grip_slip_drop or slip_cushion_rem > 0:
-                    f_shed: float | None = 15.0
+                    f_shed: float | None = 18.0
                 elif ribbon_under_r:
-                    f_shed = 14.0
+                    f_shed = 16.0
                 elif clip_cushion_rem > 0 or post_clip_landing:
-                    f_shed = 18.0
+                    f_shed = 20.0
                 elif clips_done:
                     if r_repositioned:
                         f_shed = 26.0
                     elif resist_s2 >= 0.35 or fm > 42.0:
                         f_shed = 28.0
                     else:
-                        f_shed = 20.0 if (is_mit_s2 and intact_cur <= 5) else 24.0
+                        f_shed = 22.0 if (is_mit_s2 and intact_cur <= 5) else 25.0
                 elif tilt > 1.05:
                     base_f = 39.0 if obs_stiff >= 0.5 else self.cfg.stage2_brace_force_n
                     if is_mit_s2:
@@ -2582,12 +2583,13 @@ class TwoStageLongFlashPeeler:
             hold_other_arm_q=q_l,
         )
 
-        # Unimodal pre-contact Stage-2 R brace geometry and preload.
+        # Unimodal pre-contact Stage-2 R brace geometry and preload with gentle snap-unload FF
+        # (5 N / 2 ticks preserves static friction on long_X_A while damping clip-pop rebound).
         br2_nom = self.cfg.stage2_brace_force_n
         s2_xy = self.cfg.stage2_brace_xy_local
         s2_jaw_lift = self.cfg.stage2_brace_jaw_lift_rad
-        self.brace.snap_shed_n = 0.0
-        self.brace.snap_shed_ticks = 0
+        self.brace.snap_shed_n = 5.0
+        self.brace.snap_shed_ticks = 2
         self.brace.engage(
             "R",
             "neg_y",
@@ -2596,8 +2598,9 @@ class TwoStageLongFlashPeeler:
             step_cb,
             hold_other_arm_q=q_l,
             target_local_xy=s2_xy,
-            press_mode="flat_pad",
+            press_mode=str(self.cfg.brace_press_mode),
             jaw_lift_rad=s2_jaw_lift,
+            bevel_pitch_rad=-math.radians(48.5),
             forward_hint=_normalize(0.81 * u_fwd + 0.58 * u_left),
         )
         br2_hold = self._make_brace_hold(
@@ -2723,19 +2726,29 @@ class TwoStageLongFlashPeeler:
             # and L carries no residual ribbon tension.
             if self.brace.active:
                 fw_rg_chk, _ = _ext_wrench_world(self.env, "L")
-                p_r_chk, _ = self.env.get_site_pose(self.env.pad_site_id["R"])
+                rg_is_bevel = self.brace.press_mode in ("bevel_closed", "bevel_open")
+                if rg_is_bevel:
+                    p_rt_chk, r_rt_chk = self.env.get_site_pose(
+                        self.env.tcp_site_id["R"]
+                    )
+                    p_r_chk = p_rt_chk + r_rt_chk @ SILICONE_BEVEL_OFFSET_IN_TCP
+                else:
+                    p_r_chk, _ = self.env.get_site_pose(self.env.pad_site_id["R"])
                 p_tk_rg, r_tk_rg = self._tank_pose()
                 p_r_loc = r_tk_rg.T @ (p_r_chk - p_tk_rg)
                 tfn_rg = float(task._filtered_tank_fn.get("R", 0.0))
                 if float(np.linalg.norm(fw_rg_chk)) < 12.0 and (
-                    float(p_r_loc[1]) < -0.310
-                    or float(p_r_loc[0]) > -0.075
-                    or tfn_rg < 24.0
+                    (
+                        not is_point_in_tank_hard_zone(
+                            float(p_r_loc[0]), float(p_r_loc[1])
+                        )
+                    )
+                    or tfn_rg < 22.0
                 ):
                     self.brace.normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
                     self.brace.release(step_cb, hold_other_arm_q=q_l)
                     # Transit R cleanly through high center-right air before re-engaging so
-                    # _safe_move_joint_guarded never swings R_elbow into head_pitch_link/PLC.
+                    # approach never swings R_elbow into head_pitch_link/PLC.
                     _move_cartesian_guarded(
                         self.env,
                         self.ik,
@@ -2753,8 +2766,8 @@ class TwoStageLongFlashPeeler:
                         safe_margin=0.020,
                         hold_other_arm_q=q_l,
                     )
-                    self.brace.snap_shed_n = 0.0
-                    self.brace.snap_shed_ticks = 0
+                    self.brace.snap_shed_n = 5.0
+                    self.brace.snap_shed_ticks = 2
                     self.brace.engage(
                         "R",
                         "neg_y",
@@ -2763,7 +2776,7 @@ class TwoStageLongFlashPeeler:
                         step_cb,
                         hold_other_arm_q=q_l,
                         target_local_xy=s2_xy,
-                        press_mode="flat_pad",
+                        press_mode=str(self.cfg.brace_press_mode),
                         jaw_lift_rad=s2_jaw_lift,
                         forward_hint=_normalize(0.81 * u_fwd + 0.58 * u_left),
                     )
@@ -3193,7 +3206,7 @@ class TwoStageLongFlashPeeler:
                 br1_nom = min(br1_nom, 38.0)
 
             s1_xy = self.cfg.stage1_brace_xy_local
-            s1_fwd = _normalize(0.80 * u_fwd - 0.60 * u_left)
+            s1_fwd = _normalize(0.94 * u_fwd - 0.34 * u_left)
             self.brace.engage(
                 "L",
                 "neg_y",
@@ -3202,8 +3215,9 @@ class TwoStageLongFlashPeeler:
                 step_cb,
                 hold_other_arm_q=self.env.get_arm_qpos("R").copy(),
                 target_local_xy=s1_xy,
-                press_mode="flat_pad",
+                press_mode=str(self.cfg.brace_press_mode),
                 jaw_lift_rad=self.cfg.brace_jaw_lift_rad,
+                bevel_pitch_rad=-math.radians(49.5),
                 forward_hint=s1_fwd,
             )
             br1_hold = self._make_brace_hold(

@@ -31,8 +31,17 @@ from typing import Any, Callable
 import mujoco
 import numpy as np
 
-from .config import EpisodeSpec, QualityGateSpec, RecoveryKind, SkillKind, SkillPhase
+from .config import (
+    TANK_HARD_ZONES,
+    EpisodeSpec,
+    QualityGateSpec,
+    RecoveryKind,
+    SkillKind,
+    SkillPhase,
+)
 from .ik_solver import (
+    BEVEL_BRACE_PITCH_RAD,
+    SILICONE_BEVEL_OFFSET_IN_TCP,
     UPRIGHT_ERGO_SEED,
     GuardedDiffIK,
     human_forehand_clamp_orientation,
@@ -106,6 +115,14 @@ def _format_safety_envelope_failure(metrics: dict[str, Any]) -> str:
         cnt = int(metrics.get(key, 0) or 0)
         if cnt > limit:
             violations.append(f"{label}={cnt}")
+    hz_tot = float(metrics.get("hard_zone_brace_total_fn_n", 0.0) or 0.0)
+    hz_ratio = float(metrics.get("hard_zone_brace_fn_ratio", 1.0))
+    if (
+        gate.require_hard_zone_brace
+        and hz_tot > 0.0
+        and hz_ratio < gate.min_hard_zone_brace_fn_ratio
+    ):
+        violations.append(f"hard_zone_fn={hz_ratio:.3f}")
     if not violations:
         violations.append("unknown")
     return f"safety_envelope_violated({','.join(violations)})"
@@ -416,7 +433,7 @@ def _safe_move_joint_guarded(
         mc = 1.0
         prev = qh
         for wp in wps:
-            for a in (0.18, 0.38, 0.58, 0.78, 0.92, 1.0):
+            for a in (0.10, 0.22, 0.35, 0.48, 0.60, 0.72, 0.84, 0.94, 1.0):
                 d.qpos[:] = env.data.qpos
                 d.qpos[ik.arm_qpos_idx[arm]] = prev + (wp - prev) * a
                 mujoco.mj_kinematics(env.model, d)
@@ -433,11 +450,15 @@ def _safe_move_joint_guarded(
     best_wps = [q_tgt]
     best_c = _score_path(best_wps)
 
-    if best_c < 0.025 and float(np.max(np.abs(q_tgt - qh))) > 0.45:
+    if best_c < 0.025:
         p_sh = env.data.xpos[ik.shoulder_body_id[arm]].copy()
         s_sign = -1.0 if arm == "L" else 1.0
-        # 2-stage lift-arm -> flip-wrist -> target candidates in high open air
+        # 2-stage lift-arm -> flip-wrist -> target candidates (forward-low to stay below head_pitch_link
+        # plus high-open-air fallbacks).
         for d_right, d_fwd, dz in (
+            (0.14 * s_sign, 0.50, 0.34),
+            (0.20 * s_sign, 0.46, 0.36),
+            (0.08 * s_sign, 0.52, 0.38),
             (0.10 * s_sign, 0.34, 0.46),
             (0.14 * s_sign, 0.44, 0.44),
             (0.05 * s_sign, 0.28, 0.50),
@@ -646,6 +667,7 @@ class BimanualBrace:
         self.press_mode: str = "flat_pad"
         self.site_kind: str = "pad"
         self.jaw_lift_rad: float = 0.02
+        self.bevel_pitch_rad: float = BEVEL_BRACE_PITCH_RAD
         self.anchor_pos: np.ndarray = np.zeros(3, dtype=np.float64)
         self.normal: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self.rot_target: np.ndarray = np.eye(3, dtype=np.float64)
@@ -670,6 +692,7 @@ class BimanualBrace:
         self._prev_peel_force_n: float | None = None
         self._snap_shed_rem: int = 0
         self._snap_shed_cur_n: float = 0.0
+        self._pre_cross_q: np.ndarray | None = None
         nv = int(env.model.nv)
         self._jacp_buf = np.zeros((3, nv), dtype=np.float64)
         self._jacr_buf = np.zeros((3, nv), dtype=np.float64)
@@ -728,18 +751,18 @@ class BimanualBrace:
             if hit is not None:
                 return hit[0], hit[1], True
 
-        # Verified static-optimal flat-dome / flat-crown local candidates per (flash_side, arm).
+        # CAD-registered same-side hard boss zones per (flash_side, arm).
         if flash_side == "neg_y":
             cands = (
-                ((-0.04, -0.22), (-0.10, -0.24), (0.00, -0.31))
+                (TANK_HARD_ZONES["long_X_B"].safe_center_xy, (0.102, -0.368))
                 if arm == "L"
-                else ((0.04, -0.22), (-0.04, -0.24), (-0.08, -0.24))
+                else (TANK_HARD_ZONES["long_X_A"].safe_center_xy, (-0.140, -0.266))
             )
         else:
             cands = (
-                ((0.04, 0.20), (0.02, 0.22), (0.06, 0.22))
+                ((-0.168, 0.406), TANK_HARD_ZONES["short_X_B"].safe_center_xy)
                 if arm == "L"
-                else ((-0.12, 0.16), (-0.14, 0.16), (-0.12, 0.12))
+                else (TANK_HARD_ZONES["short_X_A"].safe_center_xy, (0.090, 0.258))
             )
 
         if hasattr(self.env, "raycast_tank_surface_local"):
@@ -773,6 +796,98 @@ class BimanualBrace:
                 p_tgt, n_surf = hit
         return p_tgt, n_surf, True
 
+    def _solve_nearest_j4_brace_ik(
+        self,
+        arm: str,
+        p_target: np.ndarray,
+        rot_tgt: np.ndarray,
+        site_kind: str,
+    ) -> Any:
+        """Solve collision-free brace hover IK preferring the smallest ``|j4 - q_cur[4]|`` branch."""
+        q_cur = self.env.get_arm_qpos(arm).copy()
+        lo, hi = self.ik.arm_limits[arm]
+        cands: list[np.ndarray] = [q_cur]
+        for dj4 in (0.4, -0.4, 0.9, -0.9, 1.5, -1.5):
+            qc = q_cur.copy()
+            qc[4] = float(np.clip(q_cur[4] + dj4, lo[4], hi[4]))
+            cands.append(qc)
+        q_hum = q_cur.copy()
+        q_hum[4] = float(np.clip(-1.63 if arm == "L" else 1.57, lo[4], hi[4]))
+        cands.append(q_hum)
+        for ws in self.ik._alt_wrist_seeds[arm]:
+            cands.append(ws.copy())
+
+        best_path_ok = None
+        best_path_ok_key = (1e9, 1e9)
+        best_feasible = None
+        best_feasible_key = (1e9, 1e9)
+        best_any = None
+        best_any_key = (1e9, 1e9)
+        d_sc = self.ik._scratch
+        qadr = self.ik.arm_qpos_idx[arm]
+        for seed in cands:
+            res = self.ik.solve_arm_ik(
+                arm,
+                p_target,
+                rot_tgt,
+                site_kind=site_kind,
+                q_init=seed,
+                q_ref_bias=seed,
+                rot_weight=0.40,
+                max_iters=32,
+                check_clearance=True,
+                allow_tank_contact=False,
+                safe_margin=0.018,
+                allow_reseed=False,
+            )
+            dj4_abs = abs(float(res.q[4] - q_cur[4]))
+            err_score = float(res.pos_err_m) + 0.08 * float(res.rot_err_rad)
+            # Check endpoint torso/head clearance AND direct transit clearance from q_cur.
+            d_sc.qpos[:] = self.env.data.qpos
+            d_sc.qpos[qadr] = res.q
+            mujoco.mj_kinematics(self.env.model, d_sc)
+            _, det_end, *_ = self.ik.clearance_breakdown(
+                d_sc, arm, allow_tank_contact=False
+            )
+            d_torso_end = float(det_end["d_torso"])
+            path_clr = float(res.min_clearance_m)
+            for a in (0.20, 0.40, 0.60, 0.80):
+                d_sc.qpos[:] = self.env.data.qpos
+                d_sc.qpos[qadr] = q_cur + (res.q - q_cur) * a
+                mujoco.mj_kinematics(self.env.model, d_sc)
+                c_a = float(self.ik.min_clearance(d_sc, arm, allow_tank_contact=False))
+                if c_a < path_clr:
+                    path_clr = c_a
+            is_ok = (
+                res.pos_err_m <= 0.015
+                and res.rot_err_rad <= 0.22
+                and res.min_clearance_m >= 0.014
+                and d_torso_end >= 0.022
+            )
+            if is_ok and path_clr >= 0.014:
+                key = (dj4_abs, err_score)
+                if key < best_path_ok_key:
+                    best_path_ok_key = key
+                    best_path_ok = res
+            elif is_ok:
+                key = (dj4_abs, err_score)
+                if key < best_feasible_key:
+                    best_feasible_key = key
+                    best_feasible = res
+            else:
+                key_any = (
+                    err_score
+                    + (0.05 if res.min_clearance_m < 0.008 else 0.0)
+                    + (0.08 if d_torso_end < 0.015 else 0.0),
+                    dj4_abs,
+                )
+                if key_any < best_any_key:
+                    best_any_key = key_any
+                    best_any = res
+        if best_path_ok is not None:
+            return best_path_ok
+        return best_feasible if best_feasible is not None else best_any
+
     def engage(
         self,
         arm: str,
@@ -786,18 +901,26 @@ class BimanualBrace:
         target_local_xy: tuple[float, float] | None = None,
         press_mode: str = "flat_pad",
         jaw_lift_rad: float = 0.02,
+        bevel_pitch_rad: float = BEVEL_BRACE_PITCH_RAD,
         forward_hint: np.ndarray | None = None,
     ) -> bool:
         """Approach raycasted tank brace zone via high-air transit and ramp impedance preload."""
-        if press_mode not in ("flat_pad", "silicone_back"):
+        if press_mode not in (
+            "flat_pad",
+            "silicone_back",
+            "bevel_closed",
+            "bevel_open",
+        ):
             raise ValueError(
-                f"Expected press_mode in ('flat_pad', 'silicone_back'), got {press_mode!r}"
+                "Expected press_mode in ('flat_pad', 'silicone_back', 'bevel_closed', 'bevel_open'), "
+                f"got {press_mode!r}"
             )
         self.arm = arm
         self.flash_side = flash_side
         self.press_mode = press_mode
-        self.target_force_n = float(np.clip(target_force_n, 20.0, 40.0))
+        self.target_force_n = float(np.clip(target_force_n, 18.0, 40.0))
         self.jaw_lift_rad = float(np.clip(jaw_lift_rad, 0.00, 0.06))
+        self.bevel_pitch_rad = float(bevel_pitch_rad)
         other = "R" if arm == "L" else "L"
 
         p_surf, n_surf, valid = self._select_brace_target(
@@ -811,7 +934,17 @@ class BimanualBrace:
             self.active = False
             return False
 
-        if press_mode == "silicone_back":
+        if press_mode in ("bevel_closed", "bevel_open"):
+            self.site_kind = "tcp"
+            self.grip_open_frac = 0.0 if press_mode == "bevel_closed" else 1.0
+            rot_tgt = self.ik.bevel_brace_orientation(
+                n_surf,
+                arm,
+                forward_hint=forward_hint,
+                pitch_rad=self.bevel_pitch_rad,
+            )
+            p_site_tgt = p_surf - rot_tgt @ SILICONE_BEVEL_OFFSET_IN_TCP
+        elif press_mode == "silicone_back":
             self.site_kind = "tcp"
             self.grip_open_frac = 1.0
             rot_tgt = self.ik.silicone_back_brace_orientation(
@@ -826,8 +959,7 @@ class BimanualBrace:
             )
             p_site_tgt = p_surf.copy()
 
-        # Pre-position gripper to required state (open for silicone_back, closed for flat_pad)
-        # before transiting over the tank so jaws never swing near the hull.
+        # Pre-position gripper to required state before transiting over the tank so jaws never swing near the hull.
         arm_idx = 0 if arm == "L" else 1
         q_pre_grip = self.env.get_arm_qpos(arm).copy()
         for _ in range(14):
@@ -841,40 +973,331 @@ class BimanualBrace:
             step_cb(SkillPhase.APPROACH)
 
         th = float(self.env.station_spec.table_height_m)
-        z_hov = max(float(p_site_tgt[2]) + 0.15, th + 0.44)
+        if press_mode in ("bevel_closed", "bevel_open"):
+            # Stay >=6.5 cm above target hard boss and in [th+0.39, th+0.425] m for L
+            # (clears tank domes while keeping L_elbow_yaw_link below head_pitch_link).
+            # Stage-2 R on neg_y (long_X_A) stays well forward of head_pitch_link and
+            # needs th+0.46 m to clear the 0.29 m central tank dome during cross-tank transit.
+            if arm == "R" and flash_side == "neg_y":
+                z_hov = max(float(p_site_tgt[2]) + 0.12, th + 0.46)
+            else:
+                z_hov = min(max(float(p_site_tgt[2]) + 0.065, th + 0.39), th + 0.425)
+        else:
+            z_hov = max(float(p_site_tgt[2]) + 0.15, th + 0.44)
         p_hover = p_site_tgt.copy()
         p_hover[2] = z_hov
         p_pre = p_site_tgt + 0.032 * n_surf
+        self._pre_cross_q = None
 
-        q_seed = self.ik._best_wrist_seed(
-            arm, rot_tgt, self.site_kind, use_scratch_qpos=False
-        )
-        ik_hover = self.ik.solve_arm_ik(
-            arm,
-            p_hover,
-            rot_tgt,
-            site_kind=self.site_kind,
-            q_init=q_seed,
-            rot_weight=0.38,
-            max_iters=32,
-            check_clearance=True,
-            allow_tank_contact=False,
-            safe_margin=0.016,
-            allow_reseed=True,
-        )
-        _safe_move_joint_guarded(
-            self.env,
-            self.ik,
-            arm,
-            ik_hover.q,
-            self.grip_open_frac,
-            SkillPhase.APPROACH,
-            step_cb,
-            max_step_rad=0.055,
-            allow_tank_contact=False,
-            avoid_flash_zone=True,
-            hold_other_arm_q=hold_other_arm_q,
-        )
+        if press_mode in ("bevel_closed", "bevel_open"):
+            # Enter the elbow-down cross-body branch (j2*side_sgn < 0 -> d_torso >= +21..+44 mm)
+            # on the arm's home side and traverse directly to elbow-down ik_hov so local
+            # differential IK never drags j2 back up into head_pitch_link.
+            p_now_s, _ = self.env.get_site_pose(self._active_site_id(arm))
+            used_elbow_down_joint = False
+            if float(np.linalg.norm(p_hover - p_now_s)) > 0.18:
+                base_pos, u_fwd, u_left, _ = self.env.get_base_frame()
+                side_sgn = 1.0 if arm == "L" else -1.0
+                left_now = float(np.dot(p_now_s - base_pos, u_left))
+                left_hov = float(np.dot(p_hover - base_pos, u_left))
+                crosses_midline = (
+                    (arm == "L")
+                    and (side_sgn * left_now > 0.15)
+                    and (side_sgn * left_hov < 0.05)
+                )
+                if crosses_midline:
+                    p_pre_cross = base_pos + 0.62 * u_fwd + (0.28 * side_sgn) * u_left
+                    p_pre_cross[2] = th + 0.35
+                    q_elb_dn = np.array(
+                        [
+                            1.18 * side_sgn,
+                            -0.42,
+                            -0.92 * side_sgn,
+                            -1.65,
+                            -0.90 * side_sgn,
+                            1.25 * side_sgn,
+                            -1.55,
+                        ],
+                        dtype=np.float64,
+                    )
+                    ik_pre_x = self.ik.solve_arm_ik(
+                        arm,
+                        p_pre_cross,
+                        rot_tgt,
+                        site_kind=self.site_kind,
+                        q_init=q_elb_dn,
+                        q_ref_bias=q_elb_dn,
+                        rot_weight=0.28,
+                        max_iters=45,
+                        pos_tol_m=0.018,
+                        check_clearance=True,
+                        allow_tank_contact=False,
+                        safe_margin=0.040,
+                        allow_reseed=False,
+                    )
+                    hov_margin = 0.038 if flash_side == "pos_y" else 0.032
+                    ik_hov_x = (
+                        self.ik.solve_arm_ik(
+                            arm,
+                            p_hover,
+                            rot_tgt,
+                            site_kind=self.site_kind,
+                            q_init=ik_pre_x.q,
+                            q_ref_bias=q_elb_dn,
+                            rot_weight=0.35,
+                            max_iters=45,
+                            pos_tol_m=0.016,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            safe_margin=hov_margin,
+                            allow_reseed=False,
+                        )
+                        if ik_pre_x.success
+                        else None
+                    )
+                    if (
+                        flash_side == "pos_y"
+                        and ik_pre_x.success
+                        and ik_hov_x is not None
+                        and (not ik_hov_x.success or ik_hov_x.min_clearance_m < 0.014)
+                    ):
+                        p_hov_low = p_hover.copy()
+                        p_hov_low[2] = min(float(p_hover[2]), th + 0.39)
+                        ik_hov_low = self.ik.solve_arm_ik(
+                            arm,
+                            p_hov_low,
+                            rot_tgt,
+                            site_kind=self.site_kind,
+                            q_init=ik_pre_x.q,
+                            q_ref_bias=q_elb_dn,
+                            rot_weight=0.35,
+                            max_iters=45,
+                            pos_tol_m=0.016,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            safe_margin=hov_margin,
+                            allow_reseed=False,
+                        )
+                        if (
+                            ik_hov_low.success
+                            and ik_hov_low.min_clearance_m > ik_hov_x.min_clearance_m
+                        ):
+                            ik_hov_x = ik_hov_low
+                    if (
+                        ik_pre_x.success
+                        and ik_pre_x.min_clearance_m >= 0.014
+                        and ik_hov_x is not None
+                        and ik_hov_x.success
+                        and ik_hov_x.min_clearance_m >= 0.008
+                    ):
+                        self._pre_cross_q = ik_pre_x.q.copy()
+                        _safe_move_joint_guarded(
+                            self.env,
+                            self.ik,
+                            arm,
+                            ik_pre_x.q,
+                            self.grip_open_frac,
+                            SkillPhase.APPROACH,
+                            step_cb,
+                            max_step_rad=0.055,
+                            allow_tank_contact=False,
+                            avoid_flash_zone=True,
+                            hold_other_arm_q=hold_other_arm_q,
+                        )
+                        _safe_move_joint_guarded(
+                            self.env,
+                            self.ik,
+                            arm,
+                            ik_hov_x.q,
+                            self.grip_open_frac,
+                            SkillPhase.APPROACH,
+                            step_cb,
+                            max_step_rad=0.036,
+                            allow_tank_contact=False,
+                            avoid_flash_zone=True,
+                            hold_other_arm_q=hold_other_arm_q,
+                        )
+                        used_elbow_down_joint = True
+                    elif ik_pre_x.success and ik_pre_x.min_clearance_m >= 0.015:
+                        self._pre_cross_q = ik_pre_x.q.copy()
+                        _safe_move_joint_guarded(
+                            self.env,
+                            self.ik,
+                            arm,
+                            ik_pre_x.q,
+                            self.grip_open_frac,
+                            SkillPhase.APPROACH,
+                            step_cb,
+                            max_step_rad=0.055,
+                            allow_tank_contact=False,
+                            avoid_flash_zone=True,
+                            hold_other_arm_q=hold_other_arm_q,
+                        )
+                    else:
+                        _move_cartesian_guarded(
+                            self.env,
+                            self.ik,
+                            arm,
+                            p_pre_cross,
+                            None,
+                            self.site_kind,
+                            self.grip_open_frac,
+                            SkillPhase.APPROACH,
+                            step_cb,
+                            max_speed_mps=0.38,
+                            pos_tol_m=0.035,
+                            max_steps=38,
+                            max_dq_rad=0.055,
+                            allow_tank_contact=False,
+                            safe_margin=0.034,
+                            hold_other_arm_q=hold_other_arm_q,
+                        )
+                if not used_elbow_down_joint:
+                    p_cur_s, _ = self.env.get_site_pose(self._active_site_id(arm))
+                    if float(p_cur_s[2]) < th + 0.34:
+                        p_lift = p_cur_s.copy()
+                        p_lift[2] = th + 0.40
+                        _move_cartesian_guarded(
+                            self.env,
+                            self.ik,
+                            arm,
+                            p_lift,
+                            None,
+                            self.site_kind,
+                            self.grip_open_frac,
+                            SkillPhase.APPROACH,
+                            step_cb,
+                            max_speed_mps=0.38,
+                            pos_tol_m=0.025,
+                            max_steps=35,
+                            max_dq_rad=0.055,
+                            allow_tank_contact=False,
+                            safe_margin=0.020,
+                            hold_other_arm_q=hold_other_arm_q,
+                        )
+                        p_cur_s, _ = self.env.get_site_pose(self._active_site_id(arm))
+                    p_mid = 0.5 * (p_cur_s + p_hover)
+                    fwd_m = float(np.dot(p_mid - base_pos, u_fwd))
+                    if fwd_m < 0.60:
+                        p_mid = p_mid + (0.60 - fwd_m) * u_fwd
+                    p_mid[2] = (
+                        max(float(p_mid[2]), th + 0.46)
+                        if (arm == "R" and flash_side == "neg_y")
+                        else min(max(float(p_mid[2]), th + 0.39), th + 0.425)
+                    )
+                    _move_cartesian_guarded(
+                        self.env,
+                        self.ik,
+                        arm,
+                        p_mid,
+                        rot_tgt,
+                        self.site_kind,
+                        self.grip_open_frac,
+                        SkillPhase.APPROACH,
+                        step_cb,
+                        max_speed_mps=0.34,
+                        max_w_rps=2.2,
+                        pos_tol_m=0.025,
+                        rot_tol_rad=0.25,
+                        max_steps=60,
+                        max_dq_rad=0.050,
+                        allow_tank_contact=False,
+                        safe_margin=0.034,
+                        stop_on_force_n=12.0
+                        if (arm == "R" and flash_side == "neg_y")
+                        else None,
+                        hold_other_arm_q=hold_other_arm_q,
+                    )
+            if not used_elbow_down_joint:
+                _move_cartesian_guarded(
+                    self.env,
+                    self.ik,
+                    arm,
+                    p_hover,
+                    rot_tgt,
+                    self.site_kind,
+                    self.grip_open_frac,
+                    SkillPhase.APPROACH,
+                    step_cb,
+                    max_speed_mps=0.34,
+                    max_w_rps=2.4,
+                    pos_tol_m=0.010,
+                    rot_tol_rad=0.12,
+                    max_steps=90,
+                    max_dq_rad=0.055,
+                    allow_tank_contact=False,
+                    safe_margin=0.030,
+                    stop_on_force_n=12.0
+                    if (arm == "R" and flash_side == "neg_y")
+                    else None,
+                    hold_other_arm_q=hold_other_arm_q,
+                )
+                p_after_hov, _ = self.env.get_site_pose(self._active_site_id(arm))
+                if float(np.linalg.norm(p_after_hov - p_hover)) > 0.08:
+                    q_seed_fb = self.ik._best_wrist_seed(
+                        arm, rot_tgt, self.site_kind, use_scratch_qpos=False
+                    )
+                    ik_hov_fb = self.ik.solve_arm_ik(
+                        arm,
+                        p_hover,
+                        rot_tgt,
+                        site_kind=self.site_kind,
+                        q_init=q_seed_fb,
+                        rot_weight=0.35,
+                        max_iters=36,
+                        check_clearance=True,
+                        allow_tank_contact=False,
+                        safe_margin=0.016,
+                        allow_reseed=True,
+                    )
+                    _safe_move_joint_guarded(
+                        self.env,
+                        self.ik,
+                        arm,
+                        ik_hov_fb.q,
+                        self.grip_open_frac,
+                        SkillPhase.APPROACH,
+                        step_cb,
+                        max_step_rad=0.055,
+                        allow_tank_contact=False,
+                        avoid_flash_zone=True,
+                        hold_other_arm_q=hold_other_arm_q,
+                    )
+        else:
+            if press_mode == "silicone_back":
+                ik_hover = self._solve_nearest_j4_brace_ik(
+                    arm, p_hover, rot_tgt, self.site_kind
+                )
+            else:
+                q_seed = self.ik._best_wrist_seed(
+                    arm, rot_tgt, self.site_kind, use_scratch_qpos=False
+                )
+                ik_hover = self.ik.solve_arm_ik(
+                    arm,
+                    p_hover,
+                    rot_tgt,
+                    site_kind=self.site_kind,
+                    q_init=q_seed,
+                    rot_weight=0.38,
+                    max_iters=32,
+                    check_clearance=True,
+                    allow_tank_contact=False,
+                    safe_margin=0.016,
+                    allow_reseed=True,
+                )
+            _safe_move_joint_guarded(
+                self.env,
+                self.ik,
+                arm,
+                ik_hover.q,
+                self.grip_open_frac,
+                SkillPhase.APPROACH,
+                step_cb,
+                max_step_rad=0.055,
+                allow_tank_contact=False,
+                avoid_flash_zone=True,
+                hold_other_arm_q=hold_other_arm_q,
+            )
 
         if hasattr(self.env, "set_active_front_press"):
             self.env.set_active_front_press(arm, flash_side)
@@ -913,14 +1336,26 @@ class BimanualBrace:
             f_n = abs(float(np.dot(f_w, n_surf)))
             f_mag = float(np.linalg.norm(f_w))
             tfn = float(getattr(self.env.task, "_filtered_tank_fn", {}).get(arm, 0.0))
-            if max(f_n, f_mag, tfn) >= 6.0:
-                touched = True
-                break
             err_tan = (p_site_tgt - p_site) - float(
                 np.dot(p_site_tgt - p_site, n_surf)
             ) * n_surf
-            v_tan = np.clip(1.8 * err_tan, -0.025, 0.025)
-            v_desc = -0.042 if max(f_n, f_mag) < 2.0 else -0.020
+            lat_err = float(np.linalg.norm(err_tan))
+            if max(f_n, f_mag, tfn) >= 6.0 and (
+                (press_mode not in ("bevel_closed", "bevel_open")) or lat_err <= 0.032
+            ):
+                touched = True
+                break
+            v_tan = np.clip(2.4 * err_tan, -0.045, 0.045)
+            # If a bevel grazed an adjacent higher ridge while >32 mm off target, lift
+            # gently along +n_surf while sliding laterally over the target hard boss!
+            if (
+                press_mode in ("bevel_closed", "bevel_open")
+                and lat_err > 0.032
+                and max(f_n, f_mag) >= 4.0
+            ):
+                v_desc = +0.035
+            else:
+                v_desc = -0.042 if max(f_n, f_mag) < 2.0 else -0.020
             v_cmd = v_tan + v_desc * n_surf
             w_cmd = 2.2 * rotmat_to_rotvec(rot_tgt @ r_site.T)
             _, det_td, *_ = self.ik.clearance_breakdown(
@@ -1107,9 +1542,13 @@ class BimanualBrace:
                 )
             )
 
-        # 3. Tangential anti-slip shear counter (up to 15 N, clamped inside pad friction cone).
+        # 3. Tangential anti-slip shear counter + air-gap hard-zone re-centering.
+        is_bevel_mode = self.press_mode in ("bevel_closed", "bevel_open")
         p_anchor_live = p_tk + R_tk @ self._anchor_local_3
         self.anchor_pos = p_anchor_live.copy()
+        err_pad = p_anchor_live - p_site
+        err_pad_tan = err_pad - float(np.dot(err_pad, n_live)) * n_live
+        err_pad_tan_norm = float(np.linalg.norm(err_pad_tan))
         if in_air_gap:
             f_tan = np.zeros(3, dtype=np.float64)
         else:
@@ -1122,9 +1561,33 @@ class BimanualBrace:
                 dtype=np.float64,
             )
             drift_tan = drift_3 - float(np.dot(drift_3, n_live)) * n_live
-            err_pad = p_anchor_live - p_site
-            err_pad_tan = err_pad - float(np.dot(err_pad, n_live)) * n_live
-            f_tan = -900.0 * drift_tan + 650.0 * err_pad_tan
+            if is_bevel_mode and self.flash_side == "neg_y":
+                # On high-load long flash (neg_y), relax _tank_xy0 once slip exceeds 6 mm so
+                # -drift_tan never drags L/R off long_X_B/long_X_A, while keeping -0.85*fp_tan
+                # at full strength for cooled anti-slip stability.
+                if err_pad_tan_norm > 0.006:
+                    self._tank_xy0 = self._tank_xy0 + 0.25 * (p_tk[:2] - self._tank_xy0)
+                    drift_3 = np.array(
+                        [
+                            float(p_tk[0] - self._tank_xy0[0]),
+                            float(p_tk[1] - self._tank_xy0[1]),
+                            0.0,
+                        ],
+                        dtype=np.float64,
+                    )
+                    drift_tan = drift_3 - float(np.dot(drift_3, n_live)) * n_live
+                slip_gate = float(
+                    np.clip(1.0 - (err_pad_tan_norm - 0.004) / 0.006, 0.0, 1.0)
+                )
+                f_tan = (-900.0 * slip_gate) * drift_tan + 1150.0 * err_pad_tan
+            elif is_bevel_mode and err_pad_tan_norm > 0.012:
+                # Bound world-frame drift_tan once slip exceeds 12 mm so +err_pad_tan dominates
+                # without disturbing normal static-friction holds (<=12 mm).
+                dt_n = float(np.linalg.norm(drift_tan))
+                drift_cap = drift_tan * (0.012 / dt_n) if dt_n > 0.012 else drift_tan
+                f_tan = -650.0 * drift_cap + 1300.0 * err_pad_tan
+            else:
+                f_tan = -900.0 * drift_tan + 650.0 * err_pad_tan
 
             if peel_force_vec_world is not None:
                 fp_w = np.asarray(peel_force_vec_world, dtype=np.float64).reshape(3)
@@ -1176,8 +1639,21 @@ class BimanualBrace:
             track_alpha = 0.12 if tilt_deg > 0.5 else 0.25
             self._contact_q = self._contact_q + track_alpha * (q_live - self._contact_q)
 
+        # During air-gap bounce (zero contact friction/chatter), smoothly follow p_anchor_live
+        # tangentially so the bevel lands back inside its registered hard boss instead of soft interior.
+        dq_air_recenter = np.zeros(7, dtype=np.float64)
+        if is_bevel_mode and in_air_gap and err_pad_tan_norm > 0.005:
+            step_air = min(0.009, 0.70 * err_pad_tan_norm)
+            dp_air = (err_pad_tan / err_pad_tan_norm) * step_air
+            jjt = Jp @ Jp.T + (0.045 * 0.045) * np.eye(3)
+            dq_air_recenter = np.clip(
+                Jp.T @ np.linalg.solve(jjt, dp_air), -0.025, 0.025
+            )
+
         lo, hi = self.ik.arm_limits[arm]
-        q_desired = np.clip(self._contact_q + dq_f + 0.35 * dq_rot, lo, hi)
+        q_desired = np.clip(
+            self._contact_q + dq_f + 0.35 * dq_rot + dq_air_recenter, lo, hi
+        )
         if self._wrist_lock_q is not None:
             # Blend wrist joints gently toward initial contact orientation before torque clamp.
             q_desired[4:7] = 0.65 * q_desired[4:7] + 0.35 * self._wrist_lock_q
@@ -1235,16 +1711,22 @@ class BimanualBrace:
             return False
 
         n_new = _normalize(bt["normal_3"], np.array([0.0, 0.0, 1.0]))
-        rot_new = (
-            self.ik.silicone_back_brace_orientation(n_new, self.arm)
-            if self.press_mode == "silicone_back"
-            else self.ik.pad_brace_orientation(
+        if self.press_mode in ("bevel_closed", "bevel_open"):
+            rot_new = self.ik.bevel_brace_orientation(
+                n_new, self.arm, pitch_rad=self.bevel_pitch_rad
+            )
+            p_chk = p_new - rot_new @ SILICONE_BEVEL_OFFSET_IN_TCP + 0.02 * n_new
+        elif self.press_mode == "silicone_back":
+            rot_new = self.ik.silicone_back_brace_orientation(n_new, self.arm)
+            p_chk = p_new - rot_new @ _SILICONE_BACK_OFFSET_IN_TCP + 0.02 * n_new
+        else:
+            rot_new = self.ik.pad_brace_orientation(
                 n_new, self.arm, jaw_lift_rad=self.jaw_lift_rad
             )
-        )
+            p_chk = p_new + 0.02 * n_new
         ik_chk = self.ik.solve_arm_ik(
             self.arm,
-            p_new + 0.02 * n_new,
+            p_chk,
             rot_new,
             site_kind=self.site_kind,
             q_init=self.q_cmd,
@@ -1285,6 +1767,7 @@ class BimanualBrace:
             hold_other_arm_q=hold_other_arm_q,
             press_mode=self.press_mode,
             jaw_lift_rad=self.jaw_lift_rad,
+            bevel_pitch_rad=self.bevel_pitch_rad,
         )
 
     def release(
@@ -1305,15 +1788,17 @@ class BimanualBrace:
         # Bleed preload immediately to live posture before lifting straight up.
         self.q_cmd = self.env.get_arm_qpos(self.arm).copy()
         p_site, _ = self.env.get_site_pose(self._active_site_id())
+        lift_m = 0.065 if self.press_mode in ("bevel_closed", "bevel_open") else 0.12
         ik_up = self.ik.solve_arm_ik(
             self.arm,
-            p_site + 0.12 * self.normal,
+            p_site + lift_m * self.normal,
             self.rot_target,
             site_kind=self.site_kind,
             q_init=self.q_cmd,
             max_iters=20,
             check_clearance=True,
             allow_tank_contact=True,
+            safe_margin=0.024,
         )
         self._move_arm_smooth(
             ik_up.q, SkillPhase.RETREAT, _cb, max_step_rad=0.055, min_steps=8
@@ -1336,6 +1821,7 @@ class BimanualBrace:
             "press_mode": self.press_mode,
             "site_kind": self.site_kind,
             "jaw_lift_rad": self.jaw_lift_rad,
+            "bevel_pitch_rad": self.bevel_pitch_rad,
             "anchor_pos": self.anchor_pos.copy(),
             "normal": self.normal.copy(),
             "rot_target": self.rot_target.copy(),
@@ -1366,6 +1852,9 @@ class BimanualBrace:
         self.press_mode = str(state.get("press_mode", "flat_pad"))
         self.site_kind = str(state.get("site_kind", "pad"))
         self.jaw_lift_rad = float(state.get("jaw_lift_rad", 0.02))
+        self.bevel_pitch_rad = float(
+            state.get("bevel_pitch_rad", BEVEL_BRACE_PITCH_RAD)
+        )
         self.anchor_pos = np.asarray(state["anchor_pos"], dtype=np.float64).copy()
         self.normal = np.asarray(state["normal"], dtype=np.float64).copy()
         self.rot_target = np.asarray(state["rot_target"], dtype=np.float64).copy()

@@ -441,6 +441,81 @@ class QualityGateSpec:
     require_no_pos_y_sheet_tear: bool = True
     require_funnel_in_basin: bool = True
     min_funnel_broken_seams_max: int = 0
+    require_hard_zone_brace: bool = True
+    min_hard_zone_brace_fn_ratio: float = 0.95
+
+
+@dataclass(frozen=True)
+class TankHardZoneSpec:
+    """Registered structural hard-boss brace zone in ``tank`` body local coordinates (m)."""
+
+    name: str
+    flash_side: str  # "neg_y" (long flash) or "pos_y" (short flash)
+    x_range: tuple[float, float]
+    y_range: tuple[float, float]
+    safe_center_xy: tuple[float, float]
+    inset_m: float = 0.010
+
+    def contains(self, x_loc: float, y_loc: float, *, margin_m: float = 0.0) -> bool:
+        return (
+            self.x_range[0] - margin_m <= x_loc <= self.x_range[1] + margin_m
+            and self.y_range[0] - margin_m <= y_loc <= self.y_range[1] + margin_m
+        )
+
+
+# Registered 4 marked X structural hard-boss zones on SX12-2 tank_body.obj:
+# - long_X_B (+X robot-RIGHT) & long_X_A (-X robot-LEFT) for neg_y long flash
+# - short_X_B (-X robot-RIGHT) & short_X_A (+X robot-LEFT) for pos_y short flash
+TANK_HARD_ZONES: dict[str, TankHardZoneSpec] = {
+    "long_X_A": TankHardZoneSpec(
+        name="long_X_A",
+        flash_side="neg_y",
+        x_range=(-0.176, -0.112),
+        y_range=(-0.306, -0.234),
+        safe_center_xy=(-0.144, -0.270),
+        inset_m=0.010,
+    ),
+    "long_X_B": TankHardZoneSpec(
+        name="long_X_B",
+        flash_side="neg_y",
+        x_range=(0.076, 0.138),
+        y_range=(-0.406, -0.342),
+        safe_center_xy=(0.1065, -0.374),
+        inset_m=0.010,
+    ),
+    "short_X_A": TankHardZoneSpec(
+        name="short_X_A",
+        flash_side="pos_y",
+        x_range=(0.068, 0.123),
+        y_range=(0.231, 0.289),
+        safe_center_xy=(0.0955, 0.260),
+        inset_m=0.008,
+    ),
+    "short_X_B": TankHardZoneSpec(
+        name="short_X_B",
+        flash_side="pos_y",
+        x_range=(-0.196, -0.132),
+        y_range=(0.386, 0.446),
+        safe_center_xy=(-0.164, 0.416),
+        inset_m=0.010,
+    ),
+}
+
+
+def is_point_in_tank_hard_zone(
+    x_loc: float,
+    y_loc: float,
+    *,
+    flash_side: str | None = None,
+    margin_m: float = 0.0,
+) -> bool:
+    """Return True if tank-local ``(x_loc, y_loc)`` lies inside a registered hard boss zone."""
+    for zone in TANK_HARD_ZONES.values():
+        if flash_side is not None and zone.flash_side != flash_side:
+            continue
+        if zone.contains(x_loc, y_loc, margin_m=margin_m):
+            return True
+    return False
 
 
 @dataclass

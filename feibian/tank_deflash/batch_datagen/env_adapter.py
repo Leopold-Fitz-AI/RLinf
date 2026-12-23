@@ -50,6 +50,7 @@ from .config import (
     SkillPhase,
     StationKind,
     StationSpec,
+    is_point_in_tank_hard_zone,
     load_calibration_bundle,
     resolve_station_spec,
 )
@@ -68,6 +69,17 @@ except ImportError:  # pragma: no cover
     )
 
 _ARM_SIDES: tuple[str, str] = ("L", "R")
+_TOP_BRACE_PHASES: frozenset[SkillPhase] = frozenset(
+    {
+        SkillPhase.BRACE_PRESS,
+        SkillPhase.CLAMP,
+        SkillPhase.EAR_PEEL,
+        SkillPhase.SEAM_PEEL,
+        SkillPhase.CLIP_POP,
+        SkillPhase.REGRASP,
+        SkillPhase.RECOVERY,
+    }
+)
 _SILICONE_PAD_TOKENS: tuple[str, ...] = (
     "palm_pad",
     "silicone",
@@ -785,6 +797,9 @@ class CalibratedDeflashEnv:
         self._robot_self_contacts = 0
         self._metal_tank_contacts = 0
         self._non_hand_tank_contacts = 0
+        self._hard_zone_brace_fn_sum = 0.0
+        self._soft_zone_brace_fn_sum = 0.0
+        self._soft_zone_brace_peak_fn_n = 0.0
         self._last_substep_plc_fn = 0.0
         self._last_substep_self_fn = 0.0
         # Zero task contact counters cleanly after settle
@@ -1276,6 +1291,60 @@ class CalibratedDeflashEnv:
                 plc_fn += abs(float(cf[0]))
         return plc_fn, self_fn
 
+    def _accumulate_hard_zone_brace_step(self, phase: SkillPhase) -> None:
+        """Accumulate tank-top brace normal force inside vs. outside the 4 CAD hard boss zones."""
+        if phase not in _TOP_BRACE_PHASES:
+            return
+        d = self.data
+        ncon = int(d.ncon)
+        if ncon <= 0:
+            return
+        m = self.model
+        ee_geoms = self._ee_subtree_geoms["L"] | self._ee_subtree_geoms["R"]
+        tank_gids = getattr(self, "_tank_collision_gid_set", None)
+        if tank_gids is None:
+            tank_gids = {int(g) for g in self._tank_collision_gids}
+            self._tank_collision_gid_set = tank_gids
+        p_tk = d.xpos[self.task.tank_body]
+        R_tk = self.task.tank_rotmat()
+        z_tk_w = R_tk[:, 2]
+        con_arr = d.contact
+        g1_arr = con_arr.geom1
+        g2_arr = con_arr.geom2
+        fl_arr = con_arr.flex
+        pos_arr = con_arr.pos
+        frame_arr = con_arr.frame
+        cf = self._cforce_buf
+        for ci in range(ncon):
+            if int(fl_arr[ci, 0]) >= 0 or int(fl_arr[ci, 1]) >= 0:
+                continue
+            g1 = int(g1_arr[ci])
+            g2 = int(g2_arr[ci])
+            if not (
+                (g1 in ee_geoms and g2 in tank_gids)
+                or (g2 in ee_geoms and g1 in tank_gids)
+            ):
+                continue
+            fr = frame_arr[ci]
+            n_loc_z = abs(
+                float(z_tk_w[0] * fr[0] + z_tk_w[1] * fr[1] + z_tk_w[2] * fr[2])
+            )
+            if n_loc_z <= 0.5:
+                continue
+            p_loc = R_tk.T @ (pos_arr[ci] - p_tk)
+            if float(p_loc[2]) <= 0.14:
+                continue
+            mujoco.mj_contactForce(m, d, ci, cf)
+            fn = abs(float(cf[0]))
+            if fn <= 0.5:
+                continue
+            if is_point_in_tank_hard_zone(float(p_loc[0]), float(p_loc[1])):
+                self._hard_zone_brace_fn_sum += fn
+            else:
+                self._soft_zone_brace_fn_sum += fn
+                if fn > self._soft_zone_brace_peak_fn_n:
+                    self._soft_zone_brace_peak_fn_n = fn
+
     def _step_single_substep(
         self,
         *,
@@ -1563,6 +1632,7 @@ class CalibratedDeflashEnv:
             self._metal_tank_contacts += 1
         if wb_non_hand_max > 3.0:
             self._non_hand_tank_contacts += 1
+        self._accumulate_hard_zone_brace_step(phase)
 
         q_arm_14 = np.concatenate([self.get_arm_qpos("L"), self.get_arm_qpos("R")])
         qd_arm_14 = np.concatenate(
@@ -2211,6 +2281,10 @@ class CalibratedDeflashEnv:
             and self._metal_tank_contacts == 0
             and self._non_hand_tank_contacts == 0
         )
+        hz_tot = float(self._hard_zone_brace_fn_sum + self._soft_zone_brace_fn_sum)
+        hz_ratio = (
+            float(self._hard_zone_brace_fn_sum / hz_tot) if hz_tot > 1e-6 else 1.0
+        )
         return {
             "peak_ext_force_L": round(float(self._peak_ext_force_L), 3),
             "peak_ext_force_R": round(float(self._peak_ext_force_R), 3),
@@ -2228,6 +2302,11 @@ class CalibratedDeflashEnv:
             "robot_self_contacts": int(self._robot_self_contacts),
             "metal_tank_contacts": int(self._metal_tank_contacts),
             "non_hand_tank_contacts": int(self._non_hand_tank_contacts),
+            "hard_zone_brace_fn_ratio": round(hz_ratio, 4),
+            "hard_zone_brace_total_fn_n": round(hz_tot, 2),
+            "soft_zone_brace_peak_fn_n": round(
+                float(self._soft_zone_brace_peak_fn_n), 3
+            ),
             "clamped_break_ratio": round(clamped_ratio, 4),
             "broken_neg_y": broken_neg,
             "total_neg_y": total_neg,
@@ -2284,7 +2363,10 @@ class CalibratedDeflashEnv:
             for s in _ARM_SIDES
         }
 
+        mj_data_copy = mujoco.MjData(m)
+        mujoco.mj_copyData(mj_data_copy, m, d)
         return {
+            "mj_data": mj_data_copy,
             "time": float(d.time),
             "qpos": d.qpos.copy(),
             "qvel": d.qvel.copy(),
@@ -2297,6 +2379,7 @@ class CalibratedDeflashEnv:
             "mocap_quat": d.mocap_quat.copy(),
             "qacc_warmstart": d.qacc_warmstart.copy(),
             "qacc": d.qacc.copy(),
+            "sensordata": d.sensordata.copy(),
             "efc_force": d.efc_force[: int(d.nefc)].copy(),
             "geom_friction": m.geom_friction.copy(),
             "geom_solref": m.geom_solref.copy(),
@@ -2390,6 +2473,9 @@ class CalibratedDeflashEnv:
             "robot_self_contacts": int(self._robot_self_contacts),
             "metal_tank_contacts": int(self._metal_tank_contacts),
             "non_hand_tank_contacts": int(self._non_hand_tank_contacts),
+            "hard_zone_brace_fn_sum": float(self._hard_zone_brace_fn_sum),
+            "soft_zone_brace_fn_sum": float(self._soft_zone_brace_fn_sum),
+            "soft_zone_brace_peak_fn_n": float(self._soft_zone_brace_peak_fn_n),
             "last_ft_ext": {s: self._last_ft_ext[s].copy() for s in _ARM_SIDES},
         }
 
@@ -2410,22 +2496,27 @@ class CalibratedDeflashEnv:
         m.flex_stiffness[:] = snap["flex_stiffness"]
         m.flex_bending[:] = snap["flex_bending"]
 
-        d.time = float(snap["time"])
-        d.qpos[:] = snap["qpos"]
-        d.qvel[:] = snap["qvel"]
-        d.act[:] = snap["act"]
-        d.ctrl[:] = snap["ctrl"]
-        d.qfrc_applied[:] = snap["qfrc_applied"]
-        d.xfrc_applied[:] = snap["xfrc_applied"]
-        d.eq_active[:] = snap["eq_active"]
-        d.mocap_pos[:] = snap["mocap_pos"]
-        d.mocap_quat[:] = snap["mocap_quat"]
-        d.qacc_warmstart[:] = snap["qacc_warmstart"]
-        mujoco.mj_forward(m, d)
-        d.qacc_warmstart[:] = snap["qacc_warmstart"]
-        d.qacc[:] = snap["qacc"]
-        if "efc_force" in snap and int(d.nefc) == int(len(snap["efc_force"])):
-            d.efc_force[: int(d.nefc)] = snap["efc_force"]
+        if "mj_data" in snap:
+            mujoco.mj_copyData(d, m, snap["mj_data"])
+        else:
+            d.time = float(snap["time"])
+            d.qpos[:] = snap["qpos"]
+            d.qvel[:] = snap["qvel"]
+            d.act[:] = snap["act"]
+            d.ctrl[:] = snap["ctrl"]
+            d.qfrc_applied[:] = snap["qfrc_applied"]
+            d.xfrc_applied[:] = snap["xfrc_applied"]
+            d.eq_active[:] = snap["eq_active"]
+            d.mocap_pos[:] = snap["mocap_pos"]
+            d.mocap_quat[:] = snap["mocap_quat"]
+            d.qacc_warmstart[:] = snap["qacc_warmstart"]
+            mujoco.mj_forward(m, d)
+            d.qacc_warmstart[:] = snap["qacc_warmstart"]
+            d.qacc[:] = snap["qacc"]
+            if "sensordata" in snap:
+                d.sensordata[:] = snap["sensordata"]
+            if "efc_force" in snap and int(d.nefc) == int(len(snap["efc_force"])):
+                d.efc_force[: int(d.nefc)] = snap["efc_force"]
 
         t.eq_break_force[:] = snap["eq_break_force"]
         t.eq_break_stretch[:] = snap["eq_break_stretch"]
@@ -2547,4 +2638,9 @@ class CalibratedDeflashEnv:
         self._robot_self_contacts = int(snap.get("robot_self_contacts", 0))
         self._metal_tank_contacts = int(snap["metal_tank_contacts"])
         self._non_hand_tank_contacts = int(snap["non_hand_tank_contacts"])
+        self._hard_zone_brace_fn_sum = float(snap.get("hard_zone_brace_fn_sum", 0.0))
+        self._soft_zone_brace_fn_sum = float(snap.get("soft_zone_brace_fn_sum", 0.0))
+        self._soft_zone_brace_peak_fn_n = float(
+            snap.get("soft_zone_brace_peak_fn_n", 0.0)
+        )
         self._last_ft_ext = {s: snap["last_ft_ext"][s].copy() for s in _ARM_SIDES}

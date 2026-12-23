@@ -317,6 +317,14 @@ def _compute_safety_envelope_ok(
     cam_flash_ok = cam_flash_exempt or (
         camera_flash_peak_n <= gs.max_camera_flash_peak_n
     )
+    hz_tot = float(metrics.get("hard_zone_brace_total_fn_n", 0.0) or 0.0)
+    hz_ratio = float(metrics.get("hard_zone_brace_fn_ratio", 1.0))
+    hard_zone_ok = (
+        (not gs.require_hard_zone_brace)
+        or cam_flash_exempt
+        or hz_tot <= 0.0
+        or hz_ratio >= gs.min_hard_zone_brace_fn_ratio
+    )
 
     return bool(
         peak_force <= gs.max_single_arm_ext_force_n
@@ -325,6 +333,7 @@ def _compute_safety_envelope_ok(
         and peak_wrist_ext_moment <= gs.max_wrist_ext_moment_nm
         and max_tilt <= gs.max_tank_tilt_deg
         and cam_flash_ok
+        and hard_zone_ok
         and int(metrics.get("robot_table_contacts", 0)) <= gs.max_robot_table_contacts
         and int(metrics.get("robot_conveyor_contacts", 0))
         <= gs.max_robot_conveyor_contacts

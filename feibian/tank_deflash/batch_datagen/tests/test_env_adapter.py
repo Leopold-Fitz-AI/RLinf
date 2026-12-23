@@ -567,6 +567,9 @@ def test_geometry_queries_and_safety_metrics() -> None:
             "ear_premature_break",
             "pos_y_sheet_tear",
             "camera_flash_peak_n",
+            "hard_zone_brace_fn_ratio",
+            "hard_zone_brace_total_fn_n",
+            "soft_zone_brace_peak_fn_n",
             "sim_time_s",
             "safety_envelope_ok",
         }
@@ -1790,3 +1793,149 @@ def test_sampler_latest_mobile_bounds_and_non_starvation(tmp_path) -> None:
     assert len(branches) == 4
     assert [b.branch_index for b in branches] == [0, 1, 2, 3]
     assert len({b.peel_angle_deg for b in branches}) == 4
+
+
+def test_tank_hard_zones_bevel_orientation_and_quality_gate() -> None:
+    """Verify CAD hard-zone predicates, 45-deg bevel orientation/geoms, and QualityGate soft-zone rejection."""
+    from feibian.tank_deflash.batch_datagen.config import (
+        TANK_HARD_ZONES,
+        QualityGateSpec,
+        is_point_in_tank_hard_zone,
+    )
+    from feibian.tank_deflash.batch_datagen.ik_solver import (
+        BEVEL_BRACE_PITCH_RAD,
+        SILICONE_BEVEL_OFFSET_IN_TCP,
+        bevel_brace_orientation,
+    )
+    from feibian.tank_deflash.batch_datagen.orchestrator import (
+        _compute_safety_envelope_ok,
+    )
+    from feibian.tank_deflash.batch_datagen.tape import (
+        CompactPhysicsTape,
+        evaluate_quality_gate,
+    )
+
+    # (1) All 4 registered CAD hard zones classify their centers; soft interior returns False
+    assert set(TANK_HARD_ZONES.keys()) == {
+        "long_X_A",
+        "long_X_B",
+        "short_X_A",
+        "short_X_B",
+    }
+    for hz in TANK_HARD_ZONES.values():
+        assert is_point_in_tank_hard_zone(*hz.safe_center_xy) is True
+    for soft_xy in ((0.0, 0.0), (-0.04, -0.22), (0.05, 0.20), (-0.14, 0.14)):
+        assert is_point_in_tank_hard_zone(*soft_xy) is False
+
+    # (2) 45-deg bevel orientation points dorsal +X_pgc skyward and bevel normal downward
+    n_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    R_bev = bevel_brace_orientation(
+        n_up,
+        "L",
+        pitch_rad=BEVEL_BRACE_PITCH_RAD,
+        robot_fwd=np.array([0.0, 1.0, 0.0]),
+        robot_left=np.array([-1.0, 0.0, 0.0]),
+    )
+    assert float(R_bev[2, 0]) > 0.60  # +X_pgc (C2b camera) aimed skyward
+    n_bevel_world = R_bev @ np.array([-math.sqrt(0.5), 0.0, math.sqrt(0.5)])
+    assert float(np.dot(n_bevel_world, -n_up)) > 0.99
+    assert float(np.linalg.norm(SILICONE_BEVEL_OFFSET_IN_TCP)) > 0.02
+
+    # (3) FRONT_95CM XML carries all 4 calibrated 45-deg silicone bevel collision boxes
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_95CM, control_mode=ControlMode.MIT_PHASE4
+    )
+    try:
+        for side in ("L", "R"):
+            for jaw in ("jaw1", "jaw2"):
+                gid = mujoco.mj_name2id(
+                    env.model,
+                    mujoco.mjtObj.mjOBJ_GEOM,
+                    f"{side}_{jaw}_silicone_bevel_col",
+                )
+                assert gid >= 0, f"Missing {side}_{jaw}_silicone_bevel_col"
+                assert gid in env.task.soft_pad_geom_ids
+                assert gid not in env.task.metal_hand_geom_ids
+    finally:
+        env.close()
+
+    # (4) QualityGate & safety envelope reject soft-zone bracing on peel skills, exempt funnel
+    def _dummy_tape(skill: SkillKind, hz_ratio: float) -> CompactPhysicsTape:
+        n = 60
+        spec = EpisodeSpec(
+            episode_id=1,
+            seed=1,
+            parent_episode_id=1,
+            skill=skill,
+            station=StationKind.FRONT_95CM,
+            control_mode=ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.24,
+            tank_yaw_rad=0.0,
+        )
+        is_fun = skill in (
+            SkillKind.FUNNEL_SOUTH_DROP,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.ALIGN_SOUTH_FIXED,
+        )
+        metrics = {
+            "peak_ext_force_max": 35.0,
+            "peak_brace_force": 32.0,
+            "peak_wrist_j4_j6_torque_nm": 12.0,
+            "peak_wrist_torque_nm": 12.0,
+            "max_tank_tilt_deg": 0.5,
+            "robot_table_contacts": 0,
+            "robot_conveyor_contacts": 0,
+            "robot_plc_contacts": 0,
+            "robot_self_contacts": 0,
+            "metal_tank_contacts": 0,
+            "non_hand_tank_contacts": 0,
+            "clamped_break_ratio": 1.0,
+            "broken_neg_y": 0 if is_fun else 33,
+            "total_neg_y": 33,
+            "broken_pos_y": 0 if is_fun else 21,
+            "total_pos_y": 21,
+            "funnel_in_basin": True,
+            "hard_zone_brace_fn_ratio": hz_ratio,
+            "hard_zone_brace_total_fn_n": 1000.0,
+            "soft_zone_brace_peak_fn_n": 0.0 if hz_ratio >= 0.99 else 25.0,
+            "safety_envelope_ok": True,
+        }
+        import json
+
+        tau = np.linspace(1.0, 2.0, n * 14, dtype=np.float32).reshape(n, 14)
+        return CompactPhysicsTape(
+            sim_time=np.arange(1, n + 1, dtype=np.float64) * 0.02,
+            qpos=np.zeros((n, 14), dtype=np.float32),
+            qvel=np.zeros((n, 14), dtype=np.float32),
+            q_arm=np.zeros((n, 14), dtype=np.float32),
+            qd_arm=np.zeros((n, 14), dtype=np.float32),
+            tau_arm=tau,
+            q_cmd=np.zeros((n, 14), dtype=np.float32),
+            grip_state=np.zeros((n, 2), dtype=np.float32),
+            grip_cmd=np.zeros((n, 2), dtype=np.float32),
+            ft_ext_L=np.zeros((n, 6), dtype=np.float32),
+            ft_ext_R=np.zeros((n, 6), dtype=np.float32),
+            eq_active=np.zeros((n, 54), dtype=np.uint8),
+            phase_id=np.full((n,), int(SkillPhase.SEAM_PEEL), dtype=np.uint8),
+            init_qpos=np.zeros(14, dtype=np.float64),
+            init_qvel=np.zeros(14, dtype=np.float64),
+            init_eq_active=np.ones(54, dtype=np.uint8),
+            spec_json=json.dumps(spec.to_dict()),
+            metrics_json=json.dumps(metrics),
+        )
+
+    gate = QualityGateSpec()
+    bad_peel = _dummy_tape(SkillKind.PEEL_LONG_FIXED, hz_ratio=0.72)
+    ok_bad, reasons_bad = evaluate_quality_gate(bad_peel, gate)
+    assert not ok_bad and any("soft_zone_brace_violation" in r for r in reasons_bad)
+    assert not _compute_safety_envelope_ok(bad_peel, bad_peel.metrics, gate)
+
+    good_peel = _dummy_tape(SkillKind.PEEL_LONG_FIXED, hz_ratio=0.98)
+    ok_good, reasons_good = evaluate_quality_gate(good_peel, gate)
+    assert ok_good, f"Expected pass, got {reasons_good}"
+    assert _compute_safety_envelope_ok(good_peel, good_peel.metrics, gate)
+
+    funnel_tape = _dummy_tape(SkillKind.FUNNEL_WEST_ALIGN, hz_ratio=0.0)
+    ok_fun, reasons_fun = evaluate_quality_gate(funnel_tape, gate)
+    assert ok_fun, f"Funnel must be exempt from hard-zone brace gate: {reasons_fun}"

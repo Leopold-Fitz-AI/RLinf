@@ -270,6 +270,41 @@ def silicone_back_brace_orientation(
     return np.column_stack([x_dir, y_dir, z_dir])
 
 
+# 45-deg distal-back silicone bevel contact center in L/R_tcp frame at pitch=-47.0 deg:
+# preserves wide flat-face torsional grip and deterministic replay while lifting
+# silicone_back_col +2.0 mm above adjacent ridges outside recessed hard bosses.
+SILICONE_BEVEL_OFFSET_IN_TCP = np.array([-0.02200, 0.0, 0.01100], dtype=np.float64)
+BEVEL_BRACE_PITCH_RAD: float = -math.radians(47.0)
+
+
+def bevel_brace_orientation(
+    surface_normal: np.ndarray,
+    side: str,
+    forward_hint: np.ndarray | None = None,
+    pitch_rad: float = BEVEL_BRACE_PITCH_RAD,
+    robot_fwd: np.ndarray | None = None,
+    robot_left: np.ndarray | None = None,
+    env: Any | None = None,
+    base_yaw: float | None = None,
+) -> np.ndarray:
+    """Closed-jaw 45-deg front-bevel silicone press orientation (C2b ``+X_pgc`` UP).
+
+    Pitches the gripper ``~40 deg`` downward so the 45-deg silicone bevel
+    (``n_pgc = (-0.707, 0, +0.707)``) contacts the tank hard boss flat with closed
+    30.4 mm jaws while keeping the dorsal C2b camera aimed skyward.
+    """
+    return silicone_back_brace_orientation(
+        surface_normal,
+        side,
+        forward_hint=forward_hint,
+        pitch_rad=pitch_rad,
+        robot_fwd=robot_fwd,
+        robot_left=robot_left,
+        env=env,
+        base_yaw=base_yaw,
+    )
+
+
 def clamp_orientation(
     n_out: np.ndarray,
     n_sheet: np.ndarray,
@@ -1430,6 +1465,32 @@ class GuardedDiffIK:
             robot_left=rl,
         )
 
+    def bevel_brace_orientation(
+        self,
+        surface_normal: np.ndarray,
+        side: str,
+        forward_hint: np.ndarray | None = None,
+        pitch_rad: float = BEVEL_BRACE_PITCH_RAD,
+        robot_fwd: np.ndarray | None = None,
+        robot_left: np.ndarray | None = None,
+        use_scratch_qpos: bool = False,
+    ) -> np.ndarray:
+        """Equivariant ``bevel_brace_orientation`` using live or scratch base frame."""
+        if robot_fwd is None or robot_left is None:
+            _, u_fwd, u_left, _ = self.get_base_frame(use_scratch_qpos=use_scratch_qpos)
+            rf = u_fwd if robot_fwd is None else robot_fwd
+            rl = u_left if robot_left is None else robot_left
+        else:
+            rf, rl = robot_fwd, robot_left
+        return bevel_brace_orientation(
+            surface_normal,
+            side,
+            forward_hint=forward_hint,
+            pitch_rad=pitch_rad,
+            robot_fwd=rf,
+            robot_left=rl,
+        )
+
     def pad_brace_orientation(
         self,
         surface_normal: np.ndarray,
@@ -1462,8 +1523,15 @@ class GuardedDiffIK:
         target_rot: np.ndarray | None,
         site_kind: str,
         use_scratch_qpos: bool = True,
+        *,
+        prefer_current_q: bool = False,
     ) -> np.ndarray:
-        """Pick the ergonomic wrist-roll variant closest to ``target_rot``."""
+        """Pick the ergonomic wrist-roll variant closest to ``target_rot``.
+
+        When ``prefer_current_q=True`` (used for bevel/back bracing), includes the
+        live arm posture and penalizes large ``j4`` flips from the current branch so
+        the wrist avoids gratuitous 180-deg rollovers during brace approach.
+        """
         if target_rot is None:
             return self.ergo_seed[side]
         m = self.model
@@ -1474,15 +1542,18 @@ class GuardedDiffIK:
         saved_q = d.qpos[qadr].copy()
         site = self._site_id(side, site_kind)
         best_q = self.ergo_seed[side]
-        best_tr = -1e9
+        best_score = -1e9
         for cand in self._alt_wrist_seeds[side]:
             d.qpos[qadr] = cand
             mujoco.mj_kinematics(m, d)
             cur_r = d.site_xmat[site].reshape(3, 3)
             # Maximize trace(target_rot @ cur_r.T) == sum(target_rot * cur_r).
             tr = float(np.sum(target_rot * cur_r))
-            if tr > best_tr:
-                best_tr = tr
+            score = (
+                tr - 0.15 * abs(float(cand[4] - saved_q[4])) if prefer_current_q else tr
+            )
+            if score > best_score:
+                best_score = score
                 best_q = cand
         d.qpos[qadr] = saved_q
         return best_q
@@ -2113,11 +2184,11 @@ class GuardedDiffIK:
         out_s = R_tank @ ft["out_start"]
         p_lip_m = p_tank + R_tank @ ft["lip_mid"]
         out_m = R_tank @ ft["out_mid"]
-        # Use collision-hull raycast on verified flat-crown zone when available to avoid visual Z bias.
+        # Use collision-hull raycast on CAD-registered same-side Stage-1 hard boss zone.
         if flash_side == "pos_y":
-            brace_loc_xy = (0.05, 0.20)
+            brace_loc_xy = (-0.168, 0.406)
         else:
-            brace_loc_xy = (0.06, -0.28)
+            brace_loc_xy = (0.1065, -0.374)
         ray_hit = (
             self.env.raycast_tank_surface_local(
                 brace_loc_xy[0], brace_loc_xy[1], data=d
@@ -2131,14 +2202,10 @@ class GuardedDiffIK:
             p_brace = p_tank + R_tank @ bt[0]
             n_brace = R_tank @ bt[1]
 
-        # Robot shoulder positions in scratch.
+        # Robot shoulder positions in scratch. Stage-1 peeling is always R peel + L brace.
         p_sh_l = d.xpos[self.shoulder_body_id["L"]]
         p_sh_r = d.xpos[self.shoulder_body_id["R"]]
-        right_axis = _normalize(p_sh_r - p_sh_l, u_right)
-        if float(np.dot(p_lip_s - p_brace, right_axis)) >= 0.0:
-            peel_arm, brace_arm = "R", "L"
-        else:
-            peel_arm, brace_arm = "L", "R"
+        peel_arm, brace_arm = "R", "L"
 
         # Fast shoulder-to-target Euclidean pre-check (Cruzr S2 max reach ~0.88 m).
         p_sh_peel = p_sh_r if peel_arm == "R" else p_sh_l
@@ -2146,29 +2213,31 @@ class GuardedDiffIK:
         dist_peel_s = float(np.linalg.norm(p_lip_s - p_sh_peel))
         dist_peel_m = float(np.linalg.norm(p_lip_m - p_sh_peel))
         dist_brace = float(np.linalg.norm(p_brace - p_sh_brace))
-        if dist_peel_s > 0.86 or dist_peel_m > 0.86 or dist_brace > 0.84:
+        if dist_peel_s > 0.86 or dist_peel_m > 0.86 or dist_brace > 0.86:
             return False, {
                 "dist_peel_start_m": dist_peel_s,
                 "dist_peel_mid_m": dist_peel_m,
                 "dist_brace_m": dist_brace,
             }
 
-        # Solve brace pad IK (flat silicone pad pressing raycasted tank crown).
-        rot_brace = pad_brace_orientation(
+        # Solve closed-jaw 45-deg front-bevel brace IK on the raycasted hard boss zone.
+        fwd_brace = _normalize(0.88 * u_fwd - 0.47 * u_left)
+        rot_brace = bevel_brace_orientation(
             n_brace,
             brace_arm,
-            jaw_lift_rad=0.04,
+            forward_hint=fwd_brace,
             robot_fwd=u_fwd,
             robot_left=u_left,
         )
+        p_brace_tcp = p_brace - rot_brace @ SILICONE_BEVEL_OFFSET_IN_TCP
         q_seed_brace = self._best_wrist_seed(
-            brace_arm, rot_brace, "pad", use_scratch_qpos=True
+            brace_arm, rot_brace, "tcp", use_scratch_qpos=True
         )
         res_brace = self.solve_arm_ik(
             brace_arm,
-            p_brace + 0.010 * n_brace,
+            p_brace_tcp + 0.010 * n_brace,
             rot_brace,
-            site_kind="pad",
+            site_kind="tcp",
             q_init=q_seed_brace,
             rot_weight=0.35,
             max_iters=22,
@@ -2176,7 +2245,7 @@ class GuardedDiffIK:
             rot_tol_rad=0.10,
             check_clearance=True,
             allow_tank_contact=True,
-            safe_margin=0.010,
+            safe_margin=0.008,
             max_step_rad=0.22,
             use_scratch_qpos=True,
             allow_reseed=True,

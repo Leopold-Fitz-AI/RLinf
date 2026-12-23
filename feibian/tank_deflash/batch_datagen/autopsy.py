@@ -267,6 +267,21 @@ def _find_first_violation(
 
     if tilt > g.max_tank_tilt_deg:
         return _make_viol("tilt", "-", "-", 0.0)
+    if g.require_hard_zone_brace and not cam_exempt:
+        hz_sum = float(getattr(env, "_hard_zone_brace_fn_sum", 0.0))
+        sz_sum = float(getattr(env, "_soft_zone_brace_fn_sum", 0.0))
+        hz_tot = hz_sum + sz_sum
+        if hz_tot > 100.0 and (hz_sum / hz_tot) < g.min_hard_zone_brace_fn_ratio:
+            return _make_viol(
+                "soft_zone_brace",
+                "gripper",
+                "tank_soft_shell",
+                0.0,
+                hard_zone_brace_fn_ratio=round(hz_sum / hz_tot, 4),
+                soft_zone_brace_peak_fn_n=round(
+                    float(getattr(env, "_soft_zone_brace_peak_fn_n", 0.0)), 2
+                ),
+            )
     return None
 
 
@@ -357,6 +372,7 @@ def _run_one_autopsy(
         "conv": int(m.get("robot_conveyor_contacts", 0)),
         "plc": int(m.get("robot_plc_contacts", 0)),
         "self_c": int(m.get("robot_self_contacts", 0)),
+        "hz_ratio": round(float(m.get("hard_zone_brace_fn_ratio", 1.0)), 4),
         "first_violation": first_viol,
         "wall_s": round(time.perf_counter() - t0, 2),
     }

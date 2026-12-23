@@ -807,6 +807,18 @@ def evaluate_quality_gate(
             f"camera_flash_peak_exceeded:{camera_flash_peak_n:.2f}N>{gate.max_camera_flash_peak_n:.2f}N"
         )
 
+    if gate.require_hard_zone_brace and spec.skill not in (
+        SkillKind.FUNNEL_SOUTH_DROP,
+        SkillKind.FUNNEL_WEST_ALIGN,
+        SkillKind.ALIGN_SOUTH_FIXED,
+    ):
+        hz_tot = float(metrics.get("hard_zone_brace_total_fn_n", 0.0) or 0.0)
+        hz_ratio = float(metrics.get("hard_zone_brace_fn_ratio", 1.0))
+        if hz_tot > 0.0 and hz_ratio < gate.min_hard_zone_brace_fn_ratio:
+            reasons.append(
+                f"soft_zone_brace_violation:hz_ratio={hz_ratio:.3f}<{gate.min_hard_zone_brace_fn_ratio:.2f}"
+            )
+
     if gate.require_no_ear_premature_break and bool(
         metrics.get("ear_premature_break", False)
     ):
@@ -964,13 +976,27 @@ def _run_verify_tape_replay_body(
 ) -> dict[str, Any]:
     env.reset_episode(spec)
 
-    # 2. Restore exact recorded initial physics state and resync controllers/buffers.
-    env.data.qpos[:] = np.asarray(tape.init_qpos, dtype=np.float64)
-    env.data.qvel[:] = np.asarray(tape.init_qvel, dtype=np.float64)
-    env.data.eq_active[:] = np.asarray(tape.init_eq_active, dtype=np.uint8)
-    mujoco.mj_forward(env.model, env.data)
-    if hasattr(env, "sync_controllers_to_current_state"):
-        env.sync_controllers_to_current_state()
+    # 2. Restore recorded initial physics state ONLY when it differs from fresh reset_episode()
+    # (e.g., mid-episode snapshot branches); skipping redundant sync_controllers_to_current_state()
+    # on full episodes preserves bit-exact post-settle MIT lag buffers and gripper filter state.
+    init_qpos_arr = np.asarray(tape.init_qpos, dtype=np.float64)
+    init_qvel_arr = np.asarray(tape.init_qvel, dtype=np.float64)
+    init_eq_arr = np.asarray(tape.init_eq_active, dtype=np.uint8)
+    state_matches_reset = (
+        init_qpos_arr.shape == env.data.qpos.shape
+        and init_qvel_arr.shape == env.data.qvel.shape
+        and init_eq_arr.shape == env.data.eq_active.shape
+        and float(np.max(np.abs(env.data.qpos - init_qpos_arr))) <= 1e-12
+        and float(np.max(np.abs(env.data.qvel - init_qvel_arr))) <= 1e-12
+        and bool(np.array_equal(env.data.eq_active.astype(np.uint8), init_eq_arr))
+    )
+    if not state_matches_reset:
+        env.data.qpos[:] = init_qpos_arr
+        env.data.qvel[:] = init_qvel_arr
+        env.data.eq_active[:] = init_eq_arr
+        mujoco.mj_forward(env.model, env.data)
+        if hasattr(env, "sync_controllers_to_current_state"):
+            env.sync_controllers_to_current_state()
 
     # 3. Precompute recorded L/R TCP trajectories via scratch MjData FK (no live state mutation).
     scratch = mujoco.MjData(env.model)

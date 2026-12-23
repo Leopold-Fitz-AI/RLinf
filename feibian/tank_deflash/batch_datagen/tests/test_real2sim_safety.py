@@ -1571,8 +1571,10 @@ def test_phase2_0980_dynamics_cutover_and_metal_jaw_solref() -> None:
     )
     silicone_names = (
         "L_jaw1_silicone_flank_shank_col",
+        "L_jaw1_silicone_bevel_col",
         "L_side_palm_pad_col",
         "R_jaw2_silicone_flank_pad_col",
+        "R_jaw2_silicone_bevel_col",
     )
 
     env95 = CalibratedDeflashEnv(
@@ -1585,7 +1587,7 @@ def test_phase2_0980_dynamics_cutover_and_metal_jaw_solref() -> None:
         assert env95._mit_delay_steps == 4
         assert all(float(v) < 0.25 for v in env95._mit_armature_7)
         assert len(env95._metal_jaw_gids) == 28
-        assert len(env95._silicone_pad_gids) == 22
+        assert len(env95._silicone_pad_gids) == 26
         for gname in metal_names:
             gid = mujoco.mj_name2id(env95.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
             assert env95.model.geom_solref[gid, 0] == pytest.approx(0.008, abs=1e-6)
