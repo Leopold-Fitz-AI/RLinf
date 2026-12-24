@@ -666,15 +666,24 @@ def evaluate_quality_gate(
     ):
         _check_finite_array(field_name, arr, reasons)
 
+    spec = tape.spec
     if n_steps >= 2 and np.all(np.isfinite(tape.sim_time)):
         dt = np.diff(tape.sim_time)
         if np.any(dt <= 0.0):
             reasons.append("non_monotonic_sim_time")
         duration_s = float(tape.sim_time[-1] - tape.sim_time[0])
-        if duration_s > gate.max_episode_duration_s:
-            reasons.append(
-                f"duration_exceeded:{duration_s:.2f}s>{gate.max_episode_duration_s:.2f}s"
-            )
+        is_chained = spec.skill in (
+            SkillKind.CHAINED_SOUTH_CYCLE,
+            SkillKind.CHAINED_WEST_CYCLE,
+            SkillKind.FULL_STATION_CYCLE,
+        )
+        max_dur_s = (
+            gate.max_episode_duration_chained_s
+            if is_chained
+            else gate.max_episode_duration_s
+        )
+        if duration_s > max_dur_s:
+            reasons.append(f"duration_exceeded:{duration_s:.2f}s>{max_dur_s:.2f}s")
 
     # Verify real arm torques were recorded (never placeholder zeros).
     if n_steps > 0 and np.all(np.isfinite(tape.tau_arm)):
@@ -685,7 +694,6 @@ def evaluate_quality_gate(
                 f"zero_or_constant_tau_arm:var={tau_var:.3e},max={tau_max:.3e}"
             )
 
-    spec = tape.spec
     metrics = tape.metrics
 
     # Cross-check external force, actuator j4..j6 wrist torque, and external F/T moment separately.

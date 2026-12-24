@@ -308,7 +308,7 @@ class TwoStageShortConfig:
     stage1_split_seams: int = 8
     stage1_max_steps: int = 320
     stage2_max_steps: int = 580
-    stage2_max_regrasps: int = 2
+    stage2_max_regrasps: int = 3
 
     # CAD-registered same-side hard boss zones:
     # Stage 1 (R peels right -X): L braces right hard boss short_X_B.

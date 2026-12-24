@@ -437,6 +437,7 @@ class QualityGateSpec:
     max_replay_tcp_rmse_mm: float = 5.0
     min_episode_steps_50hz: int = 40
     max_episode_duration_s: float = 80.0
+    max_episode_duration_chained_s: float = 115.0
     require_no_ear_premature_break: bool = True
     require_no_pos_y_sheet_tear: bool = True
     require_funnel_in_basin: bool = True

@@ -2560,7 +2560,7 @@ class PlanarSE2Funnel:
                         did_stroke = True
 
             if not did_stroke and self._bimanual_se2_pinch(
-                basin, q_ready, step_cb, max_ticks=300 if cycle == 0 else 190
+                basin, q_ready, step_cb, max_ticks=480 if cycle == 0 else 240
             ):
                 strokes_used += 1
                 did_stroke = True

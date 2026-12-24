@@ -980,6 +980,8 @@ class BimanualBrace:
             # needs th+0.46 m to clear the 0.29 m central tank dome during cross-tank transit.
             if arm == "R" and flash_side == "neg_y":
                 z_hov = max(float(p_site_tgt[2]) + 0.12, th + 0.46)
+            elif arm == "L" and flash_side == "pos_y":
+                z_hov = min(max(float(p_site_tgt[2]) + 0.065, th + 0.385), th + 0.400)
             else:
                 z_hov = min(max(float(p_site_tgt[2]) + 0.065, th + 0.39), th + 0.425)
         else:
@@ -1006,7 +1008,10 @@ class BimanualBrace:
                     and (side_sgn * left_hov < 0.05)
                 )
                 if crosses_midline:
-                    p_pre_cross = base_pos + 0.62 * u_fwd + (0.28 * side_sgn) * u_left
+                    fwd_pre = 0.66 if flash_side == "pos_y" else 0.62
+                    p_pre_cross = (
+                        base_pos + fwd_pre * u_fwd + (0.28 * side_sgn) * u_left
+                    )
                     p_pre_cross[2] = th + 0.35
                     q_elb_dn = np.array(
                         [
@@ -1203,9 +1208,7 @@ class BimanualBrace:
                         max_dq_rad=0.050,
                         allow_tank_contact=False,
                         safe_margin=0.034,
-                        stop_on_force_n=12.0
-                        if (arm == "R" and flash_side == "neg_y")
-                        else None,
+                        stop_on_force_n=12.0 if flash_side == "neg_y" else None,
                         hold_other_arm_q=hold_other_arm_q,
                     )
             if not used_elbow_down_joint:
@@ -1227,9 +1230,7 @@ class BimanualBrace:
                     max_dq_rad=0.055,
                     allow_tank_contact=False,
                     safe_margin=0.030,
-                    stop_on_force_n=12.0
-                    if (arm == "R" and flash_side == "neg_y")
-                    else None,
+                    stop_on_force_n=12.0 if flash_side == "neg_y" else None,
                     hold_other_arm_q=hold_other_arm_q,
                 )
                 p_after_hov, _ = self.env.get_site_pose(self._active_site_id(arm))
