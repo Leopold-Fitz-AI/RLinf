@@ -1,0 +1,88 @@
+{
+  "design_name": "LPG-300-60 90-deg Truncated Micro-Pyramid Staggered Jaws (P4.0 / W0.8 / Phase 2.0mm)",
+  "source_cad": "feibian/夹爪/最新夹爪-指头.stp",
+  "exports": {
+    "paired_dropin_step": "feibian/夹爪/齿形优化_90度截顶微金字塔_P4_顶0.8/最新夹爪-指头_90度截顶微金字塔_P4_顶0.8_左右配对.step",
+    "left_single_step": "feibian/夹爪/齿形优化_90度截顶微金字塔_P4_顶0.8/最新夹爪-左指_90度截顶微金字塔_P4_顶0.8_相位0.step",
+    "right_single_step": "feibian/夹爪/齿形优化_90度截顶微金字塔_P4_顶0.8/最新夹爪-右指_90度截顶微金字塔_P4_顶0.8_错位2.0mm.step"
+  },
+  "tooth_spec_mm": {
+    "pattern": "90-degree truncated square micro-pyramids (standard 90-deg V-mill, 45-deg draft)",
+    "pitch_mm": [
+      4.0,
+      4.0
+    ],
+    "crest_flat_mm": [
+      0.8,
+      0.8
+    ],
+    "depth_h_mm": 1.6,
+    "included_flank_angle_deg": 90.0,
+    "perimeter_transition_fillet_mm": 1.7,
+    "left_right_stagger_mm": [
+      2.0,
+      2.0
+    ],
+    "max_theoretical_interlock_depth_mm": 1.2,
+    "tip_datum_z_left_mm": 283.373,
+    "tip_datum_z_right_mm": 273.225,
+    "surface_finish_recommendation": "7075-T6 fine deburr / R0.15 crest-edge break + Type III hard anodize with PTFE impregnation"
+  },
+  "geometry_audit": {
+    "left_brep_valid": true,
+    "right_brep_valid": true,
+    "left_faces": 745,
+    "right_faces": 732,
+    "left_bbox_lpg_open_mm": [
+      -44.0004,
+      19.0002,
+      -73.5488,
+      -16.0004,
+      114.0002,
+      29.9999
+    ],
+    "right_bbox_lpg_open_mm": [
+      15.9997,
+      19.0002,
+      -73.5488,
+      43.9997,
+      114.0002,
+      14.9999
+    ],
+    "open_tip_gap_mm": 54.0,
+    "mounting_holes_count_each": 3,
+    "mounting_holes_drift_mm": 0.0,
+    "left_crests": {
+      "full_crest_count": 91,
+      "partial_edge_crest_count": 14,
+      "total_crest_flat_area_mm2": 61.231,
+      "avg_full_crest_dx_mm": 0.8,
+      "avg_full_crest_dy_mm": 0.8
+    },
+    "right_crests": {
+      "full_crest_count": 89,
+      "partial_edge_crest_count": 13,
+      "total_crest_flat_area_mm2": 59.848,
+      "avg_full_crest_dx_mm": 0.8,
+      "avg_full_crest_dy_mm": 0.8
+    }
+  },
+  "mass_7075_t6_g": {
+    "baseline_one_jaw_g": 155.79,
+    "opt_left_jaw_g": 164.86,
+    "opt_right_jaw_g": 164.85,
+    "opt_pair_g": 329.71
+  },
+  "interference_audit": {
+    "opt_L_open_vs_housing_cm3": 0.0,
+    "opt_R_open_vs_housing_cm3": 0.0,
+    "opt_L_open_vs_rack_L_cm3": 0.0,
+    "opt_R_open_vs_rack_R_cm3": 0.0,
+    "opt_L_closed_vs_housing_cm3": 0.0,
+    "opt_R_closed_vs_housing_cm3": 0.0,
+    "opt_L_closed_vs_opt_R_closed_10mm_gap_cm3": 0.0,
+    "opt_L_touch_vs_opt_R_touch_0p1mm_gap_cm3": 0.0,
+    "opt_L_vs_opt_R_interlock_0p6mm_overlap_cm3": 0.0,
+    "opt_L_vs_opt_R_interlock_1p1mm_overlap_cm3": 0.0
+  }
+}
