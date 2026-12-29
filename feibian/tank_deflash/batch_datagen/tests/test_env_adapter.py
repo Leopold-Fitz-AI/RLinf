@@ -559,14 +559,35 @@ def test_geometry_queries_and_safety_metrics() -> None:
             "robot_self_contacts",
             "metal_tank_contacts",
             "non_hand_tank_contacts",
+            "robot_tank_contacts",
+            "align_phase_robot_tank_contacts",
+            "robot_tank_peak_n",
             "clamped_break_ratio",
+            "neg_y_removed",
+            "init_broken_neg_y",
             "broken_neg_y",
             "total_neg_y",
             "broken_pos_y",
             "total_pos_y",
+            "max_norm_seam_damage_pos_y",
+            "max_norm_seam_damage_neg_y",
+            "from_chute",
+            "chute_broken_during_slide",
+            "chute_arrival_accepted",
+            "chute_settled_pose_xy_yaw_deg",
+            "chute_slide_duration_s",
             "ear_premature_break",
             "pos_y_sheet_tear",
             "camera_flash_peak_n",
+            "camera_all_peak_n",
+            "camera_all_peak_max_n",
+            "align_phase_camera_all_peak_max_n",
+            "min_camera_clearance_mm",
+            "min_camera_clearance_pair",
+            "min_wrist_camera_clearance_mm",
+            "min_wrist_camera_clearance_pair",
+            "tank_supported_on_table",
+            "tank_unsupported_steps",
             "hard_zone_brace_fn_ratio",
             "hard_zone_brace_total_fn_n",
             "soft_zone_brace_peak_fn_n",
@@ -1939,3 +1960,354 @@ def test_tank_hard_zones_bevel_orientation_and_quality_gate() -> None:
     funnel_tape = _dummy_tape(SkillKind.FUNNEL_WEST_ALIGN, hz_ratio=0.0)
     ok_fun, reasons_fun = evaluate_quality_gate(funnel_tape, gate)
     assert ok_fun, f"Funnel must be exempt from hard-zone brace gate: {reasons_fun}"
+
+
+def test_flash_pull_west_neg_y_removal_and_strict_gates() -> None:
+    """Verify Recipe-A neg_y removal, snapshot roundtrip, equivariant basin, and strict flash-pull gates."""
+    import json
+
+    from feibian.tank_deflash.batch_datagen.config import (
+        CAM_FLASH_EXEMPT_SKILLS,
+        HARD_ZONE_BRACE_EXEMPT_SKILLS,
+        BatchGenConfig,
+        QualityGateSpec,
+    )
+    from feibian.tank_deflash.batch_datagen.orchestrator import (
+        _compute_safety_envelope_ok,
+    )
+    from feibian.tank_deflash.batch_datagen.sampler import FeasibleStratifiedSampler
+    from feibian.tank_deflash.batch_datagen.tape import (
+        CompactPhysicsTape,
+        evaluate_quality_gate,
+    )
+
+    assert SkillKind.FLASH_PULL_WEST_ALIGN not in CAM_FLASH_EXEMPT_SKILLS
+    assert SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE not in CAM_FLASH_EXEMPT_SKILLS
+    assert SkillKind.FLASH_PULL_SOUTH_ALIGN not in CAM_FLASH_EXEMPT_SKILLS
+    assert SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE not in CAM_FLASH_EXEMPT_SKILLS
+    assert SkillKind.FLASH_PULL_WEST_ALIGN in HARD_ZONE_BRACE_EXEMPT_SKILLS
+    assert SkillKind.FLASH_PULL_SOUTH_ALIGN in HARD_ZONE_BRACE_EXEMPT_SKILLS
+    assert SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE not in HARD_ZONE_BRACE_EXEMPT_SKILLS
+    assert SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE not in HARD_ZONE_BRACE_EXEMPT_SKILLS
+
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_90CM, control_mode=ControlMode.MIT_PHASE4
+    )
+    try:
+        # Equivariant West basin shifts center_y when base_se2 is passed and keeps 0.0 when None
+        b_def = env.station_spec.get_basin(SkillKind.FLASH_PULL_WEST_ALIGN)
+        b_sh = env.station_spec.get_basin(
+            SkillKind.FLASH_PULL_WEST_ALIGN, base_se2=(-0.132, -0.25, 0.0)
+        )
+        assert b_def.center_y == pytest.approx(0.0, abs=1e-9)
+        assert b_sh.center_y == pytest.approx(-0.25, abs=1e-9)
+        assert b_sh.center_x == pytest.approx(0.845, abs=1e-9)
+
+        # Sampler sets neg_y_removed=True, fixed west_base_se2=(-0.132, 0.0, 0.0), recovery=NONE
+        cfg = BatchGenConfig(
+            out_dir="/tmp/test_fp_sampler",
+            station=StationKind.FRONT_90CM,
+            skills=(SkillKind.FLASH_PULL_WEST_ALIGN,),
+            control_mode=ControlMode.MIT_PHASE4,
+            num_episodes=4,
+            base_seed=42,
+        )
+        sp_sampled = FeasibleStratifiedSampler(cfg).sample_specs(4)
+        assert len(sp_sampled) == 4
+        for s in sp_sampled:
+            assert s.neg_y_removed is True
+            assert s.base_se2 == (-0.132, 0.0, 0.0)
+            assert 0.80 <= s.tank_x <= 1.00
+            assert -0.50 <= s.tank_y <= -0.20
+
+        # South flash-pull sampler sets from_chute=True with calibrated chute DR bounds
+        cfg_south = BatchGenConfig(
+            out_dir="/tmp/test_fp_south_sampler",
+            station=StationKind.FRONT_90CM,
+            skills=(
+                SkillKind.FLASH_PULL_SOUTH_ALIGN,
+                SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
+            ),
+            control_mode=ControlMode.MIT_PHASE4,
+            num_episodes=4,
+            base_seed=43,
+        )
+        sp_south_sampled = FeasibleStratifiedSampler(cfg_south).sample_specs(4)
+        assert len(sp_south_sampled) == 4
+        for s in sp_south_sampled:
+            assert s.from_chute is True
+            assert s.neg_y_removed is False
+            assert -0.10 <= s.chute_dx_m <= 0.06
+            assert -0.16 <= s.chute_ds_m <= 0.08
+            assert -8.0 <= s.chute_dyaw_deg <= 8.0
+            assert s.chute_friction == pytest.approx(0.38, abs=1e-9)
+            assert s.base_se2 is not None
+            assert s.base_se2[0] == pytest.approx(0.90, abs=1e-9)
+            assert s.base_se2[1] == pytest.approx(-1.352, abs=1e-9)
+            # Round-trip serialization + backward compatibility when chute keys are absent
+            raw_d = s.to_dict()
+            s_rt = EpisodeSpec.from_dict(raw_d)
+            assert s_rt.from_chute is True
+            assert s_rt.chute_dx_m == pytest.approx(s.chute_dx_m, abs=1e-9)
+            assert s_rt.chute_ds_m == pytest.approx(s.chute_ds_m, abs=1e-9)
+            assert s_rt.chute_dyaw_deg == pytest.approx(s.chute_dyaw_deg, abs=1e-9)
+            assert s_rt.chute_friction == pytest.approx(0.38, abs=1e-9)
+            for k_ch in (
+                "from_chute",
+                "chute_dx_m",
+                "chute_ds_m",
+                "chute_dyaw_deg",
+                "chute_friction",
+            ):
+                raw_d.pop(k_ch)
+            s_legacy = EpisodeSpec.from_dict(raw_d)
+            assert s_legacy.from_chute is False
+            assert s_legacy.chute_friction == pytest.approx(0.38, abs=1e-9)
+
+        # Recipe-A neg_y removal inside reset_episode: zero model mutation, bit-exact snapshot, episode-delta broken_neg_y
+        sp = EpisodeSpec(
+            episode_id=10,
+            seed=10,
+            parent_episode_id=10,
+            skill=SkillKind.FLASH_PULL_WEST_ALIGN,
+            station=StationKind.FRONT_90CM,
+            control_mode=ControlMode.MIT_PHASE4,
+            tank_x=0.845,
+            tank_y=-0.30,
+            tank_yaw_rad=0.0,
+            base_se2=(-0.132, -0.05, 0.0),
+            neg_y_removed=True,
+        )
+        env.reset_episode(sp)
+        snap = env.snapshot_state()
+        for _ in range(5):
+            env.step_control(n_substeps=10, phase=SkillPhase.ALIGN_TANK)
+        m1 = env.get_safety_metrics()
+        assert m1["neg_y_removed"] is True
+        assert m1["init_broken_neg_y"] == 33
+        assert m1["broken_neg_y"] == 0
+        assert m1["broken_pos_y"] == 0
+        assert m1["robot_tank_contacts"] == 0
+        assert m1["camera_all_peak_max_n"] == 0.0
+        assert m1["tank_supported_on_table"] is True
+        assert m1["tank_unsupported_steps"] == 0
+        assert m1["min_wrist_camera_clearance_mm"] is not None
+        assert float(m1["min_wrist_camera_clearance_mm"]) > 20.0
+        assert m1["safety_envelope_ok"] is True
+
+        # Snapshot/restore bit-exactness with neg_y removed
+        qpos_ref = env.data.qpos.copy()
+        env.restore_state(snap)
+        for _ in range(5):
+            env.step_control(n_substeps=10, phase=SkillPhase.ALIGN_TANK)
+        np.testing.assert_array_equal(env.data.qpos, qpos_ref)
+
+        # Episode-delta clamped_break_ratio stays 1.0 when pos_y is peeled with neg_y pre-removed
+        env.task._clamped_breaks["pos_y"] = 21
+        for eq in env.task.seam_eqs["pos_y"]:
+            env.data.eq_active[eq] = 0
+        m_peeled = env.get_safety_metrics()
+        assert m_peeled["broken_neg_y"] == 0
+        assert m_peeled["broken_pos_y"] == 21
+        assert m_peeled["clamped_break_ratio"] == pytest.approx(1.0, abs=1e-6)
+    finally:
+        env.close()
+
+    # Strict QualityGate + orchestrator safety envelope reject every single flash-pull violation
+    def _fp_tape(
+        metric_overrides: dict[str, object] | None = None,
+        n_steps: int = 100,
+    ) -> CompactPhysicsTape:
+        sp_t = EpisodeSpec(
+            episode_id=1,
+            seed=1,
+            parent_episode_id=1,
+            skill=SkillKind.FLASH_PULL_WEST_ALIGN,
+            station=StationKind.FRONT_90CM,
+            control_mode=ControlMode.MIT_PHASE4,
+            tank_x=0.845,
+            tank_y=-0.30,
+            tank_yaw_rad=0.0,
+            neg_y_removed=True,
+        )
+        base_m: dict[str, object] = {
+            "peak_ext_force_max": 25.0,
+            "peak_brace_force": 0.0,
+            "peak_wrist_j4_j6_torque_nm": 14.0,
+            "peak_wrist_torque_nm": 14.0,
+            "max_tank_tilt_deg": 0.2,
+            "robot_table_contacts": 0,
+            "robot_conveyor_contacts": 0,
+            "robot_plc_contacts": 0,
+            "robot_self_contacts": 0,
+            "metal_tank_contacts": 0,
+            "non_hand_tank_contacts": 0,
+            "robot_tank_contacts": 0,
+            "camera_flash_peak_n": {},
+            "camera_all_peak_max_n": 0.0,
+            "max_norm_seam_damage_pos_y": 0.1,
+            "tank_supported_on_table": True,
+            "tank_unsupported_steps": 0,
+            "broken_neg_y": 0,
+            "total_neg_y": 33,
+            "broken_pos_y": 0,
+            "total_pos_y": 21,
+            "funnel_in_basin": True,
+            "safety_envelope_ok": True,
+        }
+        if metric_overrides:
+            base_m.update(metric_overrides)
+        tau = np.linspace(1.0, 2.0, n_steps * 14, dtype=np.float32).reshape(n_steps, 14)
+        return CompactPhysicsTape(
+            sim_time=np.arange(1, n_steps + 1, dtype=np.float64) * 0.02,
+            qpos=np.zeros((n_steps, 14), dtype=np.float32),
+            qvel=np.zeros((n_steps, 14), dtype=np.float32),
+            q_arm=np.zeros((n_steps, 14), dtype=np.float32),
+            qd_arm=np.zeros((n_steps, 14), dtype=np.float32),
+            tau_arm=tau,
+            q_cmd=np.zeros((n_steps, 14), dtype=np.float32),
+            grip_state=np.zeros((n_steps, 2), dtype=np.float32),
+            grip_cmd=np.zeros((n_steps, 2), dtype=np.float32),
+            ft_ext_L=np.zeros((n_steps, 6), dtype=np.float32),
+            ft_ext_R=np.zeros((n_steps, 6), dtype=np.float32),
+            eq_active=np.zeros((n_steps, 69), dtype=np.uint8),
+            phase_id=np.full((n_steps,), int(SkillPhase.ALIGN_TANK), dtype=np.uint8),
+            init_qpos=np.zeros(14, dtype=np.float64),
+            init_qvel=np.zeros(14, dtype=np.float64),
+            init_eq_active=np.zeros(69, dtype=np.uint8),
+            spec_json=json.dumps(sp_t.to_dict()),
+            metrics_json=json.dumps(base_m),
+        )
+
+    gate = QualityGateSpec()
+    ok_clean, r_clean = evaluate_quality_gate(_fp_tape(), gate)
+    assert ok_clean, f"Clean flash_pull_west_align should pass: {r_clean}"
+    assert _compute_safety_envelope_ok(_fp_tape(), _fp_tape().metrics, gate) is True
+
+    for overrides, expected_tok, n_st in (
+        ({"robot_tank_contacts": 1}, "robot_tank_contacts:", 100),
+        ({"camera_all_peak_max_n": 0.25}, "camera_all_contact_exceeded:", 100),
+        ({"peak_wrist_j4_j6_torque_nm": 18.5}, "peak_wrist_torque_exceeded:", 100),
+        ({"max_norm_seam_damage_pos_y": 1.0}, "seam_damage_exceeded:", 100),
+        ({"tank_supported_on_table": False}, "tank_not_supported_on_table", 100),
+        ({"tank_unsupported_steps": 2}, "tank_unsupported_steps:", 100),
+        ({}, "duration_exceeded:", 1600),
+    ):
+        t_bad = _fp_tape(overrides, n_steps=n_st)
+        ok_b, r_b = evaluate_quality_gate(t_bad, gate)
+        assert not ok_b and any(expected_tok in r for r in r_b), (
+            f"Expected {expected_tok!r} failure for {overrides}, got ok={ok_b} reasons={r_b}"
+        )
+        assert _compute_safety_envelope_ok(t_bad, t_bad.metrics, gate) is False
+
+    # Verify South flash-pull strict gates (35 s cap, neg_y seam damage, zero tank/cam contact)
+    def _south_fp_tape(
+        skill: SkillKind,
+        metric_overrides: dict[str, object] | None = None,
+        n_steps: int = 100,
+    ) -> CompactPhysicsTape:
+        sp_s = EpisodeSpec(
+            episode_id=2,
+            seed=2,
+            parent_episode_id=2,
+            skill=skill,
+            station=StationKind.FRONT_90CM,
+            control_mode=ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.43,
+            tank_yaw_rad=0.0,
+            from_chute=True,
+        )
+        is_chained = skill == SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE
+        base_m: dict[str, object] = {
+            "peak_ext_force_max": 25.0,
+            "peak_brace_force": 34.0 if is_chained else 0.0,
+            "peak_wrist_j4_j6_torque_nm": 19.0 if is_chained else 15.0,
+            "peak_wrist_torque_nm": 19.0 if is_chained else 15.0,
+            "max_tank_tilt_deg": 0.3,
+            "robot_table_contacts": 0,
+            "robot_conveyor_contacts": 0,
+            "robot_plc_contacts": 0,
+            "robot_self_contacts": 0,
+            "metal_tank_contacts": 0,
+            "non_hand_tank_contacts": 0,
+            "robot_tank_contacts": 0,
+            "align_phase_robot_tank_contacts": 0,
+            "camera_flash_peak_n": {},
+            "camera_all_peak_max_n": 0.0,
+            "align_phase_camera_all_peak_max_n": 0.0,
+            "max_norm_seam_damage_neg_y": 0.1,
+            "hard_zone_brace_total_fn_n": 500.0 if is_chained else 0.0,
+            "hard_zone_brace_fn_ratio": 0.99 if is_chained else 1.0,
+            "clamped_break_ratio": 1.0 if is_chained else 0.0,
+            "tank_supported_on_table": True,
+            "tank_unsupported_steps": 0,
+            "broken_neg_y": 33 if is_chained else 0,
+            "total_neg_y": 33,
+            "broken_pos_y": 0,
+            "total_pos_y": 21,
+            "funnel_in_basin": True,
+            "safety_envelope_ok": True,
+        }
+        if metric_overrides:
+            base_m.update(metric_overrides)
+        tau = np.linspace(1.0, 2.0, n_steps * 14, dtype=np.float32).reshape(n_steps, 14)
+        return CompactPhysicsTape(
+            sim_time=np.arange(1, n_steps + 1, dtype=np.float64) * 0.02,
+            qpos=np.zeros((n_steps, 14), dtype=np.float32),
+            qvel=np.zeros((n_steps, 14), dtype=np.float32),
+            q_arm=np.zeros((n_steps, 14), dtype=np.float32),
+            qd_arm=np.zeros((n_steps, 14), dtype=np.float32),
+            tau_arm=tau,
+            q_cmd=np.zeros((n_steps, 14), dtype=np.float32),
+            grip_state=np.zeros((n_steps, 2), dtype=np.float32),
+            grip_cmd=np.zeros((n_steps, 2), dtype=np.float32),
+            ft_ext_L=np.zeros((n_steps, 6), dtype=np.float32),
+            ft_ext_R=np.zeros((n_steps, 6), dtype=np.float32),
+            eq_active=np.zeros((n_steps, 69), dtype=np.uint8),
+            phase_id=np.full((n_steps,), int(SkillPhase.ALIGN_TANK), dtype=np.uint8),
+            init_qpos=np.zeros(14, dtype=np.float64),
+            init_qvel=np.zeros(14, dtype=np.float64),
+            init_eq_active=np.zeros(69, dtype=np.uint8),
+            spec_json=json.dumps(sp_s.to_dict()),
+            metrics_json=json.dumps(base_m),
+        )
+
+    t_s_ok = _south_fp_tape(SkillKind.FLASH_PULL_SOUTH_ALIGN, n_steps=1700)
+    ok_s, r_s = evaluate_quality_gate(t_s_ok, gate)
+    assert ok_s, f"Clean 34s flash_pull_south_align should pass: {r_s}"
+    assert _compute_safety_envelope_ok(t_s_ok, t_s_ok.metrics, gate) is True
+
+    for overrides, expected_tok, n_st in (
+        ({"robot_tank_contacts": 1}, "robot_tank_contacts:", 100),
+        ({"camera_all_peak_max_n": 0.1}, "camera_all_contact_exceeded:", 100),
+        ({"peak_wrist_j4_j6_torque_nm": 18.5}, "peak_wrist_torque_exceeded:", 100),
+        ({"max_norm_seam_damage_neg_y": 1.0}, "seam_damage_exceeded:", 100),
+        ({}, "duration_exceeded:", 1800),
+    ):
+        t_sb = _south_fp_tape(SkillKind.FLASH_PULL_SOUTH_ALIGN, overrides, n_steps=n_st)
+        ok_sb, r_sb = evaluate_quality_gate(t_sb, gate)
+        assert not ok_sb and any(expected_tok in r for r in r_sb), (
+            f"Expected {expected_tok!r} failure for South {overrides}, got ok={ok_sb} reasons={r_sb}"
+        )
+        assert _compute_safety_envelope_ok(t_sb, t_sb.metrics, gate) is False
+
+    t_cs_ok = _south_fp_tape(SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE)
+    ok_cs, r_cs = evaluate_quality_gate(t_cs_ok, gate)
+    assert ok_cs, f"Clean chained_south_flash_pull_cycle should pass: {r_cs}"
+    assert _compute_safety_envelope_ok(t_cs_ok, t_cs_ok.metrics, gate) is True
+
+    for overrides, expected_tok in (
+        ({"align_phase_robot_tank_contacts": 1}, "align_phase_robot_tank_contacts:"),
+        (
+            {"align_phase_camera_all_peak_max_n": 0.1},
+            "align_phase_camera_contact_exceeded:",
+        ),
+        ({"hard_zone_brace_fn_ratio": 0.90}, "soft_zone_brace_violation:"),
+        ({"broken_neg_y": 32}, "insufficient_long_seams:"),
+    ):
+        t_csb = _south_fp_tape(SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE, overrides)
+        ok_csb, r_csb = evaluate_quality_gate(t_csb, gate)
+        assert not ok_csb and any(expected_tok in r for r in r_csb), (
+            f"Expected {expected_tok!r} failure for chained South {overrides}, got ok={ok_csb} reasons={r_csb}"
+        )

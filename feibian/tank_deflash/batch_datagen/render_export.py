@@ -2778,7 +2778,7 @@ def run_parallel_render_and_export(
 
     robot_type = (
         "cruzr_s2_0980"
-        if station_spec.kind == StationKind.FRONT_95CM
+        if station_spec.kind in (StationKind.FRONT_95CM, StationKind.FRONT_90CM)
         else "cruzr_s2_6214"
     )
     data_ext = "parquet" if use_parquet else "h5"

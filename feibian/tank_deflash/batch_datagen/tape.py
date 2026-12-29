@@ -29,7 +29,17 @@ import h5py
 import mujoco
 import numpy as np
 
-from .config import EpisodeSpec, QualityGateSpec, SkillKind, SkillPhase
+from .config import (
+    CAM_FLASH_EXEMPT_SKILLS,
+    CHAINED_FLASH_PULL_SKILLS,
+    FLASH_PULL_ALIGN_SKILLS,
+    FLASH_PULL_SKILLS,
+    HARD_ZONE_BRACE_EXEMPT_SKILLS,
+    EpisodeSpec,
+    QualityGateSpec,
+    SkillKind,
+    SkillPhase,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +70,9 @@ class CompactPhysicsTape:
     init_eq_active: np.ndarray  # [neq] uint8
     spec_json: str
     metrics_json: str
-    vel_ff_hold_mask: np.ndarray | None = None  # [N] uint8 (bit0=L, bit1=R)
+    vel_ff_hold_mask: np.ndarray | None = (
+        None  # [N] uint8 (bit0=L, bit1=R, bit2=align_phase_active)
+    )
 
     @property
     def num_steps(self) -> int:
@@ -675,13 +687,18 @@ def evaluate_quality_gate(
         is_chained = spec.skill in (
             SkillKind.CHAINED_SOUTH_CYCLE,
             SkillKind.CHAINED_WEST_CYCLE,
+            SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+            SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
             SkillKind.FULL_STATION_CYCLE,
         )
-        max_dur_s = (
-            gate.max_episode_duration_chained_s
-            if is_chained
-            else gate.max_episode_duration_s
-        )
+        if spec.skill == SkillKind.FLASH_PULL_WEST_ALIGN:
+            max_dur_s = gate.max_flash_pull_duration_s
+        elif spec.skill == SkillKind.FLASH_PULL_SOUTH_ALIGN:
+            max_dur_s = gate.max_south_flash_pull_duration_s
+        elif is_chained:
+            max_dur_s = gate.max_episode_duration_chained_s
+        else:
+            max_dur_s = gate.max_episode_duration_s
         if duration_s > max_dur_s:
             reasons.append(f"duration_exceeded:{duration_s:.2f}s>{max_dur_s:.2f}s")
 
@@ -739,9 +756,14 @@ def evaluate_quality_gate(
         float(metrics.get("peak_wrist_torque_nm", 0.0)),
         tape_peak_j4_j6_tau,
     )
-    if peak_wrist_torque > gate.max_wrist_torque_nm:
+    wrist_cap_nm = (
+        gate.max_flash_pull_wrist_torque_nm
+        if spec.skill in FLASH_PULL_ALIGN_SKILLS
+        else gate.max_wrist_torque_nm
+    )
+    if peak_wrist_torque > wrist_cap_nm:
         reasons.append(
-            f"peak_wrist_torque_exceeded:{peak_wrist_torque:.2f}Nm>{gate.max_wrist_torque_nm:.2f}Nm"
+            f"peak_wrist_torque_exceeded:{peak_wrist_torque:.2f}Nm>{wrist_cap_nm:.2f}Nm"
         )
 
     peak_wrist_ext_moment = max(
@@ -803,23 +825,54 @@ def evaluate_quality_gate(
     else:
         camera_flash_peak_n = float(raw_cam_flash)
     if (
-        spec.skill
-        not in (
-            SkillKind.FUNNEL_SOUTH_DROP,
-            SkillKind.FUNNEL_WEST_ALIGN,
-            SkillKind.ALIGN_SOUTH_FIXED,
-        )
+        spec.skill not in CAM_FLASH_EXEMPT_SKILLS
         and camera_flash_peak_n > gate.max_camera_flash_peak_n
     ):
         reasons.append(
             f"camera_flash_peak_exceeded:{camera_flash_peak_n:.2f}N>{gate.max_camera_flash_peak_n:.2f}N"
         )
 
-    if gate.require_hard_zone_brace and spec.skill not in (
-        SkillKind.FUNNEL_SOUTH_DROP,
-        SkillKind.FUNNEL_WEST_ALIGN,
-        SkillKind.ALIGN_SOUTH_FIXED,
-    ):
+    if spec.skill in FLASH_PULL_ALIGN_SKILLS:
+        robot_tank_contacts = int(metrics.get("robot_tank_contacts", 0))
+        if robot_tank_contacts > gate.max_flash_pull_robot_tank_contacts:
+            reasons.append(
+                f"robot_tank_contacts:{robot_tank_contacts}>{gate.max_flash_pull_robot_tank_contacts}"
+            )
+        cam_all_peak = float(metrics.get("camera_all_peak_max_n", camera_flash_peak_n))
+        if cam_all_peak > gate.max_flash_pull_camera_peak_n:
+            reasons.append(
+                f"camera_all_contact_exceeded:{cam_all_peak:.3f}N>{gate.max_flash_pull_camera_peak_n:.3f}N"
+            )
+        dmg_key = (
+            "max_norm_seam_damage_neg_y"
+            if spec.skill == SkillKind.FLASH_PULL_SOUTH_ALIGN
+            else "max_norm_seam_damage_pos_y"
+        )
+        norm_dmg = float(metrics.get(dmg_key, 0.0))
+        if norm_dmg >= gate.max_flash_pull_norm_seam_damage:
+            reasons.append(
+                f"seam_damage_exceeded:{norm_dmg:.3f}>={gate.max_flash_pull_norm_seam_damage:.3f}"
+            )
+    elif spec.skill in CHAINED_FLASH_PULL_SKILLS:
+        align_rt = int(metrics.get("align_phase_robot_tank_contacts", 0))
+        if align_rt > gate.max_flash_pull_robot_tank_contacts:
+            reasons.append(
+                f"align_phase_robot_tank_contacts:{align_rt}>{gate.max_flash_pull_robot_tank_contacts}"
+            )
+        align_cam = float(metrics.get("align_phase_camera_all_peak_max_n", 0.0))
+        if align_cam > gate.max_flash_pull_camera_peak_n:
+            reasons.append(
+                f"align_phase_camera_contact_exceeded:{align_cam:.3f}N>{gate.max_flash_pull_camera_peak_n:.3f}N"
+            )
+
+    if gate.require_tank_supported_on_table and spec.skill in FLASH_PULL_SKILLS:
+        if not bool(metrics.get("tank_supported_on_table", True)):
+            reasons.append("tank_not_supported_on_table")
+        unsupp = int(metrics.get("tank_unsupported_steps", 0))
+        if unsupp > 0:
+            reasons.append(f"tank_unsupported_steps:{unsupp}>0")
+
+    if gate.require_hard_zone_brace and spec.skill not in HARD_ZONE_BRACE_EXEMPT_SKILLS:
         hz_tot = float(metrics.get("hard_zone_brace_total_fn_n", 0.0) or 0.0)
         hz_ratio = float(metrics.get("hard_zone_brace_fn_ratio", 1.0))
         if hz_tot > 0.0 and hz_ratio < gate.min_hard_zone_brace_fn_ratio:
@@ -889,7 +942,12 @@ def evaluate_quality_gate(
     elif spec.skill in (SkillKind.PEEL_SHORT_FIXED, SkillKind.PEEL_SHORT_WEST):
         _check_short()
         _check_clamped_ratio()
-    elif spec.skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.FUNNEL_WEST_ALIGN):
+    elif spec.skill in (
+        SkillKind.FUNNEL_SOUTH_DROP,
+        SkillKind.FUNNEL_WEST_ALIGN,
+        SkillKind.FLASH_PULL_WEST_ALIGN,
+        SkillKind.FLASH_PULL_SOUTH_ALIGN,
+    ):
         _check_funnel_in_basin()
         if broken_long > gate.min_funnel_broken_seams_max:
             reasons.append(
@@ -899,11 +957,17 @@ def evaluate_quality_gate(
             reasons.append(
                 f"funnel_tore_short_flash:{broken_short}>{gate.min_funnel_broken_seams_max}"
             )
-    elif spec.skill == SkillKind.CHAINED_SOUTH_CYCLE:
+    elif spec.skill in (
+        SkillKind.CHAINED_SOUTH_CYCLE,
+        SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
+    ):
         _check_funnel_in_basin()
         _check_long()
         _check_clamped_ratio()
-    elif spec.skill == SkillKind.CHAINED_WEST_CYCLE:
+    elif spec.skill in (
+        SkillKind.CHAINED_WEST_CYCLE,
+        SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+    ):
         _check_funnel_in_basin()
         _check_short()
         _check_clamped_ratio()
@@ -1043,6 +1107,8 @@ def _run_verify_tape_replay_body(
         q_cmd_r = tape.q_cmd[i, 7:14].astype(np.float64)
         if hold_mask_arr is not None and i < len(hold_mask_arr):
             mask_i = int(hold_mask_arr[i])
+            if hasattr(env, "set_align_phase_active"):
+                env.set_align_phase_active(bool(mask_i & 0x04))
             env.command_arm("L", q_cmd_l, hold_contact=bool(mask_i & 1))
             env.command_arm("R", q_cmd_r, hold_contact=bool(mask_i & 2))
         else:
@@ -1111,6 +1177,9 @@ def _run_verify_tape_replay_body(
         "eq_broken_recorded": eq_broken_rec,
         "eq_broken_replayed": eq_broken_rep,
         "broken_match": broken_match,
+        "tank_supported_on_table": bool(
+            rep_metrics.get("tank_supported_on_table", True)
+        ),
         "passed": passed,
     }
 

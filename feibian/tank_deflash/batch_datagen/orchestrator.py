@@ -32,6 +32,10 @@ from typing import Any
 import numpy as np
 
 from .config import (
+    CAM_FLASH_EXEMPT_SKILLS,
+    CHAINED_FLASH_PULL_SKILLS,
+    FLASH_PULL_ALIGN_SKILLS,
+    HARD_ZONE_BRACE_EXEMPT_SKILLS,
     BatchGenConfig,
     ControlMode,
     EpisodeSpec,
@@ -249,11 +253,7 @@ def _merge_branch_rollout(
 _WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
 
 
-_CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = (
-    SkillKind.FUNNEL_SOUTH_DROP,
-    SkillKind.FUNNEL_WEST_ALIGN,
-    SkillKind.ALIGN_SOUTH_FIXED,
-)
+_CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = CAM_FLASH_EXEMPT_SKILLS
 
 
 def _compute_safety_envelope_ok(
@@ -308,12 +308,14 @@ def _compute_safety_envelope_ok(
         )
     else:
         camera_flash_peak_n = float(raw_cam_flash or 0.0)
-    cam_flash_exempt = False
+    skill: SkillKind | None = None
     if tape.spec_json:
         try:
-            cam_flash_exempt = tape.spec.skill in _CAM_FLASH_EXEMPT_SKILLS
+            skill = tape.spec.skill
         except Exception:
-            cam_flash_exempt = False
+            skill = None
+    cam_flash_exempt = skill in CAM_FLASH_EXEMPT_SKILLS if skill is not None else False
+    hz_exempt = skill in HARD_ZONE_BRACE_EXEMPT_SKILLS if skill is not None else False
     cam_flash_ok = cam_flash_exempt or (
         camera_flash_peak_n <= gs.max_camera_flash_peak_n
     )
@@ -321,19 +323,71 @@ def _compute_safety_envelope_ok(
     hz_ratio = float(metrics.get("hard_zone_brace_fn_ratio", 1.0))
     hard_zone_ok = (
         (not gs.require_hard_zone_brace)
-        or cam_flash_exempt
+        or hz_exempt
         or hz_tot <= 0.0
         or hz_ratio >= gs.min_hard_zone_brace_fn_ratio
     )
+    wrist_cap = (
+        gs.max_flash_pull_wrist_torque_nm
+        if skill in FLASH_PULL_ALIGN_SKILLS
+        else gs.max_wrist_torque_nm
+    )
+    flash_pull_ok = True
+    if skill in FLASH_PULL_ALIGN_SKILLS:
+        dur_s = (
+            float(tape.sim_time[-1] - tape.sim_time[0])
+            if len(tape.sim_time) > 1
+            else float(metrics.get("duration_s", metrics.get("sim_time_s", 0.0)))
+        )
+        dur_cap = (
+            gs.max_south_flash_pull_duration_s
+            if skill == SkillKind.FLASH_PULL_SOUTH_ALIGN
+            else gs.max_flash_pull_duration_s
+        )
+        dmg_key = (
+            "max_norm_seam_damage_neg_y"
+            if skill == SkillKind.FLASH_PULL_SOUTH_ALIGN
+            else "max_norm_seam_damage_pos_y"
+        )
+        cam_all_peak = float(metrics.get("camera_all_peak_max_n", camera_flash_peak_n))
+        flash_pull_ok = bool(
+            int(metrics.get("robot_tank_contacts", 0))
+            <= gs.max_flash_pull_robot_tank_contacts
+            and cam_all_peak <= gs.max_flash_pull_camera_peak_n
+            and float(metrics.get(dmg_key, 0.0)) < gs.max_flash_pull_norm_seam_damage
+            and (
+                not gs.require_tank_supported_on_table
+                or (
+                    bool(metrics.get("tank_supported_on_table", True))
+                    and int(metrics.get("tank_unsupported_steps", 0)) == 0
+                )
+            )
+            and dur_s <= dur_cap
+        )
+    elif skill in CHAINED_FLASH_PULL_SKILLS:
+        flash_pull_ok = bool(
+            int(metrics.get("align_phase_robot_tank_contacts", 0))
+            <= gs.max_flash_pull_robot_tank_contacts
+            and float(metrics.get("align_phase_camera_all_peak_max_n", 0.0))
+            <= gs.max_flash_pull_camera_peak_n
+            and (
+                not gs.require_tank_supported_on_table
+                or (
+                    bool(metrics.get("tank_supported_on_table", True))
+                    and int(metrics.get("tank_unsupported_steps", 0)) == 0
+                )
+            )
+        )
 
     return bool(
         peak_force <= gs.max_single_arm_ext_force_n
         and peak_brace <= gs.max_brace_force_n
-        and peak_wrist <= gs.max_wrist_torque_nm
+        and peak_wrist <= wrist_cap
         and peak_wrist_ext_moment <= gs.max_wrist_ext_moment_nm
         and max_tilt <= gs.max_tank_tilt_deg
         and cam_flash_ok
         and hard_zone_ok
+        and flash_pull_ok
         and int(metrics.get("robot_table_contacts", 0)) <= gs.max_robot_table_contacts
         and int(metrics.get("robot_conveyor_contacts", 0))
         <= gs.max_robot_conveyor_contacts
@@ -706,6 +760,8 @@ def run_stage1_batch(
             "peak_wrist_torque_nm",
             "max_tank_tilt_deg",
             "clamped_break_ratio",
+            "max_norm_seam_damage_pos_y",
+            "min_wrist_camera_clearance_mm",
         )
     }
     telemetry_distributions["duration_s"] = _summarize_distribution(

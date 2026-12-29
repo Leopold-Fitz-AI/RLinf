@@ -2024,6 +2024,89 @@ class GuardedDiffIK:
             return False, {"reason_table_oob": 1.0}
 
         if sk in (
+            SkillKind.FLASH_PULL_WEST_ALIGN,
+            SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+        ):
+            # Zero-tank-contact pos_y flash pull reachability on interior cols 3..5.
+            task = getattr(self.env, "task", None)
+            layout = getattr(task, "layout", None) or {}
+            fs_py = (layout.get("flex_sides") or {}).get("pos_y")
+            if not fs_py:
+                return False, {"reason_missing_layout": 1.0}
+            nu_py, nv_py = int(fs_py["nu"]), int(fs_py["nv"])
+            v_py = np.asarray(fs_py["vertices_in_tank"], dtype=np.float64).reshape(
+                nv_py, nu_py, 3
+            )
+            p_sh_l = d.xpos[self.shoulder_body_id["L"]]
+            p_sh_r = d.xpos[self.shoulder_body_id["R"]]
+            best_dist = float("inf")
+            best_col = -1
+            for col in (4, 5, 3):
+                if col >= nu_py:
+                    continue
+                p_lip = p_tank + R_tank @ v_py[nv_py - 1, col]
+                dl = float(np.linalg.norm(p_lip - p_sh_l))
+                dr = float(np.linalg.norm(p_lip - p_sh_r))
+                d_min = min(dl, dr)
+                if d_min < best_dist:
+                    best_dist = d_min
+                    best_col = col
+            # Hard Cruzr S2 straight-arm shoulder-to-lip reach ceiling is 0.9035 m.
+            if best_dist > 0.900 or best_col < 0:
+                return False, {
+                    "reason": "pos_y_out_of_reach",
+                    "min_shoulder_lip_dist_m": round(best_dist, 4),
+                    "best_col": float(best_col),
+                }
+            return True, {
+                "min_shoulder_lip_dist_m": round(best_dist, 4),
+                "best_col": float(best_col),
+            }
+
+        if sk in (
+            SkillKind.FLASH_PULL_SOUTH_ALIGN,
+            SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
+        ):
+            # Zero-tank-contact neg_y flash pull reachability on clip-backed L cols 10..13 & R cols 21..22.
+            task = getattr(self.env, "task", None)
+            layout = getattr(task, "layout", None) or {}
+            fs_ny = (layout.get("flex_sides") or {}).get("neg_y")
+            if not fs_ny:
+                return False, {"reason_missing_layout": 1.0}
+            nu_ny, nv_ny = int(fs_ny["nu"]), int(fs_ny["nv"])
+            v_ny = np.asarray(fs_ny["vertices_in_tank"], dtype=np.float64).reshape(
+                nv_ny, nu_ny, 3
+            )
+            p_sh_l = d.xpos[self.shoulder_body_id["L"]]
+            p_sh_r = d.xpos[self.shoulder_body_id["R"]]
+            best_dist = float("inf")
+            best_col = -1
+            for col in (10, 11, 12, 13):
+                if col < nu_ny:
+                    p_lip = p_tank + R_tank @ v_ny[nv_ny - 1, col]
+                    dl = float(np.linalg.norm(p_lip - p_sh_l))
+                    if dl < best_dist:
+                        best_dist = dl
+                        best_col = col
+            for col in (22, 21):
+                if col < nu_ny:
+                    p_lip = p_tank + R_tank @ v_ny[nv_ny - 1, col]
+                    dr = float(np.linalg.norm(p_lip - p_sh_r))
+                    if dr < best_dist:
+                        best_dist = dr
+                        best_col = col
+            if best_dist > 0.900 or best_col < 0:
+                return False, {
+                    "reason": "neg_y_out_of_reach",
+                    "min_shoulder_lip_dist_m": round(best_dist, 4),
+                    "best_col": float(best_col),
+                }
+            return True, {
+                "min_shoulder_lip_dist_m": round(best_dist, 4),
+                "best_col": float(best_col),
+            }
+
+        if sk in (
             SkillKind.ALIGN_SOUTH_FIXED,
             SkillKind.FUNNEL_SOUTH_DROP,
             SkillKind.FUNNEL_WEST_ALIGN,

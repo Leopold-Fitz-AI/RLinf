@@ -119,6 +119,12 @@ SKILL_PROMPTS_21: dict[str, str] = {
     "funnel_west_align": (
         "funnel the skewed SX12-2 fuel tank into the west short-flash feasible basin using bimanual silicone pads"
     ),
+    "flash_pull_west_align": (
+        "pull the short HDPE flash from the west corridor to rotate and align the SX12-2 fuel tank into the west deflashing basin without touching the tank hull"
+    ),
+    "flash_pull_south_align": (
+        "pull the long HDPE flash from the south corridor to align the dropped SX12-2 fuel tank into the south deflashing basin without touching the tank hull"
+    ),
     "peel_short_west": (
         "stabilize the SX12-2 fuel tank from the west corridor with the silicone pad and peel off the short HDPE flash in two stages"
     ),
@@ -127,6 +133,12 @@ SKILL_PROMPTS_21: dict[str, str] = {
     ),
     "chained_west_cycle": (
         "funnel the skewed SX12-2 fuel tank into the west basin, stabilize with the silicone pad, and peel off the short HDPE flash"
+    ),
+    "chained_west_flash_pull_cycle": (
+        "pull the short HDPE flash from the west corridor to align the SX12-2 fuel tank without touching the hull, then stabilize with the silicone pad and peel off the short HDPE flash"
+    ),
+    "chained_south_flash_pull_cycle": (
+        "pull the long HDPE flash from the south corridor to align the dropped SX12-2 fuel tank without touching the hull, then stabilize with the silicone pad and peel off the long HDPE flash"
     ),
 }
 DEFAULT_TASK_PROMPT_21 = SKILL_PROMPTS_21["peel_long_fixed"]

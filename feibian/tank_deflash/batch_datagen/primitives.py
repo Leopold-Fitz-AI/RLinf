@@ -32,12 +32,15 @@ import mujoco
 import numpy as np
 
 from .config import (
+    CHAINED_FLASH_PULL_SKILLS,
+    FLASH_PULL_ALIGN_SKILLS,
     TANK_HARD_ZONES,
     EpisodeSpec,
     QualityGateSpec,
     RecoveryKind,
     SkillKind,
     SkillPhase,
+    StationKind,
 )
 from .ik_solver import (
     BEVEL_BRACE_PITCH_RAD,
@@ -78,7 +81,10 @@ def _ext_wrench_world(env: Any, arm: str) -> tuple[np.ndarray, np.ndarray]:
     return f_world, w[3:6]
 
 
-def _format_safety_envelope_failure(metrics: dict[str, Any]) -> str:
+def _format_safety_envelope_failure(
+    metrics: dict[str, Any],
+    skill: SkillKind | None = None,
+) -> str:
     """Summarize which safety metrics exceeded limits when ``safety_envelope_ok`` is False."""
     gate = QualityGateSpec()
     violations: list[str] = []
@@ -92,7 +98,12 @@ def _format_safety_envelope_failure(metrics: dict[str, Any]) -> str:
         float(metrics.get("peak_wrist_j4_j6_torque_nm", 0.0) or 0.0),
         float(metrics.get("peak_wrist_torque_nm", 0.0) or 0.0),
     )
-    if wrist_tau > gate.max_wrist_torque_nm:
+    wrist_cap = (
+        gate.max_flash_pull_wrist_torque_nm
+        if skill in FLASH_PULL_ALIGN_SKILLS
+        else gate.max_wrist_torque_nm
+    )
+    if wrist_tau > wrist_cap:
         violations.append(f"wrist_j4_j6={wrist_tau:.1f}Nm")
     tilt_deg = float(metrics.get("max_tank_tilt_deg", 0.0) or 0.0)
     if tilt_deg > gate.max_tank_tilt_deg:
@@ -104,6 +115,33 @@ def _format_safety_envelope_failure(metrics: dict[str, Any]) -> str:
         cam_flash = float(raw_cam or 0.0)
     if cam_flash > gate.max_camera_flash_peak_n:
         violations.append(f"cam_flash={cam_flash:.1f}N")
+    if skill in FLASH_PULL_ALIGN_SKILLS:
+        rt_cnt = int(metrics.get("robot_tank_contacts", 0) or 0)
+        if rt_cnt > gate.max_flash_pull_robot_tank_contacts:
+            violations.append(f"robot_tank={rt_cnt}")
+        cam_all = float(metrics.get("camera_all_peak_max_n", 0.0) or 0.0)
+        if cam_all > gate.max_flash_pull_camera_peak_n:
+            violations.append(f"cam_all={cam_all:.2f}N")
+        dmg_key = (
+            "max_norm_seam_damage_neg_y"
+            if skill == SkillKind.FLASH_PULL_SOUTH_ALIGN
+            else "max_norm_seam_damage_pos_y"
+        )
+        seam_dmg = float(metrics.get(dmg_key, 0.0) or 0.0)
+        if seam_dmg >= gate.max_flash_pull_norm_seam_damage:
+            violations.append(f"seam_dmg={seam_dmg:.3f}")
+        if (
+            not bool(metrics.get("tank_supported_on_table", True))
+            or int(metrics.get("tank_unsupported_steps", 0) or 0) > 0
+        ):
+            violations.append("tank_unsupp")
+    elif skill in CHAINED_FLASH_PULL_SKILLS:
+        align_rt = int(metrics.get("align_phase_robot_tank_contacts", 0) or 0)
+        if align_rt > gate.max_flash_pull_robot_tank_contacts:
+            violations.append(f"align_robot_tank={align_rt}")
+        align_cam = float(metrics.get("align_phase_camera_all_peak_max_n", 0.0) or 0.0)
+        if align_cam > gate.max_flash_pull_camera_peak_n:
+            violations.append(f"align_cam_all={align_cam:.2f}N")
     for key, label, limit in (
         ("robot_table_contacts", "tbl", gate.max_robot_table_contacts),
         ("robot_conveyor_contacts", "conv", gate.max_robot_conveyor_contacts),
@@ -1550,6 +1588,7 @@ class BimanualBrace:
         err_pad = p_anchor_live - p_site
         err_pad_tan = err_pad - float(np.dot(err_pad, n_live)) * n_live
         err_pad_tan_norm = float(np.linalg.norm(err_pad_tan))
+        self._last_err_pad_tan_norm = err_pad_tan_norm
         if in_air_gap:
             f_tan = np.zeros(3, dtype=np.float64)
         else:
@@ -1593,7 +1632,28 @@ class BimanualBrace:
             if peel_force_vec_world is not None:
                 fp_w = np.asarray(peel_force_vec_world, dtype=np.float64).reshape(3)
                 fp_tan = fp_w - float(np.dot(fp_w, n_live)) * n_live
-                f_tan = f_tan - 0.85 * fp_tan
+                oppose_tan = -0.85 * fp_tan
+                # On FRONT_90CM Stage-1 post-ear peel, suppress the destabilizing
+                # component of -0.85*fp_tan pushing L off long_X_B once slip > 8 mm.
+                if (
+                    self.env.station_spec.kind == StationKind.FRONT_90CM
+                    and is_bevel_mode
+                    and self.flash_side == "neg_y"
+                    and arm == "L"
+                    and active_welds is not None
+                    and int(active_welds) <= 25
+                    and err_pad_tan_norm > 0.008
+                ):
+                    dot_op = float(np.dot(err_pad_tan, oppose_tan))
+                    if dot_op < 0.0:
+                        u_err = err_pad_tan / err_pad_tan_norm
+                        sup_alpha = float(
+                            np.clip((err_pad_tan_norm - 0.008) / 0.006, 0.0, 1.0)
+                        )
+                        oppose_tan = oppose_tan - sup_alpha * (
+                            float(np.dot(oppose_tan, u_err)) * u_err
+                        )
+                f_tan = f_tan + oppose_tan
             elif oppose_dir_xy is not None and (
                 peel_force_n is not None and float(peel_force_n) > 6.0
             ):
@@ -1607,7 +1667,23 @@ class BimanualBrace:
                     alpha = float(np.clip((float(peel_force_n) - 6.0) / 30.0, 0.0, 1.0))
                     f_tan = f_tan + (od_tan / od_n) * (self.max_shear_n * alpha)
 
-            shear_cap = min(self.max_shear_n, 0.45 * self._force_cmd_n)
+            if (
+                self.env.station_spec.kind == StationKind.FRONT_90CM
+                and is_bevel_mode
+                and self.flash_side == "neg_y"
+                and err_pad_tan_norm > 0.008
+                and float(np.dot(f_tan, err_pad_tan)) > 0.0
+            ):
+                f_tan_max_mag = math.sqrt(
+                    max(0.0, 38.0 * 38.0 - self._force_cmd_n * self._force_cmd_n)
+                )
+                shear_cap = min(
+                    max(self.max_shear_n, 22.0),
+                    0.45 * self._force_cmd_n,
+                    max(12.0, f_tan_max_mag),
+                )
+            else:
+                shear_cap = min(self.max_shear_n, 0.45 * self._force_cmd_n)
             f_tan_norm = float(np.linalg.norm(f_tan))
             if f_tan_norm > shear_cap and f_tan_norm > 1e-9:
                 f_tan = f_tan * (shear_cap / f_tan_norm)
@@ -3570,6 +3646,8 @@ class SkillExecutor:
         self.peel = CrackTipPeel(self.env, self.ik, self.brace)
         self.align = TankSlideAlign(self.env, self.ik)
         self._funnel: Any | None = None
+        self._west_flash_pull: Any | None = None
+        self._south_flash_pull: Any | None = None
         self._long_peeler: Any | None = None
         self._short_peeler: Any | None = None
 
@@ -3580,6 +3658,22 @@ class SkillExecutor:
 
             self._funnel = PlanarSE2Funnel(self.env, self.ik)
         return self._funnel
+
+    def _get_west_flash_pull(self) -> Any:
+        """Lazily instantiate the zero-tank-contact West flash-pull alignment solver."""
+        if self._west_flash_pull is None:
+            from .west_flash_pull import WestFlashPullAligner
+
+            self._west_flash_pull = WestFlashPullAligner(self.env, self.ik)
+        return self._west_flash_pull
+
+    def _get_south_flash_pull(self) -> Any:
+        """Lazily instantiate the zero-tank-contact South flash-pull alignment solver."""
+        if self._south_flash_pull is None:
+            from .south_flash_pull import SouthFlashPullAligner
+
+            self._south_flash_pull = SouthFlashPullAligner(self.env, self.ik)
+        return self._south_flash_pull
 
     def _get_long_peeler(self) -> Any:
         """Lazily instantiate the two-stage SE(2) equivariant long-flash solver."""
@@ -3616,9 +3710,10 @@ class SkillExecutor:
         spec: EpisodeSpec,
         *,
         is_west: bool,
+        use_flash_pull: bool = False,
         capture_branch_snapshot: bool = False,
     ) -> RolloutResult:
-        """Run PlanarSE2Funnel into target feasible basin and seamlessly continue into peeling."""
+        """Run alignment into target feasible basin and seamlessly continue into peeling."""
         prev_vel_ff = bool(getattr(self.env, "use_vel_ff", False))
         if hasattr(self.env, "set_use_vel_ff"):
             self.env.set_use_vel_ff(True)
@@ -3634,54 +3729,95 @@ class SkillExecutor:
             def _raw_step_cb(phase: SkillPhase) -> None:
                 steps.append(self.env.step_control(n_substeps=10, phase=phase))
 
-            funnel = self._get_funnel()
-            _step_cb = (
-                funnel._wrap_f32_step_cb(_raw_step_cb)
-                if hasattr(funnel, "_wrap_f32_step_cb")
-                else _raw_step_cb
-            )
-
-            for _ in range(2):
-                _step_cb(SkillPhase.IDLE)
-
-            from .funnel_align import _untuck_arms_equivariant
-
-            _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
-            basin = self.env.station_spec.get_basin(spec.skill)
-            funnel_info = funnel.align_to_basin(basin, _step_cb, max_cycles=4)
-
-            funnel_metrics: dict[str, Any] = {
-                "funnel_in_basin": bool(funnel_info["in_basin"]),
-                "align_improvement_m": float(funnel_info["improvement_m"]),
-                "err_xy_init_m": float(funnel_info["err_xy_init_m"]),
-                "err_xy_final_m": float(funnel_info["err_xy_final_m"]),
-                "err_yaw_init_deg": float(funnel_info["err_yaw_init_deg"]),
-                "err_yaw_final_deg": float(funnel_info["err_yaw_final_deg"]),
-                "strokes_used": int(funnel_info["strokes_used"]),
-            }
-
-            if not funnel_info["in_basin"]:
-                metrics = dict(self.env.get_safety_metrics())
-                metrics.update(funnel_metrics)
-                metrics["regrasps"] = 0
-                metrics["episode_steps_50hz"] = len(steps)
-                metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", True))
-                return RolloutResult(
-                    spec=spec,
-                    success=False,
+            if use_flash_pull:
+                aligner = (
+                    self._get_west_flash_pull()
+                    if is_west
+                    else self._get_south_flash_pull()
+                )
+                _step_cb = (
+                    aligner._wrap_f32_step_cb(_raw_step_cb)
+                    if hasattr(aligner, "_wrap_f32_step_cb")
+                    else _raw_step_cb
+                )
+                align_res = aligner.align_current_state(
+                    spec,
                     steps=steps,
+                    step_cb=_step_cb,
                     init_qpos=init_qpos,
                     init_qvel=init_qvel,
                     init_eq_active=init_eq_active,
-                    metrics=metrics,
-                    branch_snapshot=None,
-                    failure_reason=(
-                        f"chained_funnel_out_of_basin(xy={funnel_info['err_xy_final_m'] * 1000:.1f}mm,"
-                        f"yaw={funnel_info['err_yaw_final_deg']:.1f}deg)"
-                    ),
-                    regrasps=0,
-                    align_improvement_m=float(funnel_info["improvement_m"]),
                 )
+                funnel_metrics: dict[str, Any] = {"base_y_glide_m": 0.0}
+                for opt_k in (
+                    "funnel_in_basin",
+                    "m1_in_basin",
+                    "m2_in_basin",
+                    "unreachable_initial_clamp",
+                    "align_improvement_m",
+                    "err_xy_init_m",
+                    "err_xy_final_m",
+                    "err_yaw_init_deg",
+                    "err_yaw_final_deg",
+                    "strokes_used",
+                    "align_duration_s",
+                    "stage_history",
+                ):
+                    if opt_k in align_res.metrics:
+                        funnel_metrics[opt_k] = align_res.metrics[opt_k]
+                if not align_res.success:
+                    align_res.metrics["base_y_glide_m"] = 0.0
+                    return align_res
+                align_improvement_m = float(align_res.align_improvement_m)
+            else:
+                aligner = self._get_funnel()
+                _step_cb = (
+                    aligner._wrap_f32_step_cb(_raw_step_cb)
+                    if hasattr(aligner, "_wrap_f32_step_cb")
+                    else _raw_step_cb
+                )
+                for _ in range(2):
+                    _step_cb(SkillPhase.IDLE)
+
+                basin = self.env.station_spec.get_basin(
+                    spec.skill, base_se2=spec.base_se2
+                )
+                from .funnel_align import _untuck_arms_equivariant
+
+                _untuck_arms_equivariant(self.env, self.ik, _step_cb, open_frac=0.0)
+                funnel_info = aligner.align_to_basin(basin, _step_cb, max_cycles=4)
+                funnel_metrics = {
+                    "funnel_in_basin": bool(funnel_info["in_basin"]),
+                    "align_improvement_m": float(funnel_info["improvement_m"]),
+                    "err_xy_init_m": float(funnel_info["err_xy_init_m"]),
+                    "err_xy_final_m": float(funnel_info["err_xy_final_m"]),
+                    "err_yaw_init_deg": float(funnel_info["err_yaw_init_deg"]),
+                    "err_yaw_final_deg": float(funnel_info["err_yaw_final_deg"]),
+                    "strokes_used": int(funnel_info["strokes_used"]),
+                }
+                align_improvement_m = float(funnel_info["improvement_m"])
+                if not funnel_info["in_basin"]:
+                    metrics = dict(self.env.get_safety_metrics())
+                    metrics.update(funnel_metrics)
+                    metrics["regrasps"] = 0
+                    metrics["episode_steps_50hz"] = len(steps)
+                    metrics["use_vel_ff"] = bool(getattr(self.env, "use_vel_ff", True))
+                    return RolloutResult(
+                        spec=spec,
+                        success=False,
+                        steps=steps,
+                        init_qpos=init_qpos,
+                        init_qvel=init_qvel,
+                        init_eq_active=init_eq_active,
+                        metrics=metrics,
+                        branch_snapshot=None,
+                        failure_reason=(
+                            f"chained_funnel_out_of_basin(xy={funnel_info['err_xy_final_m'] * 1000:.1f}mm,"
+                            f"yaw={funnel_info['err_yaw_final_deg']:.1f}deg)"
+                        ),
+                        regrasps=0,
+                        align_improvement_m=align_improvement_m,
+                    )
 
             peeler = self._get_short_peeler() if is_west else self._get_long_peeler()
             if hasattr(peeler, "continue_on_current_state"):
@@ -3696,7 +3832,7 @@ class SkillExecutor:
                     untuck_first=True,
                 )
                 res.metrics.update(funnel_metrics)
-                res.align_improvement_m = float(funnel_info["improvement_m"])
+                res.align_improvement_m = align_improvement_m
                 return res
 
             # Fallback if TwoStageLongFlashPeeler exposes only run_episode (should be rare).
@@ -3724,7 +3860,7 @@ class SkillExecutor:
                 branch_snapshot=branch_snap,
                 failure_reason=failure_reason,
                 regrasps=regrasps,
-                align_improvement_m=float(funnel_info["improvement_m"]),
+                align_improvement_m=align_improvement_m,
             )
         finally:
             if hasattr(self.env, "set_use_vel_ff"):
@@ -3844,6 +3980,14 @@ class SkillExecutor:
             return self._get_funnel().run_episode(
                 spec, capture_branch_snapshot=capture_branch_snapshot
             )
+        if spec.skill == SkillKind.FLASH_PULL_WEST_ALIGN:
+            return self._get_west_flash_pull().run_episode(
+                spec, capture_branch_snapshot=capture_branch_snapshot
+            )
+        if spec.skill == SkillKind.FLASH_PULL_SOUTH_ALIGN:
+            return self._get_south_flash_pull().run_episode(
+                spec, capture_branch_snapshot=capture_branch_snapshot
+            )
         if spec.skill == SkillKind.PEEL_LONG_FIXED:
             return self._get_long_peeler().run_episode(
                 spec, capture_branch_snapshot=capture_branch_snapshot
@@ -3859,6 +4003,20 @@ class SkillExecutor:
         if spec.skill == SkillKind.CHAINED_WEST_CYCLE:
             return self._execute_chained_cycle(
                 spec, is_west=True, capture_branch_snapshot=capture_branch_snapshot
+            )
+        if spec.skill == SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE:
+            return self._execute_chained_cycle(
+                spec,
+                is_west=True,
+                use_flash_pull=True,
+                capture_branch_snapshot=capture_branch_snapshot,
+            )
+        if spec.skill == SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE:
+            return self._execute_chained_cycle(
+                spec,
+                is_west=False,
+                use_flash_pull=True,
+                capture_branch_snapshot=capture_branch_snapshot,
             )
         self.env.reset_episode(spec)
         init_qpos = self.env.data.qpos.copy()

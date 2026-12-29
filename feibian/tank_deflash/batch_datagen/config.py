@@ -32,6 +32,7 @@ class StationKind(str, Enum):
     """Supported MuJoCo deflashing station geometries."""
 
     FRONT_95CM = "lpg300_95cm_front"
+    FRONT_90CM = "lpg300_90cm_front"
     FRONT_77CM = "lpg300_77cm_front"
     LATEST_MOBILE = "lpg300_latest"
 
@@ -53,15 +54,53 @@ class SkillKind(str, Enum):
     RECOVERY_PEEL = "recovery_peel"
     FUNNEL_SOUTH_DROP = "funnel_south_drop"
     FUNNEL_WEST_ALIGN = "funnel_west_align"
+    FLASH_PULL_WEST_ALIGN = "flash_pull_west_align"
+    FLASH_PULL_SOUTH_ALIGN = "flash_pull_south_align"
     PEEL_SHORT_WEST = "peel_short_west"
     CHAINED_SOUTH_CYCLE = "chained_south_cycle"
     CHAINED_WEST_CYCLE = "chained_west_cycle"
+    CHAINED_WEST_FLASH_PULL_CYCLE = "chained_west_flash_pull_cycle"
+    CHAINED_SOUTH_FLASH_PULL_CYCLE = "chained_south_flash_pull_cycle"
 
 
 WEST_CORRIDOR_SKILLS: tuple[SkillKind, ...] = (
     SkillKind.FUNNEL_WEST_ALIGN,
+    SkillKind.FLASH_PULL_WEST_ALIGN,
     SkillKind.PEEL_SHORT_WEST,
     SkillKind.CHAINED_WEST_CYCLE,
+    SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+)
+
+FLASH_PULL_ALIGN_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.FLASH_PULL_WEST_ALIGN,
+    SkillKind.FLASH_PULL_SOUTH_ALIGN,
+)
+
+CHAINED_FLASH_PULL_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+    SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
+)
+
+FLASH_PULL_SKILLS: tuple[SkillKind, ...] = (
+    FLASH_PULL_ALIGN_SKILLS + CHAINED_FLASH_PULL_SKILLS
+)
+
+# Legacy silicone-pad funnel skills exempt from camera-vs-flash contact limits.
+# All 4 flash-pull skills (FLASH_PULL_{WEST,SOUTH}_ALIGN and
+# CHAINED_{WEST,SOUTH}_FLASH_PULL_CYCLE) are explicitly NOT exempt.
+CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.FUNNEL_SOUTH_DROP,
+    SkillKind.FUNNEL_WEST_ALIGN,
+    SkillKind.ALIGN_SOUTH_FIXED,
+)
+
+# Skills that do not brace the tank top hard boss zones (decoupled from camera exemption).
+HARD_ZONE_BRACE_EXEMPT_SKILLS: tuple[SkillKind, ...] = (
+    SkillKind.FUNNEL_SOUTH_DROP,
+    SkillKind.FUNNEL_WEST_ALIGN,
+    SkillKind.ALIGN_SOUTH_FIXED,
+    SkillKind.FLASH_PULL_WEST_ALIGN,
+    SkillKind.FLASH_PULL_SOUTH_ALIGN,
 )
 
 
@@ -119,6 +158,12 @@ SKILL_TASK_PROMPTS: dict[SkillKind, str] = {
     SkillKind.FUNNEL_WEST_ALIGN: (
         "funnel the skewed SX12-2 fuel tank into the west short-flash feasible basin using bimanual silicone pads"
     ),
+    SkillKind.FLASH_PULL_WEST_ALIGN: (
+        "pull the short HDPE flash from the west corridor to rotate and align the SX12-2 fuel tank into the west deflashing basin without touching the tank hull"
+    ),
+    SkillKind.FLASH_PULL_SOUTH_ALIGN: (
+        "pull the long HDPE flash from the south corridor to align the dropped SX12-2 fuel tank into the south deflashing basin without touching the tank hull"
+    ),
     SkillKind.PEEL_SHORT_WEST: (
         "stabilize the SX12-2 fuel tank from the west corridor with the silicone pad and peel off the short HDPE flash in two stages"
     ),
@@ -127,6 +172,12 @@ SKILL_TASK_PROMPTS: dict[SkillKind, str] = {
     ),
     SkillKind.CHAINED_WEST_CYCLE: (
         "funnel the skewed SX12-2 fuel tank into the west basin, stabilize with the silicone pad, and peel off the short HDPE flash"
+    ),
+    SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE: (
+        "pull the short HDPE flash from the west corridor to align the SX12-2 fuel tank without touching the hull, then stabilize with the silicone pad and peel off the short HDPE flash"
+    ),
+    SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE: (
+        "pull the long HDPE flash from the south corridor to align the dropped SX12-2 fuel tank without touching the hull, then stabilize with the silicone pad and peel off the long HDPE flash"
     ),
 }
 
@@ -194,18 +245,20 @@ class StationSpec:
         """Return the nominal ``(x, y, yaw)`` robot base stance for ``skill``."""
         return self.west_base_se2 if is_west_skill(skill) else self.base_se2
 
-    def get_basin(self, skill: SkillKind | str) -> FeasibleBasinSpec:
+    def get_basin(
+        self,
+        skill: SkillKind | str,
+        *,
+        base_se2: tuple[float, float, float] | None = None,
+    ) -> FeasibleBasinSpec:
         """Return the tight empirically-safe SE(2) feasible basin for ``skill``."""
         sk = skill if isinstance(skill, SkillKind) else SkillKind(skill)
-        if sk in (
-            SkillKind.PEEL_SHORT_WEST,
-            SkillKind.FUNNEL_WEST_ALIGN,
-            SkillKind.CHAINED_WEST_CYCLE,
-        ):
+        if is_west_skill(sk):
             wx, wy, wyaw = self.west_nominal_tank_xy_yaw
+            center_y = float(base_se2[1]) if base_se2 is not None else wy
             return FeasibleBasinSpec(
                 center_x=wx,
-                center_y=wy,
+                center_y=center_y,
                 center_yaw_rad=wyaw,
                 half_x_m=0.035,
                 half_y_m=0.04,
@@ -257,6 +310,27 @@ def resolve_station_spec(
             elbow_floor_margin_m=0.06,
             west_base_se2=(-0.005, 0.0, 0.0),
             west_nominal_tank_xy_yaw=(0.96, 0.0, math.pi / 2.0),
+        )
+    if kind == StationKind.FRONT_90CM:
+        scene_dir = root / "scene_90cm_front"
+        return StationSpec(
+            kind=kind,
+            scene_xml=scene_dir / "tank_deflash_90cm_front.xml",
+            layout_json=scene_dir / "scene_layout_90cm_front.json",
+            gripper_mode="lpg300_latest",
+            fixed_base=True,
+            table_height_m=0.767,
+            table_x_range=(0.40, 1.40),
+            table_y_range=(-0.82, 0.98),
+            # Torso front (+0.132 m ahead of base_center) stands 40 cm from table edge
+            # on both South (y=-0.82 -> base_y=-1.352) and West (x=+0.40 -> base_x=-0.132).
+            base_se2=(0.90, -1.352, math.pi / 2.0),
+            torso_work_q=(-0.002, -0.001, -0.175),
+            waist_yaw_rad=0.0,
+            nominal_tank_xy_yaw=(0.90, -0.43, 0.0),
+            elbow_floor_margin_m=0.06,
+            west_base_se2=(-0.132, 0.0, 0.0),
+            west_nominal_tank_xy_yaw=(0.845, 0.0, math.pi / 2.0),
         )
     if kind == StationKind.FRONT_77CM:
         scene_dir = root / "scene_77cm_front"
@@ -368,6 +442,15 @@ class PhysicsDRSpec:
     funnel_west_x_range: tuple[float, float] = (0.89, 0.98)
     funnel_west_y_range: tuple[float, float] = (-0.11, 0.10)
     funnel_west_yaw_deg_range: tuple[float, float] = (78.0, 100.0)
+    flash_pull_west_x_range: tuple[float, float] = (0.80, 1.00)
+    flash_pull_west_y_range: tuple[float, float] = (-0.50, -0.20)
+    flash_pull_west_yaw_deg_range: tuple[float, float] = (-15.0, 30.0)
+    flash_pull_west_y_nav_offset_m: float = 0.25
+    flash_pull_west_base_y_range: tuple[float, float] = (-0.55, 0.16)
+    flash_pull_south_chute_dx_range_m: tuple[float, float] = (-0.10, 0.06)
+    flash_pull_south_chute_ds_range_m: tuple[float, float] = (-0.16, 0.08)
+    flash_pull_south_chute_dyaw_deg_range: tuple[float, float] = (-8.0, 8.0)
+    flash_pull_south_chute_friction: float = 0.38
     peel_basin_half_xy_m: float = 0.038
     peel_basin_half_yaw_deg: float = 4.5
     thermal_states: tuple[str, ...] = ("warm", "cooled")
@@ -444,6 +527,13 @@ class QualityGateSpec:
     min_funnel_broken_seams_max: int = 0
     require_hard_zone_brace: bool = True
     min_hard_zone_brace_fn_ratio: float = 0.95
+    max_flash_pull_duration_s: float = 30.0
+    max_south_flash_pull_duration_s: float = 35.0
+    max_flash_pull_wrist_torque_nm: float = 18.0
+    max_flash_pull_camera_peak_n: float = 0.0
+    max_flash_pull_robot_tank_contacts: int = 0
+    max_flash_pull_norm_seam_damage: float = 1.0
+    require_tank_supported_on_table: bool = True
 
 
 @dataclass(frozen=True)
@@ -550,6 +640,12 @@ class EpisodeSpec:
     branch_index: int = 0
     task_prompt: str = ""
     base_se2: tuple[float, float, float] | None = None
+    neg_y_removed: bool = False
+    from_chute: bool = False
+    chute_dx_m: float = 0.0
+    chute_ds_m: float = 0.0
+    chute_dyaw_deg: float = 0.0
+    chute_friction: float = 0.38
 
     def __post_init__(self) -> None:
         if not self.task_prompt:
@@ -560,6 +656,11 @@ class EpisodeSpec:
                 float(self.base_se2[1]),
                 float(self.base_se2[2]),
             )
+        self.from_chute = bool(self.from_chute)
+        self.chute_dx_m = float(self.chute_dx_m)
+        self.chute_ds_m = float(self.chute_ds_m)
+        self.chute_dyaw_deg = float(self.chute_dyaw_deg)
+        self.chute_friction = float(self.chute_friction)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -587,6 +688,12 @@ class EpisodeSpec:
             if raw_base is not None
             else None
         )
+        d["neg_y_removed"] = bool(d.get("neg_y_removed", False))
+        d["from_chute"] = bool(d.get("from_chute", False))
+        d["chute_dx_m"] = float(d.get("chute_dx_m", 0.0))
+        d["chute_ds_m"] = float(d.get("chute_ds_m", 0.0))
+        d["chute_dyaw_deg"] = float(d.get("chute_dyaw_deg", 0.0))
+        d["chute_friction"] = float(d.get("chute_friction", 0.38))
         return cls(**d)
 
 
@@ -636,7 +743,7 @@ def load_calibration_bundle(
         if isinstance(station, str)
         else (station if station is not None else StationKind.FRONT_95CM)
     )
-    use_0980_pack = station_kind == StationKind.FRONT_95CM
+    use_0980_pack = station_kind in (StationKind.FRONT_95CM, StationKind.FRONT_90CM)
     stereo_fname = "stereo_params_0980.json" if use_0980_pack else "stereo_params.json"
     ft_fname = "ft_gravity_0980.json" if use_0980_pack else "ft_gravity_6214.json"
     calib_pack = "0980_95cm_c2b" if use_0980_pack else "6214_77cm"

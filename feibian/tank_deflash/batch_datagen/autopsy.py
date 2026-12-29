@@ -47,6 +47,10 @@ if __package__ in (None, ""):
     __package__ = "batch_datagen"
 
 from .config import (
+    CAM_FLASH_EXEMPT_SKILLS,
+    CHAINED_FLASH_PULL_SKILLS,
+    FLASH_PULL_ALIGN_SKILLS,
+    HARD_ZONE_BRACE_EXEMPT_SKILLS,
     BatchGenConfig,
     ControlMode,
     EpisodeSpec,
@@ -65,11 +69,7 @@ _WORKER_ENV: CalibratedDeflashEnv | None = None
 _WORKER_IK: GuardedDiffIK | None = None
 _WORKER_EX: SkillExecutor | None = None
 _WRIST_J4_J6_INDICES: tuple[int, ...] = (4, 5, 6, 11, 12, 13)
-_CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = (
-    SkillKind.FUNNEL_SOUTH_DROP,
-    SkillKind.FUNNEL_WEST_ALIGN,
-    SkillKind.ALIGN_SOUTH_FIXED,
-)
+_CAM_FLASH_EXEMPT_SKILLS: tuple[SkillKind, ...] = CAM_FLASH_EXEMPT_SKILLS
 
 
 def _max_camera_flash_peak(raw: Any) -> tuple[float, str]:
@@ -144,6 +144,19 @@ def _find_first_violation(
         cnt = int(getattr(env, attr_name, 0))
         return cap == 0 or cnt > cap
 
+    cur_spec = getattr(env, "_current_spec", None)
+    cur_skill = getattr(cur_spec, "skill", None) if cur_spec is not None else None
+    is_flash_pull = cur_skill in FLASH_PULL_ALIGN_SKILLS
+    is_chained_fp = cur_skill in CHAINED_FLASH_PULL_SKILLS
+    strict_align_now = is_flash_pull or (
+        is_chained_fp
+        and (
+            bool(getattr(env, "_align_phase_active", False))
+            or phase == SkillPhase.ALIGN_TANK
+        )
+    )
+    strict_cam_gids = getattr(env, "_strict_camera_gids", None) or {}
+
     for k in range(int(d.ncon)):
         c = d.contact[k]
         g1, g2 = int(c.geom1), int(c.geom2)
@@ -154,6 +167,17 @@ def _find_first_violation(
         n1 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g1) or f"g{g1}"
         n2 = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g2) or f"g{g2}"
         dist_mm = float(c.dist) * 1000.0
+        # 0. Strict flash-pull gates: ZERO robot-tank hull contact & ZERO camera contact
+        if strict_align_now:
+            if (not is_flex) and (
+                (g1 in robot_ids and g2 in tank_ids)
+                or (g2 in robot_ids and g1 in tank_ids)
+            ):
+                return _make_viol("robot_tank", n1, n2, dist_mm)
+            if g1 in strict_cam_gids or g2 in strict_cam_gids:
+                cam_nm = strict_cam_gids.get(g1) or strict_cam_gids.get(g2) or n1
+                other_nm = "flash" if is_flex else (n2 if g1 in strict_cam_gids else n1)
+                return _make_viol("camera_all", cam_nm, other_nm, dist_mm)
         # 1. Table contact
         if (
             (g1 in table_ids and g2 in robot_ids)
@@ -213,6 +237,30 @@ def _find_first_violation(
         if cnt > cap:
             return _make_viol(kind, "-", "-", 0.0, count=cnt)
 
+    if strict_align_now:
+        rt_attr = (
+            "_robot_tank_contacts"
+            if is_flash_pull
+            else "_align_phase_robot_tank_contacts"
+        )
+        rt_cnt = int(getattr(env, rt_attr, 0))
+        if rt_cnt > g.max_flash_pull_robot_tank_contacts:
+            return _make_viol("robot_tank", "-", "tank", 0.0, count=rt_cnt)
+        cam_dict = (
+            getattr(env, "_camera_all_peak_n", {})
+            if is_flash_pull
+            else getattr(env, "_align_phase_camera_all_peak_n", {})
+        )
+        cam_all_pk, cam_all_nm = _max_camera_flash_peak(cam_dict)
+        if cam_all_pk > g.max_flash_pull_camera_peak_n:
+            return _make_viol(
+                "camera_all",
+                cam_all_nm,
+                "-",
+                0.0,
+                camera_all_peak_n=round(cam_all_pk, 3),
+            )
+
     if f_max > g.max_single_arm_ext_force_n:
         return _make_viol("force", "-", "-", 0.0)
 
@@ -237,7 +285,10 @@ def _find_first_violation(
             wrist_tau = max(
                 wrist_tau, float(np.max(np.abs(tau_arr[list(_WRIST_J4_J6_INDICES)])))
             )
-    if wrist_tau > g.max_wrist_torque_nm:
+    wrist_cap = (
+        g.max_flash_pull_wrist_torque_nm if is_flash_pull else g.max_wrist_torque_nm
+    )
+    if wrist_tau > wrist_cap:
         return _make_viol(
             "wrist_torque", "-", "-", 0.0, wrist_torque_nm=round(wrist_tau, 2)
         )
@@ -247,11 +298,8 @@ def _find_first_violation(
             "wrist_ext_moment", "-", "-", 0.0, wrist_ext_moment_nm=round(ext_mom_max, 2)
         )
 
-    cur_spec = getattr(env, "_current_spec", None)
-    cam_exempt = (
-        cur_spec is not None
-        and getattr(cur_spec, "skill", None) in _CAM_FLASH_EXEMPT_SKILLS
-    )
+    cam_exempt = cur_skill in CAM_FLASH_EXEMPT_SKILLS
+    hz_exempt = cur_skill in HARD_ZONE_BRACE_EXEMPT_SKILLS
     raw_cam_flash = tel.get("camera_flash_peak_n")
     if raw_cam_flash is None:
         raw_cam_flash = getattr(getattr(t, "metrics", None), "camera_flash_peak_n", 0.0)
@@ -267,7 +315,23 @@ def _find_first_violation(
 
     if tilt > g.max_tank_tilt_deg:
         return _make_viol("tilt", "-", "-", 0.0)
-    if g.require_hard_zone_brace and not cam_exempt:
+    if (is_flash_pull or is_chained_fp) and g.require_tank_supported_on_table:
+        unsupp = int(getattr(env, "_tank_unsupported_steps", 0))
+        if unsupp > 0:
+            return _make_viol(
+                "tank_unsupported", "tank", "table_top", 0.0, count=unsupp
+            )
+    if is_flash_pull:
+        norm_dmg = float(getattr(env, "_max_norm_seam_damage_pos_y", 0.0))
+        if norm_dmg >= g.max_flash_pull_norm_seam_damage:
+            return _make_viol(
+                "seam_damage",
+                "pos_y",
+                "tank",
+                0.0,
+                max_norm_seam_damage_pos_y=round(norm_dmg, 4),
+            )
+    if g.require_hard_zone_brace and not hz_exempt:
         hz_sum = float(getattr(env, "_hard_zone_brace_fn_sum", 0.0))
         sz_sum = float(getattr(env, "_soft_zone_brace_fn_sum", 0.0))
         hz_tot = hz_sum + sz_sum
@@ -365,6 +429,12 @@ def _run_one_autopsy(
         "br_max": round(float(m.get("peak_brace_force", 0.0)), 1),
         "wrist_tau": round(wrist_tau_peak, 2),
         "cam_flash": round(cam_flash_peak, 2),
+        "cam_all_peak_n": round(float(m.get("camera_all_peak_max_n", 0.0)), 3),
+        "min_wcam_mm": m.get("min_wrist_camera_clearance_mm"),
+        "max_seam_dmg": round(float(m.get("max_norm_seam_damage_pos_y", 0.0)), 4),
+        "robot_tank": int(m.get("robot_tank_contacts", 0)),
+        "tank_supp": bool(m.get("tank_supported_on_table", True)),
+        "dur_s": round(float(m.get("sim_time_s", 0.0)), 2),
         "tilt": round(float(m.get("max_tank_tilt_deg", 0.0)), 2),
         "tbl": int(m.get("robot_table_contacts", 0)),
         "met": int(m.get("metal_tank_contacts", 0)),

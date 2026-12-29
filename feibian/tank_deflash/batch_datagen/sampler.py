@@ -494,10 +494,9 @@ class FeasibleStratifiedSampler:
         pos = self._qmc_pos[skill]
         if pos >= len(buf):
             engine = self._qmc_engines[skill]
-            if self.method == "sobol":
-                buf = engine.random_base2(self._qmc_chunk_pow2)
-            else:
-                buf = engine.random(1 << self._qmc_chunk_pow2)
+            # Use random(n) instead of random_base2(m): Sobol.random_base2 raises
+            # ValueError on the 3rd chunk (128 + 64 = 192 is not a power of 2).
+            buf = engine.random(1 << self._qmc_chunk_pow2)
             self._qmc_buffers[skill] = buf
             pos = 0
         self._qmc_pos[skill] = pos + 1
@@ -509,6 +508,11 @@ class FeasibleStratifiedSampler:
         dr = self.dr
         base_se2 = self._station_spec.get_base_se2(skill)
         basin = self._station_spec.get_basin(skill)
+        from_chute = False
+        chute_dx_m = 0.0
+        chute_ds_m = 0.0
+        chute_dyaw_deg = 0.0
+        chute_friction = float(dr.flash_pull_south_chute_friction)
 
         if skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.CHAINED_SOUTH_CYCLE):
             # Wide production drop distribution shifted to the station's South nominal center.
@@ -525,6 +529,24 @@ class FeasibleStratifiedSampler:
                 dr.funnel_south_y_range[1] + shift_y,
             )
             tyaw = math.radians(_lerp(float(u[2]), *dr.funnel_south_yaw_deg_range))
+        elif skill in (
+            SkillKind.FLASH_PULL_SOUTH_ALIGN,
+            SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
+        ):
+            # Real 56-deg chute drops with fixed South stance base_se2.
+            from_chute = True
+            chute_dx_m = round(
+                _lerp(float(u[0]), *dr.flash_pull_south_chute_dx_range_m), 5
+            )
+            chute_ds_m = round(
+                _lerp(float(u[1]), *dr.flash_pull_south_chute_ds_range_m), 5
+            )
+            chute_dyaw_deg = round(
+                _lerp(float(u[2]), *dr.flash_pull_south_chute_dyaw_deg_range), 3
+            )
+            tx = basin.center_x
+            ty = basin.center_y
+            tyaw = basin.center_yaw_rad
         elif skill in (SkillKind.FUNNEL_WEST_ALIGN, SkillKind.CHAINED_WEST_CYCLE):
             # Wide skewed west-side distribution shifted to the station's West nominal center.
             shift_x = basin.center_x - 0.96
@@ -540,6 +562,15 @@ class FeasibleStratifiedSampler:
                 dr.funnel_west_y_range[1] + shift_y,
             )
             tyaw = math.radians(_lerp(float(u[2]), *dr.funnel_west_yaw_deg_range))
+        elif skill in (
+            SkillKind.FLASH_PULL_WEST_ALIGN,
+            SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+        ):
+            # Post-South wide distribution with neg_y removed and fixed global west_base_se2.
+            tx = _lerp(float(u[0]), *dr.flash_pull_west_x_range)
+            ty = _lerp(float(u[1]), *dr.flash_pull_west_y_range)
+            tyaw = math.radians(_lerp(float(u[2]), *dr.flash_pull_west_yaw_deg_range))
+            base_se2 = self._station_spec.west_base_se2
         elif skill in (
             SkillKind.PEEL_LONG_FIXED,
             SkillKind.PEEL_SHORT_FIXED,
@@ -630,7 +661,14 @@ class FeasibleStratifiedSampler:
         sticky_scale = _lerp(float(u[14]), *dr.sticky_force_scale_range)
 
         u_rec = float(u[15])
-        if skill in (SkillKind.FUNNEL_SOUTH_DROP, SkillKind.FUNNEL_WEST_ALIGN):
+        if skill in (
+            SkillKind.FUNNEL_SOUTH_DROP,
+            SkillKind.FUNNEL_WEST_ALIGN,
+            SkillKind.FLASH_PULL_WEST_ALIGN,
+            SkillKind.FLASH_PULL_SOUTH_ALIGN,
+            SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+            SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
+        ):
             recovery_kind = RecoveryKind.NONE
         elif skill == SkillKind.RECOVERY_PEEL:
             rec_idx = min(
@@ -686,6 +724,16 @@ class FeasibleStratifiedSampler:
             target_peel_seams=self.cfg.target_peel_seams,
             branch_index=0,
             base_se2=base_se2,
+            neg_y_removed=skill
+            in (
+                SkillKind.FLASH_PULL_WEST_ALIGN,
+                SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
+            ),
+            from_chute=from_chute,
+            chute_dx_m=chute_dx_m,
+            chute_ds_m=chute_ds_m,
+            chute_dyaw_deg=chute_dyaw_deg,
+            chute_friction=chute_friction,
         )
 
     def _check_feasible(self, spec: EpisodeSpec) -> tuple[bool, dict[str, Any]]:

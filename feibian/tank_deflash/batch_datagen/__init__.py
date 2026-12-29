@@ -15,6 +15,11 @@
 """First-principles batch simulation data generator for SX12-2 tank deflashing."""
 
 from .config import (
+    CAM_FLASH_EXEMPT_SKILLS,
+    CHAINED_FLASH_PULL_SKILLS,
+    FLASH_PULL_ALIGN_SKILLS,
+    FLASH_PULL_SKILLS,
+    HARD_ZONE_BRACE_EXEMPT_SKILLS,
     BatchGenConfig,
     ControlMode,
     EpisodeSpec,
@@ -34,8 +39,13 @@ from .config import (
 
 __all__ = [
     "BatchGenConfig",
+    "CAM_FLASH_EXEMPT_SKILLS",
+    "CHAINED_FLASH_PULL_SKILLS",
     "ControlMode",
     "EpisodeSpec",
+    "FLASH_PULL_ALIGN_SKILLS",
+    "FLASH_PULL_SKILLS",
+    "HARD_ZONE_BRACE_EXEMPT_SKILLS",
     "PhysicsDRSpec",
     "QualityGateSpec",
     "RecoveryKind",

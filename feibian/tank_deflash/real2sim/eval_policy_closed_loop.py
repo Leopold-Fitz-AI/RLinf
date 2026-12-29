@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -614,20 +615,28 @@ def run_station_closed_loop_episode(
     peel_frac = 0.0
     step = -1
 
-    basin = env.station_spec.get_basin(skill_kind)
+    basin = env.station_spec.get_basin(skill_kind, base_se2=ep_spec.base_se2)
+    is_flash_pull = skill_kind in (
+        SkillKind.FLASH_PULL_WEST_ALIGN,
+        SkillKind.FLASH_PULL_SOUTH_ALIGN,
+    )
     is_funnel = skill_kind in (
         SkillKind.FUNNEL_SOUTH_DROP,
         SkillKind.FUNNEL_WEST_ALIGN,
+        SkillKind.FLASH_PULL_WEST_ALIGN,
+        SkillKind.FLASH_PULL_SOUTH_ALIGN,
         SkillKind.ALIGN_SOUTH_FIXED,
     )
     is_long = skill_kind in (
         SkillKind.PEEL_LONG_FIXED,
         SkillKind.CHAINED_SOUTH_CYCLE,
+        SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE,
     )
     is_short = skill_kind in (
         SkillKind.PEEL_SHORT_WEST,
         SkillKind.PEEL_SHORT_FIXED,
         SkillKind.CHAINED_WEST_CYCLE,
+        SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE,
     )
 
     try:
@@ -698,7 +707,27 @@ def run_station_closed_loop_episode(
                 tx, ty, tyaw, _ = env.get_tank_pose_se2()
                 if (bn + bp) > 0:
                     break
-                if basin.contains(tx, ty, tyaw):
+                if is_flash_pull:
+                    if (
+                        int(sm.get("robot_tank_contacts", 0)) > 0
+                        or float(sm.get("camera_all_peak_max_n", 0.0)) > 0.0
+                        or not bool(sm.get("tank_supported_on_table", True))
+                    ):
+                        break
+                    if skill_kind == SkillKind.FLASH_PULL_WEST_ALIGN:
+                        dx_b, _dy_b, dyaw_b = basin.error_to_center(tx, ty, tyaw)
+                        m2_ok = (
+                            abs(dx_b) <= basin.half_x_m
+                            and abs(math.degrees(dyaw_b)) <= basin.half_yaw_deg
+                            and -0.575 <= ty <= 0.185
+                        )
+                        if basin.contains(tx, ty, tyaw) or m2_ok:
+                            success = True
+                            break
+                    elif basin.contains(tx, ty, tyaw):
+                        success = True
+                        break
+                elif basin.contains(tx, ty, tyaw):
                     success = True
                     break
             elif is_long:
@@ -785,7 +814,11 @@ def evaluate_policy_closed_loop(
         expected_control_hz=25,
         expected_contract_version=contract_version,
     )
-    use_batch_station = station in ("lpg300_95cm_front", "lpg300_77cm_front")
+    use_batch_station = station in (
+        "lpg300_95cm_front",
+        "lpg300_90cm_front",
+        "lpg300_77cm_front",
+    )
     if task_prompt is not None:
         resolved_prompt = task_prompt
     elif use_batch_station:
@@ -1036,9 +1069,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--station",
-        choices=["lpg300_latest", "lpg300_95cm_front", "lpg300_77cm_front"],
+        choices=[
+            "lpg300_latest",
+            "lpg300_95cm_front",
+            "lpg300_90cm_front",
+            "lpg300_77cm_front",
+        ],
         default="lpg300_latest",
-        help="Station geometry/dynamics profile (use lpg300_95cm_front for 0980 C2b batch_datagen parity).",
+        help="Station geometry/dynamics profile (use lpg300_95cm_front or lpg300_90cm_front for 0980 C2b batch_datagen parity).",
     )
     parser.add_argument(
         "--skill",
@@ -1048,11 +1086,15 @@ def main() -> None:
             "peel_short_fixed",
             "funnel_south_drop",
             "funnel_west_align",
+            "flash_pull_west_align",
+            "flash_pull_south_align",
             "chained_south_cycle",
             "chained_west_cycle",
+            "chained_west_flash_pull_cycle",
+            "chained_south_flash_pull_cycle",
         ],
         default="peel_long_fixed",
-        help="Target skill when --station is lpg300_95cm_front or lpg300_77cm_front.",
+        help="Target skill when --station is lpg300_95cm_front, lpg300_90cm_front, or lpg300_77cm_front.",
     )
     parser.add_argument(
         "--init-mode",

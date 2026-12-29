@@ -55,10 +55,10 @@ def _is_0980_station(
     calib: dict[str, Any] | None = None,
     station: Any = None,
 ) -> bool:
-    """Return True when targeting the 0980 / FRONT_95CM station (5:4 -> 5:3, 90.06 deg head FOV)."""
+    """Return True when targeting the 0980 / FRONT_95CM / FRONT_90CM station (5:4 -> 5:3, 90.06 deg head FOV)."""
     if station is not None:
         st_str = str(getattr(station, "value", station)).lower()
-        return any(tok in st_str for tok in ("95cm", "0980"))
+        return any(tok in st_str for tok in ("95cm", "90cm", "0980"))
     if model is not None:
         if (
             mujoco.mj_name2id(

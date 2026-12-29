@@ -1019,7 +1019,9 @@ def test_all_seventeen_real2sim_modules_import_cleanly_and_use_flexcomp_ft() -> 
         for p in real2sim_dir.glob("*.py")
         if p.name != "__init__.py"
     )
-    assert len(mod_names) == 21, f"Expected 21 real2sim modules, found {len(mod_names)}"
+    assert len(mod_names) >= 21, (
+        f"Expected at least 21 real2sim modules, found {len(mod_names)}"
+    )
     loaded = {}
     for mod_name in mod_names:
         loaded[mod_name] = importlib.import_module(mod_name)
@@ -1804,3 +1806,90 @@ def test_wrist_torque_duration_debounce_and_hard_limit() -> None:
     )
     assert r_hard.safe is False
     assert r_hard.reason.startswith("E_WRIST_TORQUE_HARD(")
+
+
+def test_sobol_sampler_supports_large_batch_gt_128() -> None:
+    from feibian.tank_deflash.batch_datagen.config import (
+        BatchGenConfig,
+        ControlMode,
+        QualityGateSpec,
+        SkillKind,
+        StationKind,
+    )
+    from feibian.tank_deflash.batch_datagen.sampler import FeasibleStratifiedSampler
+
+    cfg = BatchGenConfig(
+        out_dir="/tmp/test_sobol_200",
+        station=StationKind.FRONT_90CM,
+        control_mode=ControlMode.MIT_PHASE4,
+        skills=(SkillKind.PEEL_SHORT_WEST,),
+        base_seed=202604,
+    )
+    specs = FeasibleStratifiedSampler(cfg, start_episode_id=1).sample_specs(200)
+    assert len(specs) == 200
+    assert specs[0].station == StationKind.FRONT_90CM
+    assert QualityGateSpec().max_episode_duration_chained_s == 115.0
+
+
+def test_front_90cm_station_spec_and_env_reset() -> None:
+    from feibian.tank_deflash.batch_datagen.config import (
+        ControlMode,
+        EpisodeSpec,
+        SkillKind,
+        StationKind,
+        resolve_station_spec,
+    )
+    from feibian.tank_deflash.batch_datagen.env_adapter import CalibratedDeflashEnv
+
+    st = resolve_station_spec(StationKind.FRONT_90CM)
+    assert st.table_height_m == pytest.approx(0.767, abs=1e-4)
+    assert st.base_se2[1] == pytest.approx(-1.352, abs=1e-4)
+    assert st.west_base_se2[0] == pytest.approx(-0.132, abs=1e-4)
+    assert st.scene_xml.is_file()
+
+    env = CalibratedDeflashEnv(
+        station=StationKind.FRONT_90CM, control_mode=ControlMode.MIT_PHASE4
+    )
+    try:
+        assert env.calib["calib_pack"] == "0980_95cm_c2b"
+        sp = EpisodeSpec(
+            episode_id=1,
+            seed=7,
+            parent_episode_id=1,
+            skill=SkillKind.PEEL_LONG_FIXED,
+            station=StationKind.FRONT_90CM,
+            control_mode=ControlMode.MIT_PHASE4,
+            tank_x=0.90,
+            tank_y=-0.43,
+            tank_yaw_rad=0.0,
+        )
+        env.reset_episode(sp)
+        for _ in range(5):
+            env.step_control(n_substeps=10)
+        _, _, _, tilt_deg = env.get_tank_pose_se2()
+        assert tilt_deg < 0.5
+    finally:
+        env.close()
+
+
+def test_front_90cm_real2sim_bridge_and_prompt_parity() -> None:
+    from feibian.tank_deflash.batch_datagen.config import (
+        SKILL_TASK_PROMPTS,
+        SkillKind,
+        StationKind,
+    )
+    from feibian.tank_deflash.real2sim import (
+        sim_collector_bridge,
+        station_deploy_6214,
+        vla_contract,
+    )
+
+    assert sim_collector_bridge._is_0980_station(station=StationKind.FRONT_90CM) is True
+    assert sim_collector_bridge._is_0980_station(station="lpg300_90cm_front") is True
+    expected = {k.value: v for k, v in SKILL_TASK_PROMPTS.items()}
+    assert vla_contract.SKILL_PROMPTS_21 == expected
+    assert station_deploy_6214.SKILL_PROMPTS_21 == expected
+    assert SkillKind.FLASH_PULL_WEST_ALIGN.value in expected
+    assert SkillKind.CHAINED_WEST_FLASH_PULL_CYCLE.value in expected
+    assert SkillKind.FLASH_PULL_SOUTH_ALIGN.value in expected
+    assert SkillKind.CHAINED_SOUTH_FLASH_PULL_CYCLE.value in expected

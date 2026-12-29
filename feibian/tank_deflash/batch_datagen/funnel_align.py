@@ -39,7 +39,7 @@ from typing import Any, Callable
 import mujoco
 import numpy as np
 
-from .config import EpisodeSpec, SkillPhase
+from .config import EpisodeSpec, SkillPhase, StationKind
 from .ik_solver import GuardedDiffIK, pad_brace_orientation, rotmat_to_rotvec
 from .primitives import RolloutResult
 
@@ -828,6 +828,43 @@ class PlanarSE2Funnel:
                     ).startswith(f"{s}_")
                 }
                 self._arm_bad_tank_geoms[s] = tuple(sorted((met_g & hand_s) | arm_nh))
+        # Precompute extreme + strided mesh vertices of L/R_base_cam_bracket_col
+        # for fast, exact camera-bracket-to-flash clearance checks (vs coarse rbound sphere).
+        self._cam_bracket_verts: dict[str, tuple[int, np.ndarray]] = {}
+        for s in ("L", "R"):
+            gid = mujoco.mj_name2id(
+                m, mujoco.mjtObj.mjOBJ_GEOM, f"{s}_base_cam_bracket_col"
+            )
+            if gid < 0:
+                continue
+            if int(m.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_MESH):
+                mid = int(m.geom_dataid[gid])
+                v_adr = int(m.mesh_vertadr[mid])
+                v_num = int(m.mesh_vertnum[mid])
+                verts = m.mesh_vert[v_adr : v_adr + v_num].copy()
+                idx_set: set[int] = set(range(0, v_num, max(1, v_num // 24)))
+                for dx in (-1.0, 0.0, 1.0):
+                    for dy in (-1.0, 0.0, 1.0):
+                        for dz in (-1.0, 0.0, 1.0):
+                            if dx == 0.0 and dy == 0.0 and dz == 0.0:
+                                continue
+                            proj = (
+                                verts[:, 0] * dx + verts[:, 1] * dy + verts[:, 2] * dz
+                            )
+                            idx_set.add(int(np.argmax(proj)))
+                self._cam_bracket_verts[s] = (gid, verts[sorted(idx_set)])
+            else:
+                sz = m.geom_size[gid]
+                corners = np.array(
+                    [
+                        [sx * sz[0], sy * sz[1], sz_i * sz[2]]
+                        for sx in (-1.0, 1.0)
+                        for sy in (-1.0, 1.0)
+                        for sz_i in (-1.0, 1.0)
+                    ],
+                    dtype=np.float64,
+                )
+                self._cam_bracket_verts[s] = (gid, corners)
 
     def _true_metal_nh_clearance_on_data(
         self,
@@ -1034,6 +1071,21 @@ class PlanarSE2Funnel:
         p_t = np.array([tx, ty, th], dtype=np.float64)
         return p_t, R_t, tx, ty, tyaw, tilt_deg
 
+    def _is_south_90(self) -> bool:
+        """True iff operating on FRONT_90CM South corridor (orthogonal to _is_west_90)."""
+        if self.env.station_spec.kind != StationKind.FRONT_90CM:
+            return False
+        _, R_t, _, _, _, _ = self._tank_frame()
+        _, u_fwd, _, _ = _get_base_frame(self.env)
+        return float(np.dot(R_t[:, 1], u_fwd)) > 0.0
+
+    def _is_west_90(self) -> bool:
+        """True iff operating on FRONT_90CM West corridor (orthogonal to _is_south_90)."""
+        return (
+            self.env.station_spec.kind == StationKind.FRONT_90CM
+            and self._front_face() == "pos_y"
+        )
+
     def _all_flash_vertices_world(self) -> np.ndarray | None:
         task = getattr(self.env, "task", None)
         if task is None or not hasattr(task, "flex_vertices_world"):
@@ -1044,6 +1096,10 @@ class PlanarSE2Funnel:
                 chunks.append(
                     np.asarray(task.flex_vertices_world(side), dtype=np.float64)
                 )
+        if self._is_south_90() and hasattr(task, "ear_vertices_world"):
+            ear_v = np.asarray(task.ear_vertices_world(), dtype=np.float64)
+            if len(ear_v) > 0:
+                chunks.append(ear_v)
         return np.vstack(chunks) if chunks else None
 
     def _flash_min_dist(
@@ -1054,6 +1110,57 @@ class PlanarSE2Funnel:
             return 1.0
         diffs = verts - np.asarray(p_world, dtype=np.float64)
         return float(np.sqrt(np.min(np.sum(diffs * diffs, axis=1))))
+
+    def _cam_flash_min_dist_on_data(
+        self,
+        d: Any,
+        arm: str,
+        flash_verts: np.ndarray | None,
+        *,
+        flex_radius_m: float = 0.0075,
+    ) -> float:
+        """Exact signed clearance (m) from camera bracket mesh vertices to live flash."""
+        if (
+            flash_verts is None
+            or len(flash_verts) == 0
+            or arm not in self._cam_bracket_verts
+        ):
+            return 1.0
+        gid, vm = self._cam_bracket_verts[arm]
+        pg = d.geom_xpos[gid]
+        Rg = d.geom_xmat[gid].reshape(3, 3)
+        vw = pg + vm @ Rg.T
+        diffs = vw[:, None, :] - flash_verts[None, :, :]
+        return float(np.sqrt(np.min(np.sum(diffs * diffs, axis=2)))) - flex_radius_m
+
+    def _cam_flash_min_dist(
+        self,
+        arm: str,
+        q_arm: np.ndarray,
+        flash_verts: np.ndarray | None = None,
+    ) -> float:
+        """Signed clearance from ``arm``'s C2b camera bracket collision geom to live flash."""
+        verts = self._all_flash_vertices_world() if flash_verts is None else flash_verts
+        if verts is None or len(verts) == 0:
+            return 1.0
+        if self._is_south_90():
+            d_sc = self.ik._scratch
+            d_sc.qpos[:] = self.env.data.qpos
+            d_sc.qpos[self.ik.arm_qpos_idx[arm]] = q_arm
+            mujoco.mj_kinematics(self.env.model, d_sc)
+            return self._cam_flash_min_dist_on_data(d_sc, arm, verts)
+        gid = mujoco.mj_name2id(
+            self.env.model, mujoco.mjtObj.mjOBJ_GEOM, f"{arm}_base_cam_bracket_col"
+        )
+        if gid < 0:
+            return 1.0
+        d_sc = self.ik._scratch
+        d_sc.qpos[:] = self.env.data.qpos
+        d_sc.qpos[self.ik.arm_qpos_idx[arm]] = q_arm
+        mujoco.mj_kinematics(self.env.model, d_sc)
+        gpos = d_sc.geom_xpos[gid]
+        gr = float(self.env.model.geom_rbound[gid])
+        return float(np.sqrt(np.min(np.sum((verts - gpos) ** 2, axis=1)))) - gr
 
     def _sample_wall_local(
         self, face: str, coord: float, z_mm: int
@@ -1141,21 +1248,62 @@ class PlanarSE2Funnel:
     ) -> tuple[str, float, int, tuple[np.ndarray, float]] | None:
         """Select reachable, flash-free ``(face, y_loc, z_mm, (fwd_hint, jaw_lift))``."""
         p_t, R_t, _, _, _, _ = self._tank_frame()
-        p_base, u_fwd, u_left, _ = _get_base_frame(self.env)
+        p_base, u_fwd, u_left, u_up = _get_base_frame(self.env)
         face, t_fwd_sign = self._flank_face_for_arm(arm)
         n_ref = u_left if arm == "L" else -u_left
         flash_verts = self._all_flash_vertices_world()
+        is_south_90 = (
+            t_fwd_sign > 0.0 and self.env.station_spec.kind == StationKind.FRONT_90CM
+        )
         hint_pair = self._canonical_hint(arm, is_front_wall=False, face=face)
+        if is_south_90 and arm == "L" and face == "neg_x":
+            # -75 deg pitch lifts L_base_cam_bracket_col +11..20 mm clear of neg_y flash skirt.
+            hint_cands: tuple[tuple[np.ndarray, float], ...] = (
+                (
+                    _normalize(
+                        math.cos(math.radians(-75.0)) * u_fwd
+                        + math.sin(math.radians(-75.0)) * u_up
+                    ),
+                    0.18,
+                ),
+                hint_pair,
+            )
+        elif is_south_90 and arm == "R" and face == "pos_x":
+            # -45 deg maximizes R_base_cam_bracket_col clearance to flash_neg_y_ear & North reach;
+            # keep -50 / -68 deg only as fallbacks gated by exact ear-inclusive clearance.
+            hint_cands = (
+                hint_pair,
+                (
+                    _normalize(
+                        math.cos(math.radians(-50.0)) * u_fwd
+                        + math.sin(math.radians(-50.0)) * u_up
+                    ),
+                    0.26,
+                ),
+                (
+                    _normalize(
+                        math.cos(math.radians(-68.0)) * u_fwd
+                        + math.sin(math.radians(-68.0)) * u_up
+                    ),
+                    0.26,
+                ),
+            )
+        else:
+            hint_cands = (hint_pair,)
 
         # pos_x has its flat vertical belt strictly at z=185..195 (slopes inward above z=195);
         # neg_x is vertical all the way up to z=250 (use z=225..240 above flash).
         y_com = float(_TANK_COM_LOCAL_XY[1])
         y_des = y_com + t_fwd_sign * target_r_fwd
-        grid = (
-            np.linspace(-0.36, 0.32, 18)
-            if face == "neg_x"
-            else np.linspace(-0.34, 0.27, 26)
-        )
+        if is_south_90 and arm == "R" and face == "pos_x":
+            y_des = max(y_des, -0.195)
+            grid = np.linspace(-0.205, 0.24, 24)
+        else:
+            grid = (
+                np.linspace(-0.36, 0.32, 18)
+                if face == "neg_x"
+                else np.linspace(-0.34, 0.27, 26)
+            )
         max_ang = _max_normal_ang_deg(arm, is_front_wall=False)
 
         geo_cands: list[tuple[float, float, int, np.ndarray, np.ndarray]] = []
@@ -1205,119 +1353,360 @@ class PlanarSE2Funnel:
             return None
         geo_cands.sort(key=lambda item: item[0])
 
-        best: tuple[float, str, float, int] | None = None
-        fwd_h, jlift = hint_pair
-        for _, y_loc, z_mm, p_w, n_w in geo_cands[:14]:
-            rot = pad_brace_orientation(
-                n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift
-            )
-            seed = self.ik._best_wrist_seed(arm, rot, "pad", use_scratch_qpos=False)
-            rw = self.ik.solve_arm_ik(
-                arm,
-                p_w,
-                rot,
-                site_kind="pad",
-                q_init=seed,
-                rot_weight=0.38,
-                max_iters=24,
-                check_clearance=True,
-                allow_tank_contact=True,
-                safe_margin=0.012,
-                allow_reseed=True,
-            )
-            p_pre_c = p_w + 0.120 * n_w
-            if float(np.dot(p_pre_c - p_base, u_fwd)) > 0.895:
-                p_pre_c = (
-                    p_pre_c - (float(np.dot(p_pre_c - p_base, u_fwd)) - 0.895) * u_fwd
+        best: tuple[float, str, float, int, tuple[np.ndarray, float]] | None = None
+        for cand_hint in hint_cands:
+            fwd_h, jlift = cand_hint
+            for _, y_loc, z_mm, p_w, n_w in geo_cands[:14]:
+                rot = pad_brace_orientation(
+                    n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift
                 )
-            rp = self.ik.solve_arm_ik(
-                arm,
-                p_pre_c,
-                rot,
-                site_kind="pad",
-                q_init=rw.q,
-                rot_weight=0.38,
-                max_iters=18,
-                check_clearance=True,
-                allow_tank_contact=False,
-                safe_margin=0.018,
-                allow_reseed=False,
-            )
-            if rw.pos_err_m > 0.025 or rp.pos_err_m > 0.055:
-                continue
-            if rw.min_clearance_m < 0.004 or rp.min_clearance_m < 0.008:
-                continue
-            if (
-                float(rw.details.get("d_conveyor", 1.0)) < 0.030
-                or float(rp.details.get("d_conveyor", 1.0)) < 0.025
-            ):
-                continue
-            # Verify TRUE closed-jaw metal + non-hand (jaw silicone + cam_bracket + wrist) clearance
-            # at wall, pre-contact, AND 6 mm compressed pad offset under 30 N squeeze.
-            tclr_w, _ = self._true_metal_nh_clearance(arm, rw.q)
-            tclr_p, _ = self._true_metal_nh_clearance(arm, rp.q)
-            if tclr_w < 0.0095 or tclr_p < 0.015:
-                continue
-            rc = self.ik.solve_arm_ik(
-                arm,
-                p_w - 0.008 * n_w,
-                rot,
-                site_kind="pad",
-                q_init=rw.q,
-                rot_weight=0.38,
-                max_iters=10,
-                check_clearance=False,
-                allow_tank_contact=True,
-                allow_reseed=False,
-            )
-            tclr_c, _ = self._true_metal_nh_clearance(arm, rc.q)
-            if tclr_c < 0.0040:
-                continue
-            strict_bonus = 0.020 if (tclr_w >= 0.012 and tclr_c >= 0.0065) else 0.0
-            eff_clr = min(
-                tclr_w, tclr_c + 0.0045, tclr_p, rw.min_clearance_m, rp.min_clearance_m
-            )
-            score = (
-                eff_clr
-                + strict_bonus
-                - 0.10 * abs(y_loc - y_des)
-                - 1.5 * rw.pos_err_m
-                - 0.4 * rp.pos_err_m
-            )
-            if best is None or score > best[0]:
-                best = (score, face, y_loc, z_mm)
-            if (
-                tclr_w >= 0.014
-                and tclr_c >= 0.0085
-                and tclr_p >= 0.020
-                and rw.pos_err_m <= 0.008
-            ):
+                seed = self.ik._best_wrist_seed(arm, rot, "pad", use_scratch_qpos=False)
+                rw = self.ik.solve_arm_ik(
+                    arm,
+                    p_w,
+                    rot,
+                    site_kind="pad",
+                    q_init=seed,
+                    rot_weight=0.38,
+                    max_iters=24,
+                    check_clearance=True,
+                    allow_tank_contact=True,
+                    safe_margin=0.012,
+                    allow_reseed=True,
+                )
+                p_pre_c = p_w + 0.120 * n_w
+                if float(np.dot(p_pre_c - p_base, u_fwd)) > 0.895:
+                    p_pre_c = (
+                        p_pre_c
+                        - (float(np.dot(p_pre_c - p_base, u_fwd)) - 0.895) * u_fwd
+                    )
+                rp = self.ik.solve_arm_ik(
+                    arm,
+                    p_pre_c,
+                    rot,
+                    site_kind="pad",
+                    q_init=rw.q,
+                    rot_weight=0.38,
+                    max_iters=18,
+                    check_clearance=True,
+                    allow_tank_contact=False,
+                    safe_margin=0.018,
+                    allow_reseed=False,
+                )
+                if rw.pos_err_m > 0.025 or rp.pos_err_m > 0.055:
+                    continue
+                if rw.min_clearance_m < 0.004 or rp.min_clearance_m < 0.008:
+                    continue
+                if (
+                    float(rw.details.get("d_conveyor", 1.0)) < 0.030
+                    or float(rp.details.get("d_conveyor", 1.0)) < 0.025
+                ):
+                    continue
+                # Verify TRUE closed-jaw metal + non-hand (jaw silicone + cam_bracket + wrist) clearance
+                # at wall, pre-contact, AND 6 mm compressed pad offset under 30 N squeeze.
+                tclr_w, _ = self._true_metal_nh_clearance(arm, rw.q)
+                tclr_p, _ = self._true_metal_nh_clearance(arm, rp.q)
+                if tclr_w < 0.0095 or tclr_p < 0.015:
+                    continue
+                rc = self.ik.solve_arm_ik(
+                    arm,
+                    p_w - 0.008 * n_w,
+                    rot,
+                    site_kind="pad",
+                    q_init=rw.q,
+                    rot_weight=0.38,
+                    max_iters=10,
+                    check_clearance=False,
+                    allow_tank_contact=True,
+                    allow_reseed=False,
+                )
+                tclr_c, _ = self._true_metal_nh_clearance(arm, rc.q)
+                if tclr_c < 0.0040:
+                    continue
+                cam_fl_bonus = 0.0
+                cam_fl_min = 1.0
+                if is_south_90:
+                    cam_fl_w = self._cam_flash_min_dist(arm, rw.q, flash_verts)
+                    cam_fl_p = self._cam_flash_min_dist(arm, rp.q, flash_verts)
+                    cam_fl_min = min(cam_fl_w, cam_fl_p)
+                    if arm == "R" and face == "pos_x":
+                        if cam_fl_min < 0.018:
+                            continue
+                        cam_fl_bonus = 0.80 * min(cam_fl_min, 0.045)
+                    else:
+                        cam_fl_bonus = 0.040 if cam_fl_min >= 0.012 else 0.010
+                strict_bonus = 0.020 if (tclr_w >= 0.012 and tclr_c >= 0.0065) else 0.0
+                eff_clr = min(
+                    tclr_w,
+                    tclr_c + 0.0045,
+                    tclr_p,
+                    rw.min_clearance_m,
+                    rp.min_clearance_m,
+                )
+                y_w = 0.14 if is_south_90 else 0.10
+                score = (
+                    eff_clr
+                    + strict_bonus
+                    + cam_fl_bonus
+                    - y_w * abs(y_loc - y_des)
+                    - 1.5 * rw.pos_err_m
+                    - 0.4 * rp.pos_err_m
+                )
+                if best is None or score > best[0]:
+                    best = (score, face, y_loc, z_mm, cand_hint)
+                if is_south_90:
+                    if (
+                        tclr_w >= 0.011
+                        and tclr_c >= 0.0055
+                        and tclr_p >= 0.018
+                        and rw.pos_err_m <= 0.010
+                        and (
+                            (arm == "R" and cam_fl_min >= 0.026)
+                            or (arm == "L" and cam_fl_min >= 0.012)
+                        )
+                    ):
+                        break
+                elif (
+                    tclr_w >= 0.014
+                    and tclr_c >= 0.0085
+                    and tclr_p >= 0.020
+                    and rw.pos_err_m <= 0.008
+                ):
+                    break
+            if best is not None and ((not is_south_90) or best[0] >= 0.040):
                 break
+
+        if best is None and self._is_west_90():
+            # Strict fallback on FRONT_90CM West: relax compressed clearance floor
+            # from 4.0 mm to 2.5 mm only when no standard candidate exists.
+            for cand_hint in hint_cands:
+                fwd_h, jlift = cand_hint
+                for _, y_loc, z_mm, p_w, n_w in geo_cands[:14]:
+                    rot = pad_brace_orientation(
+                        n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift
+                    )
+                    seed = self.ik._best_wrist_seed(
+                        arm, rot, "pad", use_scratch_qpos=False
+                    )
+                    rw = self.ik.solve_arm_ik(
+                        arm,
+                        p_w,
+                        rot,
+                        site_kind="pad",
+                        q_init=seed,
+                        rot_weight=0.38,
+                        max_iters=24,
+                        check_clearance=True,
+                        allow_tank_contact=True,
+                        safe_margin=0.012,
+                        allow_reseed=True,
+                    )
+                    p_pre_c = p_w + 0.120 * n_w
+                    if float(np.dot(p_pre_c - p_base, u_fwd)) > 0.895:
+                        p_pre_c = (
+                            p_pre_c
+                            - (float(np.dot(p_pre_c - p_base, u_fwd)) - 0.895) * u_fwd
+                        )
+                    rp = self.ik.solve_arm_ik(
+                        arm,
+                        p_pre_c,
+                        rot,
+                        site_kind="pad",
+                        q_init=rw.q,
+                        rot_weight=0.38,
+                        max_iters=18,
+                        check_clearance=True,
+                        allow_tank_contact=False,
+                        safe_margin=0.018,
+                        allow_reseed=False,
+                    )
+                    if rw.pos_err_m > 0.025 or rp.pos_err_m > 0.055:
+                        continue
+                    if rw.min_clearance_m < 0.004 or rp.min_clearance_m < 0.008:
+                        continue
+                    if (
+                        float(rw.details.get("d_conveyor", 1.0)) < 0.030
+                        or float(rp.details.get("d_conveyor", 1.0)) < 0.025
+                    ):
+                        continue
+                    tclr_w, _ = self._true_metal_nh_clearance(arm, rw.q)
+                    tclr_p, _ = self._true_metal_nh_clearance(arm, rp.q)
+                    if tclr_w < 0.0095 or tclr_p < 0.015:
+                        continue
+                    rc = self.ik.solve_arm_ik(
+                        arm,
+                        p_w - 0.008 * n_w,
+                        rot,
+                        site_kind="pad",
+                        q_init=rw.q,
+                        rot_weight=0.38,
+                        max_iters=10,
+                        check_clearance=False,
+                        allow_tank_contact=True,
+                        allow_reseed=False,
+                    )
+                    tclr_c, _ = self._true_metal_nh_clearance(arm, rc.q)
+                    if tclr_c < 0.0025:
+                        continue
+                    relax_pen = 0.025 if tclr_c < 0.0040 else 0.0
+                    strict_bonus = (
+                        0.020 if (tclr_w >= 0.012 and tclr_c >= 0.0065) else 0.0
+                    )
+                    eff_clr = min(
+                        tclr_w,
+                        tclr_c + 0.0045,
+                        tclr_p,
+                        rw.min_clearance_m,
+                        rp.min_clearance_m,
+                    )
+                    score = (
+                        eff_clr
+                        + strict_bonus
+                        - relax_pen
+                        - 0.10 * abs(y_loc - y_des)
+                        - 1.5 * rw.pos_err_m
+                        - 0.4 * rp.pos_err_m
+                    )
+                    if best is None or score > best[0]:
+                        best = (score, face, y_loc, z_mm, cand_hint)
+                    if (
+                        tclr_w >= 0.014
+                        and tclr_c >= 0.0085
+                        and tclr_p >= 0.020
+                        and rw.pos_err_m <= 0.008
+                    ):
+                        break
+                if best is not None:
+                    break
 
         if best is None:
             return None
-        return best[1], best[2], best[3], hint_pair
+        return best[1], best[2], best[3], best[4]
 
     def _pick_front_contact(
-        self, e_yaw: float
+        self, e_yaw: float, e_left: float = 0.0
     ) -> tuple[str, str, float, int, tuple[np.ndarray, float]] | None:
         """Select best arm and flash-free contact point on the robot-facing front nose wall."""
         p_t, R_t, _, _, _, _ = self._tank_frame()
-        p_base, u_fwd, u_left, _ = _get_base_frame(self.env)
+        p_base, u_fwd, u_left, u_up = _get_base_frame(self.env)
         face = self._front_face()
         flash_verts = self._all_flash_vertices_world()
 
+        if self._is_south_90():
+            r_left_bias_s90 = float(np.clip(-0.45 * e_yaw - 0.80 * e_left, -0.08, 0.12))
+            best_s90: (
+                tuple[float, str, str, float, int, tuple[np.ndarray, float]] | None
+            ) = None
+            for x_loc in (-0.16, -0.12, -0.08, -0.04, 0.00):
+                for z_mm in (195, 205):
+                    sample = self._sample_wall_local(face, x_loc, z_mm)
+                    if sample is None:
+                        continue
+                    p_loc, n_loc = sample
+                    p_w = p_t + R_t @ p_loc
+                    n_w = _clamp_normal_to_ref(R_t @ n_loc, -u_fwd, max_ang_deg=12.0)
+                    d_fwd = float(np.dot(p_w - p_base, u_fwd))
+                    if d_fwd > _MAX_PAD_REACH_FWD_M or d_fwd < 0.36:
+                        continue
+                    if self._flash_min_dist(p_w, flash_verts) < _MIN_FLASH_CLEARANCE_M:
+                        continue
+                    r_left = float(np.dot(p_w - p_t, u_left))
+                    hint_pair = (-u_up.copy(), 0.25)
+                    for arm in ("R", "L"):
+                        rot = pad_brace_orientation(
+                            n_w,
+                            arm,
+                            forward_hint=hint_pair[0],
+                            jaw_lift_rad=hint_pair[1],
+                        )
+                        seed = self.ik._best_wrist_seed(
+                            arm, rot, "pad", use_scratch_qpos=False
+                        )
+                        rw = self.ik.solve_arm_ik(
+                            arm,
+                            p_w,
+                            rot,
+                            site_kind="pad",
+                            q_init=seed,
+                            rot_weight=0.35,
+                            max_iters=24,
+                            check_clearance=True,
+                            allow_tank_contact=True,
+                            safe_margin=0.012,
+                            allow_reseed=True,
+                        )
+                        rp = self.ik.solve_arm_ik(
+                            arm,
+                            p_w + 0.085 * n_w,
+                            rot,
+                            site_kind="pad",
+                            q_init=rw.q,
+                            rot_weight=0.35,
+                            max_iters=18,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            safe_margin=0.015,
+                            allow_reseed=False,
+                        )
+                        if rw.pos_err_m > 0.022 or rp.pos_err_m > 0.028:
+                            continue
+                        if rw.min_clearance_m < 0.002 or rp.min_clearance_m < 0.008:
+                            continue
+                        tcw, _ = self._true_metal_nh_clearance(arm, rw.q)
+                        tcp, _ = self._true_metal_nh_clearance(arm, rp.q)
+                        if tcw < 0.0115 or tcp < 0.018:
+                            continue
+                        cfl_w = self._cam_flash_min_dist(arm, rw.q, flash_verts)
+                        cfl_p = self._cam_flash_min_dist(arm, rp.q, flash_verts)
+                        if min(cfl_w, cfl_p) < 0.012:
+                            continue
+                        arm_bonus = 0.006 if arm == "R" else 0.0
+                        score = (
+                            min(
+                                tcw,
+                                tcp,
+                                rw.min_clearance_m,
+                                rp.min_clearance_m,
+                                cfl_w,
+                            )
+                            + arm_bonus
+                            - 0.40 * abs(r_left - r_left_bias_s90)
+                            - 1.8 * rw.pos_err_m
+                        )
+                        if best_s90 is None or score > best_s90[0]:
+                            best_s90 = (score, arm, face, x_loc, z_mm, hint_pair)
+            if best_s90 is not None:
+                return (
+                    best_s90[1],
+                    best_s90[2],
+                    best_s90[3],
+                    best_s90[4],
+                    best_s90[5],
+                )
+
+        is_w90 = self._is_west_90()
         if face == "neg_y":
             z_candidates = (205, 215, 195)
             x_candidates = (-0.04, -0.08, 0.00, -0.12)
+        elif is_w90:
+            z_candidates = (250, 260, 240)
+            x_candidates = (
+                (-0.02, -0.04, -0.06, -0.10, -0.14)
+                if e_yaw < -math.radians(1.0)
+                else (-0.12, -0.10, -0.14, -0.06, -0.02)
+            )
         else:
             z_candidates = (250, 260, 240)
             x_candidates = (-0.10, -0.06, -0.14, -0.02)
 
+        x_com = float(_TANK_COM_LOCAL_XY[0])
         r_left_bias = float(np.clip(-0.18 * e_yaw, -0.07, 0.07))
         best: tuple[float, str, str, float, int, tuple[np.ndarray, float]] | None = None
 
         for x_loc in x_candidates:
+            dx_com = x_loc - x_com
+            if is_w90 and e_yaw < -math.radians(1.5) and dx_com < -0.045:
+                continue
             for z_mm in z_candidates:
                 sample = self._sample_wall_local(face, x_loc, z_mm)
                 if sample is None:
@@ -1375,9 +1764,15 @@ class PlanarSE2Funnel:
                     tclr_p, _ = self._true_metal_nh_clearance(arm, rp.q)
                     if tclr_w < 0.016 or tclr_p < 0.020:
                         continue
+                    wrong_torque_pen = (
+                        0.35 * max(0.0, dx_com * e_yaw * 10.0)
+                        if (is_w90 and abs(e_yaw) > math.radians(1.0))
+                        else 0.0
+                    )
                     score = (
                         min(tclr_w, tclr_p, rw.min_clearance_m, rp.min_clearance_m)
                         - 0.14 * abs(r_left - r_left_bias)
+                        - wrong_torque_pen
                         - 1.8 * rw.pos_err_m
                     )
                     if best is None or score > best[0]:
@@ -1385,12 +1780,174 @@ class PlanarSE2Funnel:
                     if rw.min_clearance_m >= 0.008 and rp.min_clearance_m >= 0.015:
                         break
                 break
-            if best is not None and best[0] >= 0.004:
+            if (
+                best is not None
+                and best[0] >= 0.004
+                and (
+                    (not is_w90) or e_yaw >= -math.radians(1.0) or abs(dx_com) <= 0.035
+                )
+            ):
                 break
 
         if best is None:
             return None
         return best[1], best[2], best[3], best[4], best[5]
+
+    def _pick_west90_yaw_front_contact(
+        self,
+    ) -> tuple[str, str, float, int, tuple[np.ndarray, float]] | None:
+        """Pick eccentric pos_y front-wall contact (x_loc < x_com) for CCW +wz torque."""
+        p_t, R_t, _, _, _, _ = self._tank_frame()
+        p_base, u_fwd, _, u_up = _get_base_frame(self.env)
+        face = "pos_y"
+        flash_verts = self._all_flash_vertices_world()
+        best: tuple[float, str, str, float, int, tuple[np.ndarray, float]] | None = None
+        for x_loc in (-0.14, -0.12, -0.10):
+            for z_mm in (250, 240):
+                sample = self._sample_wall_local(face, x_loc, z_mm)
+                if sample is None:
+                    continue
+                p_loc, n_loc = sample
+                p_w = p_t + R_t @ p_loc
+                n_w = _clamp_normal_to_ref(R_t @ n_loc, -u_fwd, max_ang_deg=12.0)
+                d_fwd = float(np.dot(p_w - p_base, u_fwd))
+                if d_fwd > _MAX_PAD_REACH_FWD_M or d_fwd < 0.35:
+                    continue
+                if self._flash_min_dist(p_w, flash_verts) < _MIN_FLASH_CLEARANCE_M:
+                    continue
+                for arm in ("L", "R"):
+                    for hint_pair in (
+                        (-u_up.copy(), 0.25),
+                        self._canonical_hint(arm, is_front_wall=True),
+                    ):
+                        fwd_h, jlift = hint_pair
+                        rot = pad_brace_orientation(
+                            n_w, arm, forward_hint=fwd_h, jaw_lift_rad=jlift
+                        )
+                        seed = self.ik._best_wrist_seed(
+                            arm, rot, "pad", use_scratch_qpos=False
+                        )
+                        rw = self.ik.solve_arm_ik(
+                            arm,
+                            p_w,
+                            rot,
+                            site_kind="pad",
+                            q_init=seed,
+                            rot_weight=0.35,
+                            max_iters=24,
+                            check_clearance=True,
+                            allow_tank_contact=True,
+                            safe_margin=0.012,
+                            allow_reseed=True,
+                        )
+                        rp = self.ik.solve_arm_ik(
+                            arm,
+                            p_w + 0.085 * n_w,
+                            rot,
+                            site_kind="pad",
+                            q_init=rw.q,
+                            rot_weight=0.35,
+                            max_iters=18,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            safe_margin=0.015,
+                            allow_reseed=False,
+                        )
+                        if rw.pos_err_m > 0.022 or rp.pos_err_m > 0.028:
+                            continue
+                        if rw.min_clearance_m < 0.004 or rp.min_clearance_m < 0.008:
+                            continue
+                        tclr_w, _ = self._true_metal_nh_clearance(arm, rw.q)
+                        tclr_p, _ = self._true_metal_nh_clearance(arm, rp.q)
+                        if tclr_w < 0.014 or tclr_p < 0.018:
+                            continue
+                        lever_bonus = 0.08 * abs(x_loc - float(_TANK_COM_LOCAL_XY[0]))
+                        score = (
+                            min(tclr_w, tclr_p, rw.min_clearance_m, rp.min_clearance_m)
+                            + lever_bonus
+                            - 1.8 * rw.pos_err_m
+                        )
+                        if best is None or score > best[0]:
+                            best = (score, arm, face, x_loc, z_mm, hint_pair)
+                        if tclr_w >= 0.0155 and rw.pos_err_m <= 0.005:
+                            return best[1], best[2], best[3], best[4], best[5]
+        if best is None:
+            return None
+        return best[1], best[2], best[3], best[4], best[5]
+
+    def _run_west90_yaw_primitive(
+        self,
+        basin: Any,
+        q_ready: dict[str, np.ndarray],
+        step_cb: Callable[[SkillPhase], None],
+        e_yaw_init: float,
+        *,
+        yaw_stop_deg: float = 2.2,
+        rem_scale: float = 0.25,
+    ) -> bool:
+        """Decoupled single-arm yaw-first correction strictly for FRONT_90CM West."""
+        if e_yaw_init > 0.0:
+            pick_y = self._pick_west90_yaw_front_contact()
+            if pick_y is None:
+                return False
+            f_arm, f_face, f_x, f_z, f_hint = pick_y
+
+            def _done_ccw() -> bool:
+                st = self._pose_and_pred_errors(basin)
+                if self._is_tightly_in_basin(basin, scale=0.88):
+                    return True
+                if st["e_yaw_pred"] <= math.radians(yaw_stop_deg):
+                    return True
+                if st["e_fwd_pred"] < -0.028 and st["e_yaw_pred"] <= math.radians(4.2):
+                    return True
+                return False
+
+            return self._single_arm_push(
+                f_arm,
+                lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: (
+                    self._eval_wall_frame(fa, ff, fx, fz, fh)
+                ),
+                done_fn=_done_ccw,
+                rem_fn=lambda: (
+                    abs(self._pose_and_pred_errors(basin)["e_yaw_pred"]) * rem_scale
+                ),
+                q_ready=q_ready,
+                step_cb=step_cb,
+                f_hard_n=35.0,
+                max_push_ticks=140,
+            )
+
+        pk = self._pick_flank_contact("R", -0.26)
+        if pk is None:
+            pk = self._pick_flank_contact("R", -0.20)
+        if pk is None:
+            return False
+        lat_face, lat_y, lat_z, lat_hint = pk
+
+        def _done_cw() -> bool:
+            st = self._pose_and_pred_errors(basin)
+            if self._is_tightly_in_basin(basin, scale=0.88):
+                return True
+            if st["e_yaw_pred"] >= -math.radians(yaw_stop_deg):
+                return True
+            if st["e_left_pred"] < -0.072 and st["e_yaw_pred"] >= -math.radians(4.2):
+                return True
+            return False
+
+        return self._single_arm_push(
+            "R",
+            lambda lf=lat_face, ly=lat_y, lz=lat_z, lh=lat_hint: self._eval_wall_frame(
+                "R", lf, ly, lz, lh
+            ),
+            done_fn=_done_cw,
+            rem_fn=lambda: (
+                abs(self._pose_and_pred_errors(basin)["e_yaw_pred"]) * rem_scale
+            ),
+            q_ready=q_ready,
+            step_cb=step_cb,
+            f_hard_n=35.0,
+            max_push_ticks=140,
+        )
 
     def _eval_wall_frame(
         self,
@@ -1614,11 +2171,33 @@ class PlanarSE2Funnel:
         if ik_hov is None:
             return False, self.env.get_arm_qpos(arm).copy()
 
+        flash_verts_h = (
+            self._all_flash_vertices_world()
+            if (arm == "R" and self._is_south_90())
+            else None
+        )
+
         def _tclr_fn(q_cand: np.ndarray | None) -> tuple[float, np.ndarray]:
-            return self._true_metal_nh_clearance(arm, q_cand)
+            mc, esc = self._true_metal_nh_clearance(arm, q_cand)
+            if flash_verts_h is not None:
+                cfl = (
+                    self._cam_flash_min_dist(arm, q_cand, flash_verts_h)
+                    if q_cand is not None
+                    else self._cam_flash_min_dist_on_data(
+                        self.env.data, arm, flash_verts_h
+                    )
+                ) - 0.002
+                if cfl < mc:
+                    mc = cfl
+            return mc, esc
 
         def _extra_clr_fn(d_sc: Any) -> float:
-            return self._true_metal_nh_clearance_on_data(d_sc, arm)[0]
+            mc = self._true_metal_nh_clearance_on_data(d_sc, arm)[0]
+            if flash_verts_h is not None:
+                cfl = self._cam_flash_min_dist_on_data(d_sc, "R", flash_verts_h) - 0.002
+                if cfl < mc:
+                    mc = cfl
+            return mc
 
         ok, q_cmd = _safe_move_joint_equivariant(
             self.env,
@@ -1739,12 +2318,29 @@ class PlanarSE2Funnel:
         p_lift[2] = max(float(p_now[2]) + 0.24, th + 0.50)
 
         flash_verts = self._all_flash_vertices_world()
+        is_r_south90 = arm == "R" and self._is_south_90()
 
         def _tclr_fn(q_cand: np.ndarray | None) -> tuple[float, np.ndarray]:
-            return self._true_metal_nh_clearance(arm, q_cand)
+            mc, esc = self._true_metal_nh_clearance(arm, q_cand)
+            if is_r_south90 and flash_verts is not None:
+                cfl = (
+                    self._cam_flash_min_dist(arm, q_cand, flash_verts)
+                    if q_cand is not None
+                    else self._cam_flash_min_dist_on_data(
+                        self.env.data, arm, flash_verts
+                    )
+                )
+                if cfl < mc:
+                    mc = cfl
+            return mc, esc
 
         def _extra_clr_fn(d_sc: Any) -> float:
-            return self._true_metal_nh_clearance_on_data(d_sc, arm)[0]
+            mc = self._true_metal_nh_clearance_on_data(d_sc, arm)[0]
+            if is_r_south90 and flash_verts is not None:
+                cfl = self._cam_flash_min_dist_on_data(d_sc, "R", flash_verts)
+                if cfl < mc:
+                    mc = cfl
+            return mc
 
         _move_cartesian_equivariant(
             self.env,
@@ -1798,6 +2394,39 @@ class PlanarSE2Funnel:
         shear_vel_fn: Callable[[], np.ndarray] | None = None,
     ) -> bool:
         """Primitive A: Single-arm force-regulated closed-jaw push with zero-spring release."""
+        if self._is_west_90() and push_arm == "L":
+            _, n_w0, _ = frame_fn()
+            _, _, u_left0, _ = _get_base_frame(self.env)
+            if float(np.dot(n_w0, u_left0)) >= 0.7:
+                th_w90 = float(self.env.station_spec.table_height_m)
+                orig_frame_fn = frame_fn
+                orig_done_fn = done_fn
+                climb_cnt = [0]
+
+                def frame_fn() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                    pw, nw, rw = orig_frame_fn()
+                    pw = pw.copy()
+                    pw[2] = min(float(pw[2]), th_w90 + 0.185)
+                    return pw, nw, rw
+
+                def done_fn() -> bool:
+                    if orig_done_fn():
+                        return True
+                    p_pad_g, _ = self.env.get_site_pose(self.env.pad_site_id["L"])
+                    tfn_g = float(
+                        getattr(self.env.task, "_filtered_tank_fn", {}).get("L", 0.0)
+                    )
+                    tclr_g, _ = self._true_metal_nh_clearance("L")
+                    if (float(p_pad_g[2]) - th_w90 > 0.206 and tfn_g > 16.0) or (
+                        tclr_g < 0.0068 and tfn_g > 22.0
+                    ):
+                        climb_cnt[0] += 1
+                        if climb_cnt[0] >= 3:
+                            return True
+                    else:
+                        climb_cnt[0] = 0
+                    return False
+
         idle_arm = "R" if push_arm == "L" else "L"
         q_idle = q_ready[idle_arm]
         p_w, n_w, rot_w = frame_fn()
@@ -2025,6 +2654,7 @@ class PlanarSE2Funnel:
         squeeze_target_n: float = 30.0,
         f_hard_n: float = 35.0,
         max_ticks: int = 290,
+        cycle_idx: int = 0,
     ) -> bool:
         """Primitive B: Bimanual closed-jaw silicone-pad 3-DOF SE(2) pinch-pull & admittance servo.
 
@@ -2037,12 +2667,29 @@ class PlanarSE2Funnel:
         p_base, u_fwd, u_left, u_up = _get_base_frame(self.env)
         p_t, _, _, _, _, _ = self._tank_frame()
         d_tank_fwd = float(np.dot(p_t - p_base, u_fwd))
-        # Stay in the near-robot flank zone (r_fwd in [-0.34, -0.22]) so forearms stay clear of
-        # front corners while keeping strong yaw lever arm & full reach.
-        r_fwd_des = float(np.clip(0.76 - d_tank_fwd, -0.34, -0.22))
+        is_s90 = self._is_south_90()
+        west90_retry = self._is_west_90() and cycle_idx >= 1
+        stall_lim = 80 if west90_retry else 60
+        min_stall_tick = 115 if west90_retry else 90
+        yaw_conflict_rad = math.radians(2.6 if west90_retry else 5.5)
 
-        pick_l = self._pick_flank_contact("L", r_fwd_des)
-        pick_r = self._pick_flank_contact("R", r_fwd_des)
+        if is_s90:
+            y_com = float(_TANK_COM_LOCAL_XY[1])
+            r_fwd_r = float(np.clip(0.81 - d_tank_fwd, -0.180, -0.135))
+            pick_r = self._pick_flank_contact("R", r_fwd_r)
+            if pick_r is None:
+                return False
+            r_fwd_l_match = float(np.clip(pick_r[1] - y_com, -0.24, -0.12))
+            pick_l = self._pick_flank_contact("L", r_fwd_l_match)
+            if pick_l is None:
+                r_fwd_l_fb = float(np.clip(0.76 - d_tank_fwd, -0.34, -0.22))
+                pick_l = self._pick_flank_contact("L", r_fwd_l_fb)
+        else:
+            # Stay in the near-robot flank zone (r_fwd in [-0.34, -0.22]) so forearms stay clear of
+            # front corners while keeping strong yaw lever arm & full reach.
+            r_fwd_des = float(np.clip(0.76 - d_tank_fwd, -0.34, -0.22))
+            pick_l = self._pick_flank_contact("L", r_fwd_des)
+            pick_r = self._pick_flank_contact("R", r_fwd_des)
         if pick_l is None or pick_r is None:
             return False
 
@@ -2074,6 +2721,10 @@ class PlanarSE2Funnel:
         # Symmetric bimanual squeeze onto +-X_tank flanks:
         # Close smoothly (0.145 m/s) across open air (d_n > 4.0 cm), decelerate to soft touch
         # (0.046 m/s) within 4.0 cm, and hold the first arm softly (6-9 N) until BOTH arms touch (>= 3.5 N).
+        aborted_cam = False
+        th = float(self.env.station_spec.table_height_m)
+        is_w90_bi = self._is_west_90()
+        aborted_climb = False
         for _ in range(115):
             p_wl, n_wl, rot_l, p_wr, n_wr, rot_r = _frames()
             fl_w, _ = _ext_wrench_world(self.env, "L")
@@ -2084,9 +2735,17 @@ class PlanarSE2Funnel:
             eff_target = squeeze_target_n if both_touching else 7.5
             if fn_l >= squeeze_target_n - 4.0 and fn_r >= squeeze_target_n - 4.0:
                 break
-            for s, n_w, rot_w, p_w, fn_s, f_vec in (
-                ("L", n_wl, rot_l, p_wl, fn_l, fl_w),
-                ("R", n_wr, rot_r, p_wr, fn_r, fr_w),
+            if is_s90:
+                fverts_sq = self._all_flash_vertices_world()
+                if (
+                    self._cam_flash_min_dist_on_data(self.env.data, "R", fverts_sq)
+                    < 0.013
+                ):
+                    aborted_cam = True
+                    break
+            for s, face_s, n_w, rot_w, p_w, fn_s, f_vec in (
+                ("L", face_l, n_wl, rot_l, p_wl, fn_l, fl_w),
+                ("R", face_r, n_wr, rot_r, p_wr, fn_r, fr_w),
             ):
                 q_s = q_l if s == "L" else q_r
                 q_prev = q_s
@@ -2113,6 +2772,15 @@ class PlanarSE2Funnel:
                     v_n = -min(0.042, 0.0038 * max(0.0, eff_target - fn_s))
                 err_tan = (p_w - p_pad) - float(np.dot(p_w - p_pad, n_w)) * n_w
                 v_tan = np.clip(2.8 * err_tan, -0.03, 0.03)
+                if is_w90_bi and face_s == "pos_x":
+                    z_pad_sq = float(p_pad[2]) - th
+                    if z_pad_sq > 0.204:
+                        z_tgt_sq = min(float(p_w[2]), th + 0.185)
+                        v_tan[2] = float(
+                            np.clip(6.0 * (z_tgt_sq - float(p_pad[2])), -0.08, 0.08)
+                        )
+                    if z_pad_sq > 0.208 and f_eff_sq > 14.0:
+                        aborted_climb = True
                 live_clr, bd_s, _, _, _ = self.ik.clearance_breakdown(
                     self.env.data, s, allow_tank_contact=True
                 )
@@ -2167,13 +2835,15 @@ class PlanarSE2Funnel:
             self.env.command_gripper("L", 0.0)
             self.env.command_gripper("R", 0.0)
             step_cb(SkillPhase.ALIGN_TANK)
+            if aborted_climb:
+                break
 
         # Simultaneous 3-DOF rigid-body SE(2) admittance servo (v <= 0.095 m/s, w <= 0.38 rad/s).
-        th = float(self.env.station_spec.table_height_m)
         stall_ticks = 0
         stick_ticks = 0
+        pos_x_climb_ticks = 0
         last_pose = self.env.get_tank_pose_se2()[:3]
-        for tick in range(max_ticks):
+        for tick in range(0 if (aborted_cam or aborted_climb) else max_ticks):
             err = self._pose_and_pred_errors(basin)
             if (
                 abs(err["e_fwd_pred"]) <= 0.010
@@ -2181,6 +2851,14 @@ class PlanarSE2Funnel:
                 and abs(err["e_yaw_pred"]) <= math.radians(1.6)
             ):
                 break
+            cfl_r = 1.0
+            if is_s90:
+                fverts_live = self._all_flash_vertices_world()
+                cfl_r = self._cam_flash_min_dist_on_data(
+                    self.env.data, "R", fverts_live
+                )
+                if cfl_r < 0.013:
+                    break
             p_wl, n_wl, rot_l, p_wr, n_wr, rot_r = _frames()
             p_tank = np.array([err["tx"], err["ty"], th], dtype=np.float64)
             fl_w, _ = _ext_wrench_world(self.env, "L")
@@ -2207,7 +2885,7 @@ class PlanarSE2Funnel:
                     stall_ticks += 10
                 elif moved_xy >= 0.002 or moved_yaw >= math.radians(0.35):
                     stall_ticks = 0
-                if stall_ticks >= 60 and tick >= 90:
+                if stall_ticks >= stall_lim and tick >= min_stall_tick:
                     break
 
             tfn_map = getattr(self.env.task, "_filtered_tank_fn", {})
@@ -2235,10 +2913,12 @@ class PlanarSE2Funnel:
                     * shear_scale
                     * fwd_scale
                 )
+                if is_s90 and v_fwd < 0.0 and cfl_r < 0.020:
+                    v_fwd *= float(np.clip((cfl_r - 0.013) / 0.007, 0.20, 1.0))
                 # When lateral push behind CoM (r_fwd < 0) would create yaw torque opposing a large
                 # yaw error (e_left * e_yaw > 0), prioritize yaw alignment first so the tank never
                 # spins further off-angle or gets shoved away!
-                yaw_conflict = abs(err["e_yaw_pred"]) > math.radians(5.5) and (
+                yaw_conflict = abs(err["e_yaw_pred"]) > yaw_conflict_rad and (
                     err["e_left_pred"] * err["e_yaw_pred"] > 0.0
                 )
                 lat_scale = 0.20 if yaw_conflict else 1.0
@@ -2248,9 +2928,10 @@ class PlanarSE2Funnel:
                 v_des = v_fwd * u_fwd + v_left * u_left
                 w_des = float(np.clip(2.9 * err["e_yaw_pred"], -0.42, 0.42))
 
-            for s, n_w, rot_w, p_w, f_vec in (
-                ("L", n_wl, rot_l, p_wl, fl_w),
-                ("R", n_wr, rot_r, p_wr, fr_w),
+            climb_exit = False
+            for s, face_s, n_w, rot_w, p_w, f_vec in (
+                ("L", face_l, n_wl, rot_l, p_wl, fl_w),
+                ("R", face_r, n_wr, rot_r, p_wr, fr_w),
             ):
                 q_s = q_l if s == "L" else q_r
                 q_prev = q_s
@@ -2275,9 +2956,17 @@ class PlanarSE2Funnel:
                 # to 8 N whenever lateral/yaw correction dominates (except during pure backward pull
                 # where bilateral squeeze is needed for tangential shear!).
                 pure_pull = (
-                    err["e_fwd_pred"] < -0.028
-                    and abs(err["e_left_pred"]) <= 0.025
-                    and abs(err["e_yaw_pred"]) <= math.radians(5.0)
+                    (
+                        abs(err["e_fwd_pred"]) > 0.025
+                        and abs(err["e_left_pred"]) <= 0.030
+                        and abs(err["e_yaw_pred"]) <= math.radians(6.0)
+                    )
+                    if is_s90
+                    else (
+                        err["e_fwd_pred"] < -0.028
+                        and abs(err["e_left_pred"]) <= 0.025
+                        and abs(err["e_yaw_pred"]) <= math.radians(5.0)
+                    )
                 )
                 is_trailing = (
                     (not pure_pull)
@@ -2289,7 +2978,7 @@ class PlanarSE2Funnel:
                     )
                 )
                 if is_trailing:
-                    eff_sq = 8.0
+                    eff_sq = 2.0 if (west90_retry and stick_ticks >= 10) else 8.0
                 elif stick_ticks >= 10 and tclr_live >= 0.0075 and f_eff_s < 34.0:
                     eff_sq = min(33.5, squeeze_target_n + 3.5)
                 else:
@@ -2307,7 +2996,30 @@ class PlanarSE2Funnel:
                 vn_tot = float(
                     np.clip(vn_rig + vn_adm, -0.068 if fn_s >= 15.0 else -0.095, 0.075)
                 )
-                v_z = float(np.clip(2.5 * (p_w[2] - p_pad[2]), -0.025, 0.025))
+                pos_x_bleed = False
+                if is_w90_bi and face_s == "pos_x":
+                    z_pad_loc = float(p_pad[2]) - th
+                    if z_pad_loc > 0.204:
+                        z_tgt_px = min(float(p_w[2]), th + 0.185)
+                        v_z = float(
+                            np.clip(6.0 * (z_tgt_px - float(p_pad[2])), -0.08, 0.08)
+                        )
+                    else:
+                        v_z = float(np.clip(2.5 * (p_w[2] - p_pad[2]), -0.025, 0.025))
+                    if z_pad_loc > 0.208 or (
+                        z_pad_loc > 0.204 and tclr_live < 0.0075 and f_eff_s > 20.0
+                    ):
+                        vn_tot = max(vn_tot, 0.055)
+                        v_z = min(v_z, -0.06)
+                        pos_x_bleed = True
+                    if z_pad_loc > 0.214:
+                        pos_x_climb_ticks += 1
+                        if pos_x_climb_ticks >= 4:
+                            climb_exit = True
+                    else:
+                        pos_x_climb_ticks = max(0, pos_x_climb_ticks - 1)
+                else:
+                    v_z = float(np.clip(2.5 * (p_w[2] - p_pad[2]), -0.025, 0.025))
                 # Only guard against tangential creep TOWARD the robot-facing flash lip (never fight pull!).
                 err_tan = (p_w - p_pad) - float(np.dot(p_w - p_pad, n_w)) * n_w
                 err_tan[2] = 0.0
@@ -2367,7 +3079,7 @@ class PlanarSE2Funnel:
                     tclr_live=tclr_live,
                     min_cmd_tclr=0.0062,
                 )
-                if f_eff_s > f_hard_n + 1.5 or tbl_d < 0.015:
+                if f_eff_s > f_hard_n + 1.5 or tbl_d < 0.015 or pos_x_bleed:
                     q_live = self.env.get_arm_qpos(s)
                     q_s = q_s + 0.45 * (q_live - q_s)
                 if s == "L":
@@ -2380,6 +3092,8 @@ class PlanarSE2Funnel:
             self.env.command_gripper("L", 0.0)
             self.env.command_gripper("R", 0.0)
             step_cb(SkillPhase.ALIGN_TANK)
+            if climb_exit:
+                break
 
         # Zero-spring release: snap BOTH arms to live qpos, back off along +n_w while keeping
         # strictly clear of flash (>= 6.5 cm) and lateral reach limits.
@@ -2406,15 +3120,24 @@ class PlanarSE2Funnel:
                 self._flash_min_dist(p_pr, flash_verts),
                 self._flash_min_dist(p_tr, flash_verts),
             )
+            cfl_r_ret = (
+                self._cam_flash_min_dist_on_data(self.env.data, "R", flash_verts)
+                if is_s90
+                else 1.0
+            )
             lat_l = abs(float(np.dot(p_pl - p_base, u_left)))
             lat_r = abs(float(np.dot(p_pr - p_base, u_left)))
             done_l = (clr_l >= 0.125 and d_fl_l >= 0.065) or lat_l > 0.66
-            done_r = (clr_r >= 0.125 and d_fl_r >= 0.065) or lat_r > 0.66
+            done_r = (
+                clr_r >= 0.125
+                and d_fl_r >= 0.065
+                and ((not is_s90) or cfl_r_ret >= 0.022)
+            ) or lat_r > 0.66
             if k_ret >= 8 and done_l and done_r:
                 break
-            for s, n_w, rot_w, p_pad, r_pad, z_h, d_fl_s, lat_s in (
-                ("L", n_wl, rot_l, p_pl, r_pl, z_hold_l, d_fl_l, lat_l),
-                ("R", n_wr, rot_r, p_pr, r_pr, z_hold_r, d_fl_r, lat_r),
+            for s, n_w, rot_w, p_pad, r_pad, z_h, d_fl_s, lat_s, cfl_s in (
+                ("L", n_wl, rot_l, p_pl, r_pl, z_hold_l, d_fl_l, lat_l, 1.0),
+                ("R", n_wr, rot_r, p_pr, r_pr, z_hold_r, d_fl_r, lat_r, cfl_r_ret),
             ):
                 q_s = q_l if s == "L" else q_r
                 tc_ret, tesc_ret = self._true_metal_nh_clearance(s)
@@ -2425,9 +3148,13 @@ class PlanarSE2Funnel:
                 else:
                     v_z_h = float(np.clip(4.5 * (z_h - float(p_pad[2])), -0.01, 0.12))
                 if d_fl_s < 0.075:
-                    v_z_h = max(v_z_h, 0.16)
+                    v_z_h = max(v_z_h, 0.20 if is_s90 else 0.16)
+                if is_s90 and cfl_s < 0.026:
+                    v_z_h = max(v_z_h, 0.20)
                 v_out_s = 0.38 if lat_s < 0.62 else 0.12
                 v_ret = v_out_s * n_w + np.array([0.0, 0.0, v_z_h], dtype=np.float64)
+                if is_s90 and cfl_s < 0.026:
+                    v_ret = v_ret + 0.10 * u_fwd
                 if tc_ret < 0.014:
                     v_ret = v_ret + 0.08 * tesc_ret
                 q_s = self.ik.step_differential_ik(
@@ -2525,17 +3252,121 @@ class PlanarSE2Funnel:
         strokes_used = 0
         cycles_used = 0
 
+        if (
+            self._is_south_90()
+            and (not self._is_tightly_in_basin(basin, scale=0.88))
+            and init_err["e_fwd"] > 0.030
+        ):
+            pick_f = self._pick_front_contact(init_err["e_yaw"], init_err["e_left"])
+            if pick_f is not None:
+                f_arm, f_face, f_x, f_z, f_hint = pick_f
+                other_f = "R" if f_arm == "L" else "L"
+                _, u_fwd_f, _, _ = _get_base_frame(self.env)
+                if self._single_arm_push(
+                    f_arm,
+                    lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: (
+                        self._eval_wall_frame(fa, ff, fx, fz, fh)
+                    ),
+                    done_fn=lambda: (
+                        self._pose_and_pred_errors(basin)["e_fwd_pred"] <= 0.005
+                    ),
+                    rem_fn=lambda: self._pose_and_pred_errors(basin)["e_fwd_pred"],
+                    q_ready=q_ready,
+                    step_cb=step_cb,
+                    max_push_ticks=150,
+                ):
+                    strokes_used += 1
+                    max_cycles = max(1, max_cycles - 1)
+                else:
+                    self._lift_and_park(
+                        f_arm, -u_fwd_f, q_ready[f_arm], q_ready[other_f], step_cb
+                    )
+
         for cycle in range(max_cycles):
             if self._is_tightly_in_basin(basin, scale=0.88):
                 break
             cycles_used = cycle + 1
             did_stroke = False
+            bimanual_stalled = False
+            is_w90 = self._is_west_90()
 
             # Step 1: If lateral & yaw are already tightly aligned and ONLY +e_fwd remains, use direct
             # normal front-nose push (zero slip!). Otherwise run 3-DOF bimanual pinch-pull (Primitive B).
             err_pre = self._pose_and_pred_errors(basin)
             if (
-                cycle > 0
+                is_w90
+                and cycle == 0
+                and err_pre["e_yaw"] < -math.radians(7.0)
+                and -0.045 <= err_pre["e_left"] < -0.015
+                and err_pre["e_fwd"] > 0.015
+            ):
+                if self._run_west90_yaw_primitive(
+                    basin,
+                    q_ready,
+                    step_cb,
+                    err_pre["e_yaw"],
+                    yaw_stop_deg=2.8,
+                    rem_scale=0.36,
+                ):
+                    strokes_used += 1
+                    did_stroke = True
+
+            if self._is_tightly_in_basin(basin, scale=0.88):
+                break
+
+            if (
+                not did_stroke
+                and is_w90
+                and cycle >= 1
+                and abs(err_pre["e_left"]) > 0.048
+                and abs(err_pre["e_fwd"]) <= 0.032
+                and abs(err_pre["e_yaw"]) <= math.radians(6.0)
+            ):
+                push_arm = "L" if err_pre["e_left"] < 0.0 else "R"
+                s_push = -1.0 if push_arm == "L" else 1.0
+                pk = self._pick_flank_contact(push_arm, 0.0)
+                if pk is not None:
+                    lat_face, lat_y, lat_z, lat_hint = pk
+                    want_neg = s_push < 0.0
+                    e_left_start = abs(err_pre["e_left"])
+
+                    def _lat_done_w90() -> bool:
+                        st = self._pose_and_pred_errors(basin)
+                        if self._is_tightly_in_basin(basin, scale=0.88):
+                            return True
+                        el_p = st["e_left_pred"]
+                        ey_p = st["e_yaw_pred"]
+                        if (el_p >= -0.016) if want_neg else (el_p <= 0.016):
+                            return True
+                        return (
+                            abs(ey_p) > math.radians(10.0)
+                            and abs(el_p) < e_left_start - 0.025
+                        )
+
+                    if self._single_arm_push(
+                        push_arm,
+                        lambda pa=push_arm, lf=lat_face, ly=lat_y, lz=lat_z, lh=lat_hint: (
+                            self._eval_wall_frame(pa, lf, ly, lz, lh)
+                        ),
+                        done_fn=_lat_done_w90,
+                        rem_fn=lambda: abs(
+                            self._pose_and_pred_errors(basin)["e_left_pred"]
+                        ),
+                        q_ready=q_ready,
+                        step_cb=step_cb,
+                        f_hard_n=35.0,
+                        max_push_ticks=180,
+                    ):
+                        strokes_used += 1
+                        did_stroke = True
+
+            if self._is_tightly_in_basin(basin, scale=0.88):
+                break
+
+            if (
+                not did_stroke
+                and cycle > 0
+                and ((not is_w90) or err_pre["e_yaw"] >= -math.radians(1.5))
                 and err_pre["e_fwd"] > fwd_tol
                 and abs(err_pre["e_left"]) <= 1.8 * left_tol
                 and abs(err_pre["e_yaw"]) <= 2.2 * yaw_tol_rad
@@ -2543,14 +3374,24 @@ class PlanarSE2Funnel:
                 pick_f = self._pick_front_contact(err_pre["e_yaw"])
                 if pick_f is not None:
                     f_arm, f_face, f_x, f_z, f_hint = pick_f
+                    e_yaw_f0 = err_pre["e_yaw"]
+
+                    def _front_done() -> bool:
+                        st = self._pose_and_pred_errors(basin)
+                        if st["e_fwd_pred"] <= 0.008:
+                            return True
+                        return (
+                            is_w90
+                            and st["e_yaw_pred"] < -0.78 * half_yaw_rad
+                            and st["e_yaw_pred"] < e_yaw_f0 - math.radians(0.8)
+                        )
+
                     if self._single_arm_push(
                         f_arm,
                         lambda fa=f_arm, ff=f_face, fx=f_x, fz=f_z, fh=f_hint: (
                             self._eval_wall_frame(fa, ff, fx, fz, fh)
                         ),
-                        done_fn=lambda: (
-                            self._pose_and_pred_errors(basin)["e_fwd_pred"] <= 0.008
-                        ),
+                        done_fn=_front_done,
                         rem_fn=lambda: self._pose_and_pred_errors(basin)["e_fwd_pred"],
                         q_ready=q_ready,
                         step_cb=step_cb,
@@ -2559,11 +3400,44 @@ class PlanarSE2Funnel:
                         strokes_used += 1
                         did_stroke = True
 
-            if not did_stroke and self._bimanual_se2_pinch(
-                basin, q_ready, step_cb, max_ticks=480 if cycle == 0 else 240
-            ):
-                strokes_used += 1
-                did_stroke = True
+            if not did_stroke:
+                e_before = self._pose_and_pred_errors(basin)
+                mt_retry = 320 if is_w90 else 240
+                if self._bimanual_se2_pinch(
+                    basin,
+                    q_ready,
+                    step_cb,
+                    max_ticks=480 if cycle == 0 else mt_retry,
+                    cycle_idx=cycle,
+                ):
+                    strokes_used += 1
+                    e_after = self._pose_and_pred_errors(basin)
+                    d_xy = math.hypot(
+                        e_after["tx"] - e_before["tx"],
+                        e_after["ty"] - e_before["ty"],
+                    )
+                    d_yaw = abs(_wrap_angle(e_after["tyaw"] - e_before["tyaw"]))
+                    if (
+                        is_w90
+                        and d_xy < 0.012
+                        and d_yaw < math.radians(1.5)
+                        and abs(e_after["e_left"]) > 0.035
+                    ):
+                        bimanual_stalled = True
+                    else:
+                        did_stroke = True
+
+            if self._is_tightly_in_basin(basin, scale=0.88):
+                break
+
+            if not did_stroke and is_w90:
+                err_w90 = self._pose_and_pred_errors(basin)
+                if abs(err_w90["e_yaw"]) > yaw_tol_rad:
+                    if self._run_west90_yaw_primitive(
+                        basin, q_ready, step_cb, err_w90["e_yaw"]
+                    ):
+                        strokes_used += 1
+                        did_stroke = True
 
             if self._is_tightly_in_basin(basin, scale=0.88):
                 break
@@ -2590,12 +3464,12 @@ class PlanarSE2Funnel:
                     # so lateral centering never spins yaw in the wrong direction!
                     r_lever = (
                         0.0
-                        if (s_push * e_yaw > math.radians(3.0))
+                        if (s_push * e_yaw > math.radians(3.0) or bimanual_stalled)
                         else float(np.clip(s_push * 0.85 * e_yaw, -0.32, -0.16))
                     )
                     pk = self._pick_flank_contact(cand_arm, r_lever)
                     if pk is not None:
-                        picked_single = (cand_arm, s_push, pk)
+                        picked_single = (cand_arm, s_push, r_lever, pk)
                         break
 
                 if picked_single is not None and (
@@ -2603,12 +3477,20 @@ class PlanarSE2Funnel:
                     or e_fwd < -fwd_tol
                     or abs(e_yaw) > yaw_tol_rad
                 ):
-                    push_arm, s_push, (lat_face, lat_y, lat_z, lat_hint) = picked_single
+                    (
+                        push_arm,
+                        s_push,
+                        r_lever_used,
+                        (lat_face, lat_y, lat_z, lat_hint),
+                    ) = picked_single
                     # Pure normal lateral pre-center push brings extreme off-center drops directly
                     # into bimanual reach on Cycle+1 without over-spinning yaw!
                     want_neg = s_push < 0.0
                     e_left_start = abs(e_left)
                     e_yaw_start = e_yaw
+                    yaw_helping = (abs(r_lever_used) > 0.05) and (
+                        s_push * e_yaw_start < 0.0
+                    )
 
                     def _lat_done() -> bool:
                         st = self._pose_and_pred_errors(basin)
@@ -2616,7 +3498,12 @@ class PlanarSE2Funnel:
                             return True
                         el_p = st["e_left_pred"]
                         ey_p = st["e_yaw_pred"]
-                        if (el_p >= -0.020) if want_neg else (el_p <= 0.020):
+                        lat_ok = (el_p >= -0.020) if want_neg else (el_p <= 0.020)
+                        if lat_ok and (
+                            (not is_w90)
+                            or abs(ey_p) <= yaw_tol_rad
+                            or (not yaw_helping)
+                        ):
                             return True
                         # Stop before overshooting yaw across 0 deg or growing yaw beyond 14 deg!
                         if abs(e_yaw_start) >= math.radians(4.0) and (
@@ -2643,7 +3530,7 @@ class PlanarSE2Funnel:
                     ):
                         strokes_used += 1
                         did_stroke = True
-                elif e_fwd > fwd_tol:
+                elif e_fwd > fwd_tol and ((not is_w90) or e_yaw >= -math.radians(1.5)):
                     pick_f = self._pick_front_contact(e_yaw)
                     if pick_f is not None:
                         f_arm, f_face, f_x, f_z, f_hint = pick_f
@@ -2665,7 +3552,7 @@ class PlanarSE2Funnel:
                             strokes_used += 1
                             did_stroke = True
 
-            if not did_stroke:
+            if not did_stroke and not bimanual_stalled:
                 break
 
         final_err = self._pose_and_pred_errors(basin)
