@@ -111,10 +111,10 @@ class WestFlashPullConfig:
     s1_high_yaw_cols: tuple[int, ...] = (5, 4, 3)
     s2_r_cols: tuple[int, ...] = (4, 5, 3)
     # Stage-0 North-Lift & Stage-1 L-Arc handoff targets (relative to basin.center_y)
-    s0_ty_goal_offset_m: float = 0.095
+    s0_ty_goal_offset_m: float = 0.114
     s0_y_cap_rel_m: float = 0.71
     s0_relay_y_cap_east_rel_m: float = 0.692
-    s1_handoff_x_m: float = 0.840
+    s1_handoff_x_m: float = 0.824
     s1_handoff_y_offset_m: float = 0.052
     s1_handoff_yaw_deg: float = 64.0
     # Base-relative +Y fence when x < 0.35 m (world left_conv_nose sits at x <= 0.312, y >= 0.544)
@@ -141,7 +141,7 @@ class WestFlashPullConfig:
     s0_relay_time_budget_s: float = 15.0
     s1_time_budget_s: float = 18.8
     s1_relay_time_budget_s: float = 21.5
-    s2_time_budget_s: float = 27.8
+    s2_time_budget_s: float = 27.4
     # Stage-1 relay & Stage-2 convergence/recovery bounds
     s1_relay_force_yaw_deg: float = 50.0
     s1_relay_max_yaw_deg: float = 50.0
@@ -495,7 +495,7 @@ class WestFlashPullAligner:
 
         if verts_sub is not None and cam_clr < min_cam_clr_m:
             zy_cur = math.degrees(math.atan2(float(r_cmd[1, 2]), float(r_cmd[0, 2])))
-            rot_cam = _rot_outward_c2b(arm, zy_cur, pitch_deg=5.0, cam_up_deg=38.0)
+            rot_cam = _rot_outward_c2b(arm, zy_cur, pitch_deg=5.0, cam_up_deg=44.0)
             rv_cam = rotmat_to_rotvec(rot_cam @ r_cmd.T)
             v_cam = np.array(
                 [0.65 * float(v_xy[0]), 0.65 * float(v_xy[1]), max(vz, 0.03)],
@@ -627,12 +627,13 @@ class WestFlashPullAligner:
         max_step_rad: float = 0.044,
         other_open: float = 1.0,
         min_self_clr: float | None = None,
+        wri_step_rad: float = 0.072,
     ) -> np.ndarray:
         other = "R" if arm == "L" else "L"
         delta = q_end - q_start
         prox_floor = 0.032 if min_self_clr is not None else 0.040
         n_prox = float(np.max(np.abs(delta[:4]))) / max(max_step_rad, prox_floor)
-        n_wri = float(np.max(np.abs(delta[4:]))) / 0.072
+        n_wri = float(np.max(np.abs(delta[4:]))) / wri_step_rad
         n_st = max(14, int(math.ceil(1.35 * max(n_prox, n_wri))))
         d_sc = self.ik._scratch
         qadr = self.ik.arm_qpos_idx[arm]
@@ -648,11 +649,11 @@ class WestFlashPullAligner:
                 mujoco.mj_kinematics(self.env.model, d_sc)
                 sc0 = self._self_clr(d_sc, arm)
                 if sc0 < min_self_clr:
-                    for _ in range(3):
+                    for _ in range(8):
                         best_q = q_cur
                         best_sc = sc0
-                        for j in (0, 1, 2):
-                            for sgn in (-0.025, 0.025):
+                        for j in (0, 1, 2, 3):
+                            for sgn in (-0.035, 0.035):
                                 qt = q_cur.copy()
                                 qt[j] = float(
                                     np.clip(qt[j] + sgn, lo[j] + 0.04, hi[j] - 0.04)
@@ -661,7 +662,13 @@ class WestFlashPullAligner:
                                 d_sc.qpos[qadr] = qt
                                 mujoco.mj_kinematics(self.env.model, d_sc)
                                 sc_t = self._self_clr(d_sc, arm)
-                                if sc_t > best_sc + 1e-4:
+                                if (
+                                    sc_t > best_sc + 1e-4
+                                    and self.ik.min_clearance(
+                                        d_sc, arm, allow_tank_contact=False
+                                    )
+                                    >= 0.018
+                                ):
                                     best_sc = sc_t
                                     best_q = qt
                         if best_sc <= sc0 + 1e-4:
@@ -1232,20 +1239,25 @@ class WestFlashPullAligner:
         qadr = self.ik.arm_qpos_idx["L"]
         th = self._th
         dz_corr = 0.0
+        failed_cols: set[int] = set()
 
         for attempt in range(max_retries + 1):
             verts = self.env.task.flex_vertices_world("pos_y").reshape(
                 self._nv, self._nu, 3
             )
             verts_sub = verts.reshape(-1, 3)[::2]
+            cols_order = [c for c in cand_cols if c not in failed_cols] + [
+                c for c in cand_cols if c in failed_cols
+            ]
             best = None
-            for c_rank, col in enumerate(cand_cols):
+            for c_rank, col in enumerate(cols_order):
                 p_lip = verts[self._nv - 1, col].copy()
                 p_r5 = verts[self._nv - 2, col].copy()
                 p_r4 = verts[self._nv - 3, col].copy()
                 if float(p_lip[2]) - th < 0.050:
                     continue
-                for cu_rank, cu in enumerate((22.0, 28.0)):
+                cu_order = (28.0, 22.0) if col == 4 else (22.0, 28.0)
+                for cu_rank, cu in enumerate(cu_order):
                     for zy in (-10.0, -18.0, -2.0, 6.0, -26.0):
                         rot = _rot_outward_c2b("L", zy, pitch_deg=5.0, cam_up_deg=cu)
                         x_ax, z_ax = rot[:, 0], rot[:, 2]
@@ -1336,7 +1348,9 @@ class WestFlashPullAligner:
                         min_cf = min(cfb, cfp)
                         if min_c < 0.014 or min_cf < 0.012 or min(tbb, tbp) < 0.014:
                             continue
-                        zy_pen = 0.0020 * max(0.0, -zy - 10.0)
+                        zy_pen = 0.0020 * max(0.0, -zy - 14.0) + 0.0035 * max(
+                            0.0, zy + 6.0
+                        )
                         score = (
                             min_c
                             + 0.55 * min(min_cf, 0.06)
@@ -1346,7 +1360,7 @@ class WestFlashPullAligner:
                             - zy_pen
                         )
                         if best is None or score > best[0]:
-                            best = (score, col, zy, cu, rot, sh.q.copy())
+                            best = (score, col, zy, cu, rot, sh.q.copy(), p_hi.copy())
             if best is None:
                 if not deep_debounce:
                     return self._acquire_l_stage0_clamp(
@@ -1354,12 +1368,45 @@ class WestFlashPullAligner:
                     )
                 return False, -1, -10.0, 22.0, q_L
 
-            _, col, zy, cu, rot, q_hi = best
+            _, col, zy, cu, rot, q_hi, p_hi_tgt = best
             ph = SkillPhase.APPROACH if attempt == 0 else SkillPhase.RECOVERY
             if attempt == 0:
-                q_L = self._smooth_joint_move(
-                    "L", q_L, q_hi, q_R, 1.0, ph, step_cb, max_step_rad=0.048
+                q_mid = 0.5 * (q_L + q_hi)
+                self._fk_tcp_at("L", q_mid)
+                mid_clr = self.ik.min_clearance(
+                    self.ik._scratch, "L", allow_tank_contact=False
                 )
+                mid_sc = self._self_clr(self.ik._scratch, "L")
+                p_now, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
+                if (
+                    float(self.env.data.time) > 1.0
+                    and float(p_now[2]) >= th + 0.34
+                    and (mid_clr < 0.022 or mid_sc < 0.022)
+                ):
+                    p_hi_safe = p_hi_tgt.copy()
+                    p_hi_safe[0] = max(float(p_hi_safe[0]), 0.24)
+                    p_hi_safe[2] = max(float(p_hi_safe[2]), th + 0.36)
+                    q_L = self._move_cartesian_hold(
+                        "L",
+                        p_hi_safe,
+                        rot,
+                        q_L,
+                        q_R,
+                        1.0,
+                        ph,
+                        step_cb,
+                        max_speed_mps=0.30,
+                        pos_tol_m=0.020,
+                        rot_tol_rad=0.22,
+                        max_steps=44,
+                        safe_margin=0.020,
+                        stop_on_force_n=None,
+                        hold_contact=False,
+                    )
+                else:
+                    q_L = self._smooth_joint_move(
+                        "L", q_L, q_hi, q_R, 1.0, ph, step_cb, max_step_rad=0.048
+                    )
 
             verts = self.env.task.flex_vertices_world("pos_y").reshape(
                 self._nv, self._nu, 3
@@ -1523,7 +1570,36 @@ class WestFlashPullAligner:
                 hold_contact=True,
                 min_table_clr_m=0.015,
             )
-            dz_corr = float(np.clip(dz_corr - 0.006, -0.012, 0.020))
+            failed_cols.add(int(col))
+            if attempt < max_retries:
+                n1, n2 = int(jaw["jaw1_contacts"]), int(jaw["jaw2_contacts"])
+                if n1 > 0 and n2 == 0:
+                    dz_corr = max(-0.012, dz_corr - 0.008)
+                elif n2 > 0 and n1 == 0:
+                    dz_corr = min(0.020, dz_corr + 0.008)
+                else:
+                    dz_corr = float(np.clip(dz_corr - 0.006, -0.012, 0.020))
+            else:
+                pc2, rc2 = self.env.get_site_pose(sid)
+                p_up = np.array(
+                    [float(pc2[0]), float(pc2[1]), th + 0.46], dtype=np.float64
+                )
+                q_L = self._move_cartesian_hold(
+                    "L",
+                    p_up,
+                    rc2,
+                    q_L,
+                    q_R,
+                    1.0,
+                    SkillPhase.RETREAT,
+                    step_cb,
+                    max_speed_mps=0.28,
+                    pos_tol_m=0.025,
+                    max_steps=34,
+                    safe_margin=0.022,
+                    stop_on_force_n=None,
+                    hold_contact=False,
+                )
         return False, -1, -18.0, 24.0, q_L
 
     def _acquire_l_stage0_clamp_ext(
@@ -1998,7 +2074,12 @@ class WestFlashPullAligner:
                         sb.min_clearance_m, sp_.min_clearance_m, sh.min_clearance_m
                     )
                     min_cf = 1.0
-                    for q_chk in (sb.q, sp_.q, 0.5 * (sp_.q + sb.q)):
+                    for q_chk in (
+                        sb.q,
+                        sp_.q,
+                        sh.q,
+                        0.5 * (sp_.q + sb.q),
+                    ):
                         d_sc.qpos[:] = self.env.data.qpos
                         d_sc.qpos[qadr] = q_chk
                         mujoco.mj_kinematics(self.env.model, d_sc)
@@ -2037,14 +2118,74 @@ class WestFlashPullAligner:
             return False, -1, -10.0, 24.0, q_L
 
         _, col, zy, cu, rot, q_hi, q_pre, p_pre = best
+        lo_l, hi_l = self.ik.arm_limits["L"]
+        direct_sc_l = self._segment_min_self_clr("L", q_L, q_hi, n=17)
+        if direct_sc_l < 0.026:
+            q_mid_l = 0.5 * (q_L + q_hi)
+            wps_l = [self._q_hi["L"]]
+            for dq0 in (-0.35, 0.0, 0.35):
+                for dq1 in (-0.35, -0.15, 0.15):
+                    for dq2 in (-0.35, 0.0, 0.35):
+                        c = q_mid_l.copy()
+                        c[0] += dq0
+                        c[1] += dq1
+                        c[2] += dq2
+                        wps_l.append(np.clip(c, lo_l + 0.05, hi_l - 0.05))
+            best_wp_l = None
+            best_sc_l = direct_sc_l
+            for wp in wps_l:
+                sc2 = min(
+                    self._segment_min_self_clr("L", q_L, wp, n=11),
+                    self._segment_min_self_clr("L", wp, q_hi, n=11),
+                )
+                if sc2 > best_sc_l:
+                    best_sc_l = sc2
+                    best_wp_l = wp
+            if best_wp_l is not None and best_sc_l > direct_sc_l:
+                q_L = self._smooth_joint_move(
+                    "L",
+                    q_L,
+                    best_wp_l,
+                    q_R,
+                    1.0,
+                    SkillPhase.RECOVERY,
+                    step_cb,
+                    max_step_rad=0.044,
+                    min_self_clr=0.022,
+                )
         q_L = self._smooth_joint_move(
-            "L", q_L, q_hi, q_R, 1.0, SkillPhase.RECOVERY, step_cb, max_step_rad=0.052
+            "L",
+            q_L,
+            q_hi,
+            q_R,
+            1.0,
+            SkillPhase.RECOVERY,
+            step_cb,
+            max_step_rad=0.048 if direct_sc_l < 0.026 else 0.056,
+            min_self_clr=0.022 if direct_sc_l < 0.026 else None,
+            wri_step_rad=0.058,
         )
-        q_L = self._smooth_joint_move(
-            "L", q_L, q_pre, q_R, 1.0, SkillPhase.RECOVERY, step_cb, max_step_rad=0.044
+        # Descend in Cartesian space at p_pre (10 cm West of lip) so L never bows East into flash.
+        q_L = self._move_cartesian_hold(
+            "L",
+            p_pre,
+            rot,
+            q_L,
+            q_R,
+            1.0,
+            SkillPhase.RECOVERY,
+            step_cb,
+            max_speed_mps=0.25,
+            pos_tol_m=0.010,
+            rot_tol_rad=0.16,
+            max_steps=40,
+            safe_margin=0.020,
+            stop_on_force_n=12.0,
+            hold_contact=False,
+            min_table_clr_m=0.015,
         )
         sid = self.env.tcp_site_id["L"]
-        for ks in range(10):
+        for ks in range(8):
             self.env.command_arm("L", q_L, hold_contact=False)
             self.env.command_arm("R", q_R)
             self.env.command_gripper("L", 1.0)
@@ -2054,99 +2195,134 @@ class WestFlashPullAligner:
             if ks >= 2 and float(np.linalg.norm(pl - p_pre)) < 0.014:
                 break
 
-        verts = self.env.task.flex_vertices_world("pos_y").reshape(
-            self._nv, self._nu, 3
-        )
-        verts_all = verts.reshape(-1, 3)
-        p_lip, p_r5 = verts[-1, col], verts[-2, col]
-        p_bite_live = 0.50 * p_lip + 0.50 * p_r5
-        p_bite_live[2] = max(float(0.50 * p_lip[2] + 0.50 * p_r5[2]), th + 0.096)
-        q_cur = q_L.copy()
-        for i_wp in range(1, 9):
-            al = float(i_wp) / 8.0
-            p_wp = (1.0 - al) * p_pre + al * p_bite_live
-            ik_wp = self.ik.solve_arm_ik(
-                "L",
-                p_wp,
-                rot,
-                site_kind="tcp",
-                q_init=q_cur,
-                q_ref_bias=q_cur,
-                rot_weight=0.22,
-                max_iters=20,
-                pos_tol_m=0.009,
-                check_clearance=True,
-                allow_tank_contact=False,
-                safe_margin=0.020,
-                allow_reseed=False,
+        dz_wr = 0.0
+        for wr_att in range(2):
+            verts = self.env.task.flex_vertices_world("pos_y").reshape(
+                self._nv, self._nu, 3
             )
-            d_sc.qpos[:] = self.env.data.qpos
-            d_sc.qpos[qadr] = ik_wp.q
-            mujoco.mj_kinematics(self.env.model, d_sc)
-            ok_wp = (
-                self.ik.min_clearance(d_sc, "L", allow_tank_contact=False) >= 0.018
-                and self._self_clr(d_sc, "L") >= 0.018
-                and self._cam_flex_clr_exact(d_sc, "L", verts_all) >= 0.018
-                and self._table_clr(d_sc, "L") >= 0.014
+            verts_all = verts.reshape(-1, 3)
+            p_lip, p_r5 = verts[-1, col], verts[-2, col]
+            p_pre_live = (0.50 * p_lip + 0.50 * p_r5) - 0.100 * rot[:, 2]
+            p_pre_live[2] = max(float(p_lip[2]) + dz_wr, th + 0.094)
+            p_bite_live = 0.50 * p_lip + 0.50 * p_r5
+            p_bite_live[2] = max(
+                float(0.50 * p_lip[2] + 0.50 * p_r5[2]) + dz_wr, th + 0.096
             )
-            q_nxt = ik_wp.q if ok_wp else q_cur
-            for sub in range(1, 3):
-                q_L = q_cur + (sub / 2.0) * (q_nxt - q_cur)
-                self.env.command_arm("L", q_L, hold_contact=False)
+            if wr_att > 0:
+                q_L = self._move_cartesian_hold(
+                    "L",
+                    p_pre_live,
+                    rot,
+                    q_L,
+                    q_R,
+                    1.0,
+                    SkillPhase.RECOVERY,
+                    step_cb,
+                    max_speed_mps=0.26,
+                    pos_tol_m=0.010,
+                    rot_tol_rad=0.18,
+                    max_steps=28,
+                    safe_margin=0.020,
+                    stop_on_force_n=14.0,
+                    hold_contact=False,
+                    min_table_clr_m=0.015,
+                )
+            p_start_wr = p_pre if wr_att == 0 else p_pre_live
+            q_cur = q_L.copy()
+            for i_wp in range(1, 9):
+                al = float(i_wp) / 8.0
+                p_wp = (1.0 - al) * p_start_wr + al * p_bite_live
+                ik_wp = self.ik.solve_arm_ik(
+                    "L",
+                    p_wp,
+                    rot,
+                    site_kind="tcp",
+                    q_init=q_cur,
+                    q_ref_bias=q_cur,
+                    rot_weight=0.22,
+                    max_iters=20,
+                    pos_tol_m=0.009,
+                    check_clearance=True,
+                    allow_tank_contact=False,
+                    safe_margin=0.020,
+                    allow_reseed=False,
+                )
+                d_sc.qpos[:] = self.env.data.qpos
+                d_sc.qpos[qadr] = ik_wp.q
+                mujoco.mj_kinematics(self.env.model, d_sc)
+                ok_wp = (
+                    self.ik.min_clearance(d_sc, "L", allow_tank_contact=False) >= 0.018
+                    and self._self_clr(d_sc, "L") >= 0.018
+                    and self._cam_flex_clr_exact(d_sc, "L", verts_all) >= 0.018
+                    and self._table_clr(d_sc, "L") >= 0.014
+                )
+                q_nxt = ik_wp.q if ok_wp else q_cur
+                for sub in range(1, 3):
+                    q_L = q_cur + (sub / 2.0) * (q_nxt - q_cur)
+                    self.env.command_arm("L", q_L, hold_contact=False)
+                    self.env.command_arm("R", q_R)
+                    self.env.command_gripper("L", 1.0)
+                    self.env.command_gripper("R", 1.0)
+                    step_cb(SkillPhase.CLAMP)
+                q_cur = q_L.copy()
+                if float(np.linalg.norm(self._ext_force_world("L"))) >= 14.0:
+                    break
+
+            for k in range(36):
+                self.env.command_arm("L", q_L, hold_contact=True)
+                self.env.command_arm("R", q_R)
+                self.env.command_gripper("L", 0.0)
+                self.env.command_gripper("R", 1.0)
+                step_cb(SkillPhase.CLAMP)
+                jaw = self.env.get_jaw_straddle("L", "pos_y")
+                if (
+                    k >= 14
+                    and float(self.env.read_gripper_open_frac()[0]) <= 0.52
+                    and jaw["straddled"]
+                    and jaw["total_force_n"] >= 145.0
+                ):
+                    break
+            jaw = self.env.get_jaw_straddle("L", "pos_y")
+            if jaw["straddled"] and float(jaw["total_force_n"]) >= 45.0:
+                return True, int(col), float(zy), float(cu), q_L
+            for k in range(28):
+                self.env.command_arm("L", q_L, hold_contact=True)
                 self.env.command_arm("R", q_R)
                 self.env.command_gripper("L", 1.0)
                 self.env.command_gripper("R", 1.0)
-                step_cb(SkillPhase.CLAMP)
-            q_cur = q_L.copy()
-            if float(np.linalg.norm(self._ext_force_world("L"))) >= 18.0:
+                step_cb(SkillPhase.RECOVERY)
+                if k >= 12 and float(self.env.read_gripper_open_frac()[0]) >= 0.96:
+                    break
+            pc, rc = self.env.get_site_pose(sid)
+            z_h = _normalize(np.array([float(rc[0, 2]), float(rc[1, 2]), 0.0]))
+            pout = pc - 0.105 * z_h
+            pout[2] = float(pc[2])
+            q_L = self._move_cartesian_hold(
+                "L",
+                pout,
+                rc,
+                q_L,
+                q_R,
+                1.0,
+                SkillPhase.RECOVERY,
+                step_cb,
+                max_speed_mps=0.22,
+                pos_tol_m=0.012,
+                max_steps=26,
+                safe_margin=0.020,
+                stop_on_force_n=25.0,
+                hold_contact=True,
+                min_table_clr_m=0.015,
+            )
+            n1, n2 = int(jaw["jaw1_contacts"]), int(jaw["jaw2_contacts"])
+            if n1 > 0 and n2 == 0:
+                dz_wr = -0.008
+            elif n2 > 0 and n1 == 0:
+                dz_wr = 0.008
+            else:
+                dz_wr = -0.006
+            if float(self.env.data.time) >= 17.5:
                 break
-
-        for k in range(36):
-            self.env.command_arm("L", q_L, hold_contact=True)
-            self.env.command_arm("R", q_R)
-            self.env.command_gripper("L", 0.0)
-            self.env.command_gripper("R", 1.0)
-            step_cb(SkillPhase.CLAMP)
-            jaw = self.env.get_jaw_straddle("L", "pos_y")
-            if (
-                k >= 14
-                and float(self.env.read_gripper_open_frac()[0]) <= 0.52
-                and jaw["straddled"]
-                and jaw["total_force_n"] >= 145.0
-            ):
-                break
-        jaw = self.env.get_jaw_straddle("L", "pos_y")
-        if jaw["straddled"] and float(jaw["total_force_n"]) >= 80.0:
-            return True, int(col), float(zy), float(cu), q_L
-        for k in range(28):
-            self.env.command_arm("L", q_L, hold_contact=True)
-            self.env.command_arm("R", q_R)
-            self.env.command_gripper("L", 1.0)
-            self.env.command_gripper("R", 1.0)
-            step_cb(SkillPhase.RECOVERY)
-            if k >= 12 and float(self.env.read_gripper_open_frac()[0]) >= 0.96:
-                break
-        pc, rc = self.env.get_site_pose(sid)
-        z_h = _normalize(np.array([float(rc[0, 2]), float(rc[1, 2]), 0.0]))
-        pout = pc - 0.105 * z_h
-        pout[2] = float(pc[2])
-        q_L = self._move_cartesian_hold(
-            "L",
-            pout,
-            rc,
-            q_L,
-            q_R,
-            1.0,
-            SkillPhase.RECOVERY,
-            step_cb,
-            max_speed_mps=0.22,
-            pos_tol_m=0.012,
-            max_steps=26,
-            safe_margin=0.020,
-            stop_on_force_n=25.0,
-            hold_contact=True,
-            min_table_clr_m=0.015,
-        )
         return False, -1, -10.0, 24.0, q_L
 
     def _run_north_lift_l(
@@ -2359,9 +2535,10 @@ class WestFlashPullAligner:
             typ_rel = typ - cy
             yawp = _wrap_angle(tyaw + wz * abs(wz) / (2.0 * self.cfg.a_coast_yaw))
 
-            if math.degrees(yawp) >= handoff_yaw_deg and txp >= 0.805:
+            if math.degrees(yawp) >= handoff_yaw_deg and txp >= 0.800:
                 return f"handoff@{k}", q_L
-            if math.degrees(yawp) >= handoff_yaw_deg + 4.0:
+            hi_off = 2.0 if txp < 0.77 else 4.0
+            if math.degrees(yawp) >= handoff_yaw_deg + hi_off:
                 return f"handoff_hi@{k}", q_L
 
             if (
@@ -2397,9 +2574,12 @@ class WestFlashPullAligner:
             e_tan = np.array([-math.sin(ang_r), math.cos(ang_r)], dtype=np.float64)
 
             ex_ho = handoff_x_target - txp
-            ty_tgt = (
-                max(handoff_y_target, cy + 0.060) if tyd >= 18.0 else handoff_y_target
+            ty_gs = cy + (
+                0.054
+                if txp >= 0.840
+                else float(np.clip(0.056 + 0.0010 * max(0.0, 62.0 - tyd), 0.056, 0.072))
             )
+            ty_tgt = max(handoff_y_target, ty_gs) if tyd >= 18.0 else handoff_y_target
             ey_ho = ty_tgt - typ
 
             if tyd < 6.0:
@@ -2412,25 +2592,39 @@ class WestFlashPullAligner:
                 )
                 u = math.cos(a) * e_rad + math.sin(a) * e_tan
             else:
-                if txp > 0.858:
-                    a_ov = float(
-                        np.clip(
-                            math.radians(76.0) - 3.2 * (txp - 0.858),
-                            math.radians(64.0),
-                            math.radians(76.0),
+                if txp > 0.852 or (txp > 0.835 and typ_rel > 0.074):
+                    if typ_rel > 0.056:
+                        a_ov = math.radians(
+                            74.0
+                            if (txp > 0.872 and tyd < 48.0)
+                            else (82.0 if typ_rel > 0.078 else 85.0)
                         )
-                    )
-                    u_ov = math.cos(a_ov) * e_rad + math.sin(a_ov) * e_tan
-                    u = (
-                        _normalize(0.92 * u_ov + 0.08 * np.array([0.0, -1.0]))
-                        if typ_rel > 0.095
-                        else u_ov
-                    )
+                        u_ov = math.cos(a_ov) * e_rad + math.sin(a_ov) * e_tan
+                        w_ov_cap = 0.35 if (txp > 0.872 and tyd < 48.0) else 0.84
+                        w_ov_s = float(np.clip(9.0 * (typ_rel - 0.052), 0.20, w_ov_cap))
+                        if vy < -0.08 and typ_rel < 0.078:
+                            w_ov_s *= 0.45
+                        u_sw = _normalize(
+                            np.array(
+                                [-0.50 if (txp > 0.872 and tyd < 48.0) else 0.0, -1.0],
+                                dtype=np.float64,
+                            )
+                        )
+                        u = _normalize((1.0 - w_ov_s) * u_ov + w_ov_s * u_sw, u_ov)
+                    else:
+                        a_ov = float(
+                            np.clip(
+                                math.radians(76.0) - 3.2 * (txp - 0.858),
+                                math.radians(64.0),
+                                math.radians(76.0),
+                            )
+                        )
+                        u = math.cos(a_ov) * e_rad + math.sin(a_ov) * e_tan
                 else:
                     a_tan = float(
                         np.clip(
-                            math.radians(85.0) - 1.2 * max(0.0, ey_ho),
-                            math.radians(79.0),
+                            math.radians(85.0) - 1.5 * max(0.0, ey_ho),
+                            math.radians(76.0),
                             math.radians(88.0),
                         )
                     )
@@ -2441,11 +2635,24 @@ class WestFlashPullAligner:
                         else 0.0
                     )
                     u_sth = _normalize(np.array([se_x, -1.0], dtype=np.float64))
-                    w_s = float(np.clip(0.18 + 4.4 * ex_ho - 4.4 * ey_ho, 0.0, 0.62))
-                    if float(pc[0]) < 0.22 and txp < 0.850 and typ_rel > -0.005:
-                        w_s = max(w_s, 0.56)
-                    if txp > 0.842:
+                    ey_gain = 7.5 if ey_ho < 0.0 else 4.8
+                    w_s = float(
+                        np.clip(0.18 + 4.4 * ex_ho - ey_gain * ey_ho, 0.0, 0.70)
+                    )
+                    if float(pc[0]) < 0.22 and txp < 0.835 and typ_rel > 0.045:
+                        w_s = max(w_s, 0.42)
+                    if typ_rel > 0.068 and txp > 0.810:
+                        w_s = max(
+                            w_s, float(np.clip(8.5 * (typ_rel - 0.060), 0.25, 0.62))
+                        )
+                    if ey_ho > 0.032 and float(pc[0]) >= 0.20:
+                        w_s = min(w_s, 0.18)
+                    if txp >= 0.810 and typ_rel < 0.044:
+                        w_s = 0.0
+                    if txp > 0.842 and typ_rel <= 0.060:
                         w_s *= float(np.clip((0.858 - txp) / 0.016, 0.0, 1.0))
+                    if vy < -0.09 and ey_ho > 0.015:
+                        w_s *= 0.35
                     u = _normalize((1.0 - w_s) * u_tan + w_s * u_sth, u_tan)
 
             if tyd < 16.0:
@@ -2474,6 +2681,8 @@ class WestFlashPullAligner:
             ramp = min(1.0, (k + 1) / 9.0)
             vmax_eff = 0.295 if txp > 0.858 else self.cfg.s1_v_max_mps
             spd = float(np.clip(0.100 + 1.18 * errc, 0.100, vmax_eff)) * ramp
+            if vy < -0.09 and ey_ho > 0.015:
+                spd *= max(0.60, 1.0 + 2.5 * (vy + 0.09))
             if tilt > 0.45:
                 spd *= max(0.0, (1.3 - tilt) / 0.85)
             if fm >= self.cfg.f_backoff_n or tilt > 1.25:
@@ -2488,7 +2697,7 @@ class WestFlashPullAligner:
                 v_xy = spd * u
 
             cu_start = 16.0 if early_cu_ramp else 24.0
-            cu_end = 42.0 if early_cu_ramp else 40.0
+            cu_end = 50.0 if early_cu_ramp else 44.0
             if tyd <= cu_start:
                 rot_f = rot_init
                 lock_yaw = True
@@ -2498,12 +2707,15 @@ class WestFlashPullAligner:
                 cu_span = 28.0 if early_cu_ramp else 30.0
                 frac_cu = float(np.clip((tyd - cu_start) / cu_span, 0.0, 1.0))
                 cu_cmd = float(cu) + (cu_end - float(cu)) * frac_cu
-                rot_f = _rot_outward_c2b(
-                    "L", zy0_live, pitch_deg=5.0, cam_up_deg=cu_cmd
+                zy_cmd = (
+                    min(zy0_live + 14.0 * frac_cu, 10.0)
+                    if early_cu_ramp
+                    else (zy0_live + 24.0 * frac_cu)
                 )
+                rot_f = _rot_outward_c2b("L", zy_cmd, pitch_deg=5.0, cam_up_deg=cu_cmd)
                 lock_yaw = False if tyd > 38.0 else True
-                rg_eff = 0.50 if tyd > 38.0 else 0.75
-                rw_eff = 0.06 if tyd > 38.0 else 0.12
+                rg_eff = 0.60 if tyd > 38.0 else 0.75
+                rw_eff = 0.08 if tyd > 38.0 else 0.12
 
             cam_min_eff = 0.019 if tyd >= 44.0 else 0.013
             q_nxt, sc, cam_clr = self._step_ik_level_z(
@@ -2523,15 +2735,24 @@ class WestFlashPullAligner:
                 min_cam_clr_m=cam_min_eff,
                 z_ceil=z_ref + 0.014,
             )
-            if sc < 0.019 and tyd >= 55.0:
+            sc_eff = min(sc, self._self_clr(self.env.data, "L"))
+            if (
+                (sc_eff < 0.023 and tyd >= 62.0)
+                or (sc_eff < 0.019 and tyd >= 55.0)
+                or (sc_eff < 0.012 and tyd >= 42.0)
+            ):
                 return f"sc_ho@{k}", q_L
             cam_ho_thr = (
-                0.0165
-                if tyd >= 56.5
-                else (0.011 if (tyd < 57.5 and typ_rel < 0.045) else 0.015)
+                0.022
+                if tyd >= 62.5
+                else (
+                    0.0165
+                    if tyd >= 56.5
+                    else (0.014 if (tyd < 57.5 and typ_rel < 0.045) else 0.0155)
+                )
             )
-            if (cam_clr < cam_ho_thr and tyd >= 54.0) or (
-                cam_clr < 0.012 and tyd >= 47.0
+            if (cam_clr < cam_ho_thr and tyd >= 53.0) or (
+                cam_clr < 0.0135 and tyd >= 47.0
             ):
                 return f"cam_ho@{k}", q_L
 
@@ -2744,7 +2965,13 @@ class WestFlashPullAligner:
     ) -> np.ndarray:
         """Elastic unload, jaw open, camera/flex-safe outward pull, and reach-safe sky park."""
         sid = self.env.tcp_site_id["L"]
-        n_el = 16 if post_s1 else 10
+        jaw0 = self.env.get_jaw_straddle("L", "pos_y")
+        already_free = (
+            not jaw0["straddled"]
+            and float(jaw0["total_force_n"]) < 2.0
+            and float(np.linalg.norm(self._ext_force_world("L"))) < 3.0
+        )
+        n_el = 0 if already_free else (16 if post_s1 else 10)
         f_el = 2.2 if post_s1 else 3.0
         for _ in range(n_el):
             self.env.command_arm("L", q_L, hold_contact=True)
@@ -2752,7 +2979,10 @@ class WestFlashPullAligner:
             self.env.command_gripper("L", 0.0)
             self.env.command_gripper("R", 1.0)
             step_cb(SkillPhase.RETREAT)
-            if float(np.linalg.norm(self._ext_force_world("L"))) < f_el:
+            if (
+                float(np.linalg.norm(self._ext_force_world("L"))) < f_el
+                or self._self_clr(self.env.data, "L") < 0.014
+            ):
                 break
         for k in range(36):
             self.env.command_arm("L", q_L, hold_contact=True)
@@ -2761,12 +2991,16 @@ class WestFlashPullAligner:
             self.env.command_gripper("R", 1.0)
             step_cb(SkillPhase.RETREAT)
             open_f = float(self.env.read_gripper_open_frac()[0])
-            if (
-                k >= 12
-                and open_f >= 0.98
-                and self.env.get_jaw_straddle("L", "pos_y")["total_force_n"] < 0.2
-            ):
+            jaw_fn = float(self.env.get_jaw_straddle("L", "pos_y")["total_force_n"])
+            if k >= (6 if already_free else 12) and open_f >= 0.98 and jaw_fn < 0.2:
                 break
+            if k >= 10 and open_f >= 0.82 and jaw_fn < 0.5:
+                verts_k = self.env.task.flex_vertices_world("pos_y")[::2]
+                if (
+                    self._cam_flex_clr_exact(self.env.data, "L", verts_k) < 0.020
+                    or self._self_clr(self.env.data, "L") < 0.012
+                ):
+                    break
         pc, rc = self.env.get_site_pose(sid)
         verts = self.env.task.flex_vertices_world("pos_y").reshape(
             self._nv, self._nu, 3
@@ -2778,7 +3012,7 @@ class WestFlashPullAligner:
         u_out[2] = 0.0
         u_out = _normalize(u_out, np.array([-1.0, 0.0, 0.0]))
         p_out = pc + 0.125 * u_out
-        p_out[0] = max(float(p_out[0]), 0.18)
+        p_out[0] = max(float(p_out[0]), min(float(pc[0]) - 0.035, 0.16))
         p_out[2] = float(pc[2]) + (0.022 if (post_s1 and cam_clr_now < 0.028) else 0.0)
         q_L = self._move_cartesian_hold(
             "L",
@@ -2801,7 +3035,7 @@ class WestFlashPullAligner:
         if self._hand_flex_min_dist("L") < 0.055:
             pc_e, rc_e = self.env.get_site_pose(sid)
             p_out2 = pc_e + 0.085 * u_out
-            p_out2[0] = max(float(p_out2[0]), 0.16)
+            p_out2[0] = max(float(p_out2[0]), min(float(pc_e[0]) - 0.035, 0.15))
             p_out2[2] = float(pc_e[2]) + (
                 0.012 if (post_s1 and cam_clr_now < 0.028) else 0.0
             )
@@ -2841,10 +3075,10 @@ class WestFlashPullAligner:
             1.0,
             SkillPhase.RETREAT,
             step_cb,
-            max_speed_mps=0.34,
+            max_speed_mps=0.42 if post_s1 else 0.34,
             pos_tol_m=0.025,
             rot_tol_rad=0.35,
-            max_steps=30 if far_north else 26,
+            max_steps=30 if far_north else (20 if post_s1 else 26),
             safe_margin=0.026,
             stop_on_force_n=None,
             hold_contact=False,
@@ -2866,10 +3100,10 @@ class WestFlashPullAligner:
             1.0,
             SkillPhase.RETREAT,
             step_cb,
-            max_speed_mps=0.36,
+            max_speed_mps=0.44 if post_s1 else 0.36,
             pos_tol_m=0.032,
             rot_tol_rad=0.45,
-            max_steps=22,
+            max_steps=16 if post_s1 else 22,
             safe_margin=0.028,
             stop_on_force_n=None,
             hold_contact=False,
@@ -3005,16 +3239,27 @@ class WestFlashPullAligner:
                     scp = self._self_clr(d_sc, "R")
                     cfp = self._cam_flex_clr_exact(d_sc, "R", verts_sub)
                     tbp = self._table_clr(d_sc, "R")
+                    sch = 1.0
+                    if col == 3:
+                        d_sc.qpos[qadr] = sh.q
+                        mujoco.mj_kinematics(self.env.model, d_sc)
+                        sch = self._self_clr(d_sc, "R")
                     min_c = min(
                         sb.min_clearance_m,
                         sp_.min_clearance_m,
                         sh.min_clearance_m,
                         scb,
                         scp,
+                        sch,
                     )
                     min_cf = min(cfb, cfp)
                     req_cf = 0.022 if col == 3 else 0.018
-                    if min_c < min_clr_m or min_cf < req_cf or min(tbb, tbp) < 0.014:
+                    if (
+                        min_c < min_clr_m
+                        or (col == 3 and min(scb, scp, sch) < 0.020)
+                        or min_cf < req_cf
+                        or min(tbb, tbp) < 0.014
+                    ):
                         continue
                     max_e = max(sb.pos_err_m, sp_.pos_err_m)
                     cu_bonus = 0.022 if cu <= 30.0 else (0.010 if cu <= 36.0 else 0.0)
@@ -3065,7 +3310,7 @@ class WestFlashPullAligner:
     ) -> dict[str, Any] | None:
         """Widened R Stage-2 fallback with capped ``p_hi`` height and shallow-lip second pass."""
         _, _, tyaw_cur, _ = self.env.get_tank_pose_se2()
-        if math.degrees(tyaw_cur) < 42.0:
+        if math.degrees(tyaw_cur) < 40.5:
             return None
         verts = self.env.task.flex_vertices_world("pos_y").reshape(
             self._nv, self._nu, 3
@@ -3250,6 +3495,7 @@ class WestFlashPullAligner:
                                 "p_bite": p_bite,
                                 "clr_m": float(min_c),
                                 "cam_fl_m": float(min_cf),
+                                "shallow": bool(shallow),
                             }
                 if best is not None and c_rank == 0 and best["clr_m"] >= 0.020:
                     return best
@@ -3281,7 +3527,16 @@ class WestFlashPullAligner:
             d_sc.qpos[qadr] = plan0["q_hi"]
             mujoco.mj_kinematics(self.env.model, d_sc)
             qhi_sc = self._self_clr(d_sc, "R")
-            if direct_sc < 0.022 or qhi_sc < 0.016:
+            if direct_sc < 0.055 or qhi_sc < 0.040 or int(plan0["col"]) == 3:
+                for _ in range(16):
+                    if float(self.env.read_gripper_open_frac()[1]) <= 0.15:
+                        break
+                    self.env.command_arm("R", q_R)
+                    self.env.command_arm("L", q_L)
+                    self.env.command_gripper("R", 0.0)
+                    self.env.command_gripper("L", 1.0)
+                    step_cb(SkillPhase.APPROACH)
+            if direct_sc < 0.036 or qhi_sc < 0.026 or int(plan0["col"]) == 3:
                 need_sc_guard = True
                 q_mid = 0.5 * (q_R + plan0["q_hi"])
                 wps = [self._q_hi["R"]]
@@ -3309,11 +3564,11 @@ class WestFlashPullAligner:
                         q_R,
                         best_wp,
                         q_L,
-                        0.45,
+                        0.0,
                         SkillPhase.APPROACH,
                         step_cb,
-                        max_step_rad=0.044,
-                        min_self_clr=0.020,
+                        max_step_rad=0.040,
+                        min_self_clr=0.028,
                     )
 
         for attempt in range(max_retries + 1):
@@ -3329,8 +3584,8 @@ class WestFlashPullAligner:
             ph = SkillPhase.APPROACH if attempt == 0 else SkillPhase.RECOVERY
             sm = min(0.015, max(0.013, float(plan["clr_m"]) - 0.002))
 
-            # Half-closed jaws and self-clearance guard keep R wrist housing clear of torso_link.
-            grip_app = 0.45 if attempt == 0 else 1.0
+            # Closed jaws during free-air transit keep R finger1 silicone pad clear of torso_link.
+            grip_app = 0.0 if attempt == 0 else 1.0
             if attempt == 0:
                 q_R = self._smooth_joint_move(
                     "R",
@@ -3340,8 +3595,8 @@ class WestFlashPullAligner:
                     grip_app,
                     ph,
                     step_cb,
-                    max_step_rad=0.042 if need_sc_guard else 0.058,
-                    min_self_clr=0.020 if need_sc_guard else None,
+                    max_step_rad=0.038 if need_sc_guard else 0.056,
+                    min_self_clr=0.028 if need_sc_guard else None,
                 )
 
             verts = self.env.task.flex_vertices_world("pos_y").reshape(
@@ -3349,18 +3604,20 @@ class WestFlashPullAligner:
             )
             p_lip, p_r5, p_r4 = verts[-1, col], verts[-2, col], verts[-3, col]
             droop_m = float(p_r4[2]) - float(p_lip[2])
-            is_oblique_droop = (col == 4) and (droop_m > 0.012) and (zy >= 45.0)
+            is_shallow_plan = bool(plan.get("shallow", False))
+            is_oblique_droop = is_shallow_plan or (
+                (col == 4) and (droop_m > 0.012) and (zy >= 45.0)
+            )
             z_bias = -0.004 if is_oblique_droop else -0.001
 
             p_pre = p_lip - 0.068 * rot[:, 2]
             p_pre[2] = max(float(p_lip[2]) + z_bias + dz_corr, th + 0.092)
-            q_R = _move_cartesian_guarded(
-                self.env,
-                self.ik,
+            q_R = self._move_cartesian_hold(
                 "R",
                 p_pre,
                 rot,
-                "tcp",
+                q_R,
+                q_L,
                 grip_app,
                 ph,
                 step_cb,
@@ -3368,23 +3625,20 @@ class WestFlashPullAligner:
                 pos_tol_m=0.007,
                 rot_tol_rad=0.14,
                 max_steps=42,
-                max_dq_rad=0.042,
-                allow_tank_contact=False,
                 safe_margin=sm,
                 stop_on_force_n=14.0,
-                hold_other_arm_q=q_L,
-                q_init=q_R,
+                hold_contact=False,
                 min_table_clr_m=0.015,
             )
 
             if attempt == 0:
-                for k in range(22):
+                for k in range(30):
                     self.env.command_arm("R", q_R, hold_contact=True)
                     self.env.command_arm("L", q_L)
                     self.env.command_gripper("R", 1.0)
                     self.env.command_gripper("L", 1.0)
                     step_cb(SkillPhase.APPROACH)
-                    if k >= 8 and float(self.env.read_gripper_open_frac()[1]) >= 0.96:
+                    if k >= 10 and float(self.env.read_gripper_open_frac()[1]) >= 0.96:
                         break
 
             verts = self.env.task.flex_vertices_world("pos_y").reshape(
@@ -3427,17 +3681,30 @@ class WestFlashPullAligner:
                 self._nv, self._nu, 3
             )
             p_lip, p_r5, p_r4 = verts[-1, col], verts[-2, col], verts[-3, col]
-            p_bite = 0.30 * p_r5 + 0.70 * p_r4 + float(bite_extra) * rot[:, 2]
-            if is_oblique_droop:
+            if is_shallow_plan:
+                p_bite = 0.25 * p_lip + 0.75 * p_r5 + float(bite_extra) * rot[:, 2]
                 p_bite[2] = max(
-                    float(0.40 * p_lip[2] + 0.60 * p_r5[2]) + z_bias + dz_corr,
+                    float(0.35 * p_lip[2] + 0.65 * p_r5[2]) + z_bias + dz_corr,
+                    th + 0.092,
+                )
+            elif col == 3:
+                p_bite = 0.42 * p_r5 + 0.58 * p_r4 + float(bite_extra) * rot[:, 2]
+                p_bite[2] = max(
+                    float(0.42 * p_r5[2] + 0.58 * p_r4[2]) + z_bias + dz_corr,
                     th + 0.092,
                 )
             else:
-                p_bite[2] = max(
-                    float(0.32 * p_r5[2] + 0.68 * p_r4[2]) + z_bias + dz_corr,
-                    th + 0.092,
-                )
+                p_bite = 0.30 * p_r5 + 0.70 * p_r4 + float(bite_extra) * rot[:, 2]
+                if is_oblique_droop:
+                    p_bite[2] = max(
+                        float(0.40 * p_lip[2] + 0.60 * p_r5[2]) + z_bias + dz_corr,
+                        th + 0.092,
+                    )
+                else:
+                    p_bite[2] = max(
+                        float(0.32 * p_r5[2] + 0.68 * p_r4[2]) + z_bias + dz_corr,
+                        th + 0.092,
+                    )
             q_R = self._move_cartesian_hold(
                 "R",
                 p_bite,
@@ -3451,7 +3718,7 @@ class WestFlashPullAligner:
                 pos_tol_m=0.007,
                 max_steps=38,
                 safe_margin=sm,
-                stop_on_force_n=18.0,
+                stop_on_force_n=14.0 if col == 3 else 18.0,
                 hold_contact=True,
                 min_table_clr_m=0.014,
             )
@@ -3531,6 +3798,7 @@ class WestFlashPullAligner:
         *,
         max_ticks: int = 340,
         rnw2_end_cap_s: float = 27.6,
+        fast_s2: bool = False,
     ) -> tuple[str, np.ndarray]:
         """Stage-2 R-arm CCW finish with adaptive pullout cap targeting strict Mode-M1 basin."""
         phi_s = math.atan2(
@@ -3569,12 +3837,13 @@ class WestFlashPullAligner:
                 abs(ex) <= 0.026
                 and -0.025 <= ey <= 0.032
                 and abs(eyaw_deg) <= 3.2
-                and yawp_deg >= 86.8
+                and yawp_deg >= 87.2
+                and tyd >= 86.2
             ):
                 return f"convM1m@{k}", q_R
             if (
                 abs(ex) <= 0.031
-                and 0.020 <= ey <= 0.0365
+                and 0.020 <= ey <= 0.0385
                 and yawp_deg >= self.cfg.s2_convm1s_min_yaw_deg
             ):
                 return f"convM1s@{k}", q_R
@@ -3605,22 +3874,42 @@ class WestFlashPullAligner:
 
             if tyd < 86.8:
                 rem_yaw = max(0.20, basin.center_yaw_rad - tyaw)
-                x_bias = 5.8 * (ex / rem_yaw)
-                y_bias = 0.8 * (ey / rem_yaw) if (txp <= 0.855 or ey < 0.0) else 0.0
-                a_max = math.radians(101.0) if ex > 0.025 else math.radians(96.0)
+                kx_bias = 9.0 if ex < -0.028 else 5.8
+                x_bias = kx_bias * (ex / rem_yaw)
+                # u_y = sin(ang_r + alpha) => d(u_y)/d(alpha) = cos(ang_r + alpha).
+                duy_da = math.cos(ang_r + math.radians(88.5))
+                y_bias = (
+                    float(np.clip(1.6 * duy_da * (ey / rem_yaw), -0.35, 0.25))
+                    if (txp <= 0.855 or ey < 0.0)
+                    else 0.0
+                )
+                a_max = (
+                    math.radians(114.0)
+                    if (ex > 0.035 and tyd >= 62.0)
+                    else (math.radians(101.0) if ex > 0.025 else math.radians(96.0))
+                )
+                a_min = (
+                    math.radians(74.0)
+                    if (ey > 0.015 and ex > -0.022)
+                    else math.radians(52.0)
+                )
                 alpha = float(
                     np.clip(
                         math.radians(88.5) + x_bias + y_bias,
-                        math.radians(52.0),
+                        a_min,
                         a_max,
                     )
                 )
                 u = math.cos(alpha) * e_rad + math.sin(alpha) * e_tan
             else:
-                if abs(ex) <= 0.028 and -0.026 <= ey <= 0.035 and abs(eyaw_deg) <= 3.8:
+                if abs(ex) <= 0.0315 and -0.034 <= ey <= 0.035 and abs(eyaw_deg) <= 3.8:
                     return f"convM1e@{k}", q_R
                 if ex < -0.012:
                     u = _normalize(0.72 * e_rad + 0.69 * e_tan)
+                elif ey < -0.034 and ex < 0.013:
+                    u = _normalize(0.86 * e_rad + 0.51 * e_tan)
+                elif ey < -0.034:
+                    u = _normalize(0.05 * e_rad + 0.999 * e_tan)
                 elif ey < -0.024:
                     u = _normalize(0.20 * e_rad + 0.980 * e_tan)
                 elif ex > 0.015 or ey > 0.015:
@@ -3637,7 +3926,9 @@ class WestFlashPullAligner:
             z_h = _normalize(np.array([float(rc[0, 2]), float(rc[1, 2])]))
             po_z = float(np.dot(u, -z_h))
             po_cap = float(np.clip(0.52 + 6.0 * (txp - 0.820), 0.46, 0.78))
-            if ey < -0.024 and tyd >= 76.0:
+            if ey < -0.034 and tyd >= 85.0:
+                po_cap = max(po_cap, 0.84)
+            elif ey < -0.024 and tyd >= 76.0:
                 po_cap = max(po_cap, 0.78)
             if po_z > po_cap:
                 u_perp = u - po_z * (-z_h)
@@ -3657,10 +3948,26 @@ class WestFlashPullAligner:
             ramp = min(1.0, (k + 1) / 8.0)
             errc = abs(ex) + 0.50 * abs(ey) + 0.42 * abs(eyaw)
             vmax_s2 = (
-                0.280 if float(self.env.data.time) >= 20.0 else self.cfg.s2_v_max_mps
+                0.355
+                if (fast_s2 and tyd < 78.0)
+                else (
+                    0.335
+                    if (fast_s2 and tyd < 82.0)
+                    else (
+                        0.295
+                        if (float(self.env.data.time) >= 22.0 and tyd < 78.0)
+                        else (
+                            0.280
+                            if float(self.env.data.time) >= 20.0
+                            else self.cfg.s2_v_max_mps
+                        )
+                    )
+                )
             )
             spd = float(np.clip(0.055 + 1.35 * errc, 0.055, vmax_s2)) * ramp
-            if tyd >= 84.5 and ey > 0.015:
+            if tyd >= 86.8 and ey < -0.034:
+                spd = min(spd, 0.088)
+            elif tyd >= 84.5 and ey > 0.015:
                 spd = min(spd, 0.068)
             elif tyd >= 83.0:
                 spd = min(spd, 0.115)
@@ -3705,7 +4012,13 @@ class WestFlashPullAligner:
                 lock_yaw=lock_r_yaw,
                 rot_gain=1.2,
                 rot_weight=0.14,
-                max_dq_rad=0.036,
+                max_dq_rad=0.044
+                if (fast_s2 and tyd < 80.0)
+                else (
+                    0.038
+                    if (float(self.env.data.time) >= 22.0 and tyd < 78.0)
+                    else 0.036
+                ),
                 min_self_clr=0.025,
                 safe_margin=0.018,
                 min_table_clr_m=0.014,
@@ -3713,7 +4026,7 @@ class WestFlashPullAligner:
                 min_cam_clr_m=0.016,
                 z_ceil=z_ref + 0.016,
             )
-            if sc < 0.020 and tyd >= 85.0:
+            if min(sc, self._self_clr(self.env.data, "R")) < 0.020 and tyd >= 85.0:
                 return f"sc2@{k}", q_R
 
             q_R = q_nxt
@@ -3760,7 +4073,9 @@ class WestFlashPullAligner:
                         return f"r_nw_ok@{k}", q_R
                     if abs(ex) <= 0.032 and abs(ey) <= 0.036 and yawp_deg <= 86.8:
                         return f"r_nw_yaw@{k}", q_R
-                    if yawp_deg <= 86.0:
+                    if yawp_deg <= 86.4:
+                        if rnw2_end_cap_s <= 0.0:
+                            return f"r_nw_yfloor@{k}", q_R
                         return self._run_stage2_r_nw_recharge(
                             col,
                             cu,
@@ -3775,7 +4090,7 @@ class WestFlashPullAligner:
                     if not jaw["straddled"] and jaw["total_force_n"] < 4.0 and k > 10:
                         return f"r_nw_slip@{k}", q_R
                     ux = float(
-                        np.clip(9.0 * (basin.center_x - 0.008 - txp), -1.12, 0.75)
+                        np.clip(9.5 * (basin.center_x - 0.008 - txp), -1.15, 0.75)
                     )
                     u = _normalize(np.array([ux, 1.0], dtype=np.float64))
                     _, rc = self.env.get_site_pose(self.env.tcp_site_id["R"])
@@ -3872,7 +4187,7 @@ class WestFlashPullAligner:
             ex, ey = basin.center_x - txp, cy - typ
             if abs(ex) <= 0.028 and abs(ey) <= 0.032 and 86.5 <= yawp_deg <= 93.4:
                 return f"r_nw2_ccw@{k}", q_R
-            if yawp_deg >= 91.8 or float(self.env.data.time) >= end_cap_s - 0.3:
+            if yawp_deg >= 92.2 or float(self.env.data.time) >= end_cap_s - 0.3:
                 break
             jaw = self.env.get_jaw_straddle("R", "pos_y")
             if not jaw["straddled"] and jaw["total_force_n"] < 4.0 and k > 8:
@@ -3880,7 +4195,7 @@ class WestFlashPullAligner:
             ang_r = tyaw + phi_s
             e_rad = np.array([math.cos(ang_r), math.sin(ang_r)], dtype=np.float64)
             e_tan = np.array([-math.sin(ang_r), math.cos(ang_r)], dtype=np.float64)
-            u = _normalize(float(np.clip(-2.5 * ex, -0.25, 0.55)) * e_rad + e_tan)
+            u = _normalize(float(np.clip(-4.5 * ex, -0.25, 0.60)) * e_rad + e_tan)
             fw = self._ext_force_world("R")
             fm = float(np.linalg.norm(fw))
             z_hold = self._update_compliant_z(z_hold, z_ref, float(fw[2]))
@@ -3930,12 +4245,12 @@ class WestFlashPullAligner:
                 return f"r_nw2_ok@{k}", q_R
             if abs(ex) <= 0.032 and abs(ey) <= 0.036 and yawp_deg <= 86.8:
                 return f"r_nw2_yaw@{k}", q_R
-            if yawp_deg <= 85.9 or float(self.env.data.time) >= end_cap_s:
+            if yawp_deg <= 86.0 or float(self.env.data.time) >= end_cap_s:
                 return f"r_nw2_end@{k}", q_R
             jaw = self.env.get_jaw_straddle("R", "pos_y")
             if not jaw["straddled"] and jaw["total_force_n"] < 4.0 and k > 8:
                 return f"r_nw2_slip2@{k}", q_R
-            ux = float(np.clip(10.0 * (basin.center_x - 0.006 - txp), -1.25, 0.85))
+            ux = float(np.clip(10.0 * (basin.center_x - 0.008 - txp), -1.25, 0.85))
             u = _normalize(np.array([ux, 1.0], dtype=np.float64))
             fw = self._ext_force_world("R")
             fm = float(np.linalg.norm(fw))
@@ -3984,26 +4299,42 @@ class WestFlashPullAligner:
         to_ready: bool = True,
     ) -> np.ndarray:
         """Elastic unload + full open + jaw centering + snag-free horizontal exit + vertical lift."""
-        if arm == "R" and not to_ready and float(self.env.data.time) >= 26.5:
+        jaw_r0 = self.env.get_jaw_straddle("R", "pos_y") if arm == "R" else None
+        r_slipped_free = (
+            jaw_r0 is not None
+            and not jaw_r0["straddled"]
+            and float(jaw_r0["total_force_n"]) < 2.0
+            and float(np.linalg.norm(self._ext_force_world("R"))) < 3.0
+        )
+        if (
+            arm == "R"
+            and not to_ready
+            and (float(self.env.data.time) >= 26.8 or r_slipped_free)
+        ):
             sid = self.env.tcp_site_id["R"]
             q_R = q_arm.copy()
-            for _ in range(5):
+            for _ in range(0 if r_slipped_free else 12):
                 self.env.command_arm("R", q_R, hold_contact=True)
                 self.env.command_arm("L", q_other)
                 self.env.command_gripper("R", 0.0)
                 self.env.command_gripper("L", 1.0)
                 step_cb(SkillPhase.RETREAT)
-                if float(np.linalg.norm(self._ext_force_world("R"))) < 3.5:
+                vx_u, vy_u, wz_u = self.env.get_tank_vel_se2()
+                if (
+                    float(np.linalg.norm(self._ext_force_world("R"))) < 3.5
+                    and math.hypot(vx_u, vy_u) < 0.015
+                    and abs(wz_u) < 0.04
+                ):
                     break
-            for k in range(20):
+            for k in range(36):
                 self.env.command_arm("R", q_R, hold_contact=True)
                 self.env.command_arm("L", q_other)
                 self.env.command_gripper("R", 1.0)
                 self.env.command_gripper("L", 1.0)
                 step_cb(SkillPhase.RETREAT)
                 if (
-                    k >= 9
-                    and float(self.env.read_gripper_open_frac()[1]) >= 0.94
+                    k >= (6 if r_slipped_free else 7)
+                    and float(self.env.read_gripper_open_frac()[1]) >= 0.96
                     and self.env.get_jaw_straddle("R", "pos_y")["total_force_n"] < 0.2
                 ):
                     break
@@ -4021,15 +4352,38 @@ class WestFlashPullAligner:
                 1.0,
                 SkillPhase.RETREAT,
                 step_cb,
-                max_speed_mps=0.38,
+                max_speed_mps=0.34,
                 pos_tol_m=0.020,
                 rot_tol_rad=0.55,
-                max_steps=14,
+                max_steps=20,
                 safe_margin=0.020,
                 stop_on_force_n=25.0,
                 hold_contact=True,
                 min_table_clr_m=0.015,
             )
+            if self._hand_flex_min_dist("R") < 0.045:
+                pc_e, rc_e = self.env.get_site_pose(sid)
+                p_out2 = pc_e - 0.070 * z_h
+                p_out2[0] = max(float(p_out2[0]), 0.14)
+                p_out2[2] = float(pc_e[2])
+                q_R = self._move_cartesian_hold(
+                    "R",
+                    p_out2,
+                    rc_e,
+                    q_R,
+                    q_other,
+                    1.0,
+                    SkillPhase.RETREAT,
+                    step_cb,
+                    max_speed_mps=0.32,
+                    pos_tol_m=0.018,
+                    rot_tol_rad=0.55,
+                    max_steps=16,
+                    safe_margin=0.020,
+                    stop_on_force_n=22.0,
+                    hold_contact=True,
+                    min_table_clr_m=0.015,
+                )
             pc2, rc2 = self.env.get_site_pose(sid)
             p_up = np.array(
                 [
@@ -4048,7 +4402,7 @@ class WestFlashPullAligner:
                 1.0,
                 SkillPhase.RETREAT,
                 step_cb,
-                max_speed_mps=0.46,
+                max_speed_mps=0.50,
                 pos_tol_m=0.036,
                 rot_tol_rad=0.65,
                 max_steps=14,
@@ -4620,14 +4974,14 @@ class WestFlashPullAligner:
             self._nv, self._nu, 3
         )
         tyd_i = math.degrees(tyaw_i)
-        lip4_x = float(verts_i[-1, 4, 0])
-        lip4_y_rel = float(verts_i[-1, 4, 1]) - base_y
+        lip5_y_rel = float(verts_i[-1, 5, 1]) - base_y
         ty_i_rel = ty_i - float(basin.center_y)
         gentle_s0 = (
             (ty_i_rel < -0.43 and tx_i > 0.95)
+            or (ty_i_rel < -0.44 and tyd_i < 5.0)
             or (tyd_i >= 22.0 and ty_i_rel < -0.40)
             or (tyd_i >= 27.0)
-            or (tyd_i <= -10.8)
+            or (tyd_i <= -10.5)
         )
 
         q_L = self.env.get_arm_qpos("L").copy()
@@ -4649,33 +5003,46 @@ class WestFlashPullAligner:
                 max_retries=2,
                 deep_debounce=False,
             )
-        elif (tyd_i >= 8.0 and not (lip4_y_rel >= 0.268 and 0.54 <= lip4_x < 0.65)) or (
-            lip4_y_rel >= 0.365 and lip4_x < 0.75
-        ):
+        elif tyd_i >= 8.0:
             ok0, col0, _, cu0, q_L = self._acquire_l_live_lipz(
                 self.cfg.s1_high_yaw_cols,
                 q_L,
                 q_R,
                 step_cb,
-                max_retries=1,
+                max_retries=2,
                 deep_debounce=True,
             )
         elif tyd_i <= -12.0 and ty_i_rel < -0.40:
             ok0, col0, _, cu0, q_L = self._acquire_l_shallow_neg(
-                self.cfg.s1_cols, q_L, q_R, step_cb, max_retries=2, far_south=True
+                self.cfg.s1_high_yaw_cols,
+                q_L,
+                q_R,
+                step_cb,
+                max_retries=2,
+                far_south=True,
             )
-        elif tyd_i <= -10.8:
+        elif tyd_i <= -10.5:
             ok0, col0, _, cu0, q_L = self._acquire_l_shallow_neg(
-                self.cfg.s1_cols, q_L, q_R, step_cb, max_retries=2, far_south=False
+                self.cfg.s1_high_yaw_cols,
+                q_L,
+                q_R,
+                step_cb,
+                max_retries=2,
+                far_south=False,
             )
         else:
-            init_cols = (
-                self.cfg.s1_high_yaw_cols
-                if (lip4_y_rel >= 0.268 and lip4_x < 0.65 and tyd_i >= -2.0)
-                else self.cfg.s1_cols
+            # Prefer col 5 (161 mm flap keeps L wrist camera clear of col 5/6 during Stage-1 CCW arc),
+            # except when col 5's lip sits > 40.5 cm north of base_y (where p_pre hits the +Y reach shell).
+            low_yaw_cols = (
+                self.cfg.s1_cols if lip5_y_rel > 0.405 else self.cfg.s1_high_yaw_cols
             )
-            ok0, col0, _, cu0, q_L = self._acquire_l_stage0_clamp(
-                init_cols, q_L, q_R, step_cb, max_retries=2
+            ok0, col0, _, cu0, q_L = self._acquire_l_live_lipz(
+                low_yaw_cols,
+                q_L,
+                q_R,
+                step_cb,
+                max_retries=2,
+                deep_debounce=False,
             )
 
         acq_oL = float(self.env.read_gripper_open_frac()[0]) if ok0 else 0.0
@@ -4683,7 +5050,8 @@ class WestFlashPullAligner:
         if ok0:
             strokes_used += 1
             _, ty_a, tyaw_a, _ = self.env.get_tank_pose_se2()
-            if ty_a < s0_ty_goal - 0.02 and math.degrees(tyaw_a) < 38.0:
+            s0_ty_goal_eff = cy + 0.088 if col0 == 3 else s0_ty_goal
+            if ty_a < s0_ty_goal_eff - 0.02 and math.degrees(tyaw_a) < 38.0:
                 stn, q_L = self._run_north_lift_l(
                     col0,
                     q_L,
@@ -4691,7 +5059,7 @@ class WestFlashPullAligner:
                     base_y,
                     basin,
                     step_cb,
-                    ty_goal=s0_ty_goal,
+                    ty_goal=s0_ty_goal_eff,
                     time_budget_s=self.cfg.s0_time_budget_s,
                     max_ticks=250,
                     gentle=gentle_s0,
@@ -4711,44 +5079,23 @@ class WestFlashPullAligner:
                         q_L, q_R, col0, base_y, step_cb, post_s1=False
                     )
                     regrasps += 1
-                    _, _, tyaw_r, _ = self.env.get_tank_pose_se2()
-                    if math.degrees(tyaw_r) >= 18.0:
-                        ok0, col0, _, cu0, q_L = self._acquire_l_live_lipz(
-                            self.cfg.s1_high_yaw_cols,
-                            q_L,
-                            q_R,
-                            step_cb,
-                            max_retries=1,
-                            deep_debounce=False,
-                        )
-                    elif col0 == 4 and tyn_rel > -0.13:
-                        ok0, col0, _, cu0, q_L = self._acquire_l_stage0_clamp(
-                            self.cfg.s1_high_yaw_cols, q_L, q_R, step_cb, max_retries=1
-                        )
-                    elif col0 == 5:
-                        ok0, col0, _, cu0, q_L = self._acquire_l_live_lipz(
-                            self.cfg.s1_high_yaw_cols,
-                            q_L,
-                            q_R,
-                            step_cb,
-                            max_retries=1,
-                            deep_debounce=True,
-                        )
-                        if not ok0:
-                            ok0, col0, _, cu0, q_L = self._acquire_l_stage0_clamp(
-                                self.cfg.s1_cols, q_L, q_R, step_cb, max_retries=1
-                            )
-                    else:
-                        ok0, col0, _, cu0, q_L = self._acquire_l_stage0_clamp(
-                            self.cfg.s1_cols, q_L, q_R, step_cb, max_retries=1
-                        )
+                    ok0, col0, _, cu0, q_L = self._acquire_l_live_lipz(
+                        self.cfg.s1_high_yaw_cols,
+                        q_L,
+                        q_R,
+                        step_cb,
+                        max_retries=1,
+                        deep_debounce=False,
+                    )
                     if ok0:
                         strokes_used += 1
                         _, tyn2, tyawn2, _ = self.env.get_tank_pose_se2()
                         if tyn2 < cy + 0.045 and math.degrees(tyawn2) < 38.0:
                             used_n_relay = True
                             s0r_gentle = not (tyn_rel < -0.18 and col0 == 4)
-                            s0r_tb = 16.5 if not s0r_gentle else 16.2
+                            s0r_tb = min(
+                                max(16.5, float(self.env.data.time) + 3.5), 18.5
+                            )
                             stn2, q_L = self._run_north_lift_l(
                                 col0,
                                 q_L,
@@ -4778,12 +5125,7 @@ class WestFlashPullAligner:
                     if used_n_relay
                     else self.cfg.s1_time_budget_s
                 )
-                tx_pre_s1 = float(self.env.get_tank_pose_se2()[0])
-                s1_ho_y_eff = cy + (
-                    0.088
-                    if (col0 == 5 and tx_pre_s1 >= 0.795)
-                    else self.cfg.s1_handoff_y_offset_m
-                )
+                s1_ho_y_eff = cy + self.cfg.s1_handoff_y_offset_m
                 st1, q_L = self._run_stage1_l_arc(
                     col0,
                     q_L,
@@ -4812,51 +5154,115 @@ class WestFlashPullAligner:
                     tuck_far_north=acq_oL < 0.25,
                 )
 
-                txc, tyc, tyawc, _ = self.env.get_tank_pose_se2()
-                tyc_rel = tyc - cy
-                p_r_chk = self._plan_r_stage2(min_clr_m=0.015)
-                if (
-                    (st1.startswith("slip") or p_r_chk is None)
-                    and acq_oL >= 0.25
-                    and txc >= 0.55
-                    and tyc_rel >= 0.08
-                    and not basin.contains(txc, tyc, tyawc)
-                    and math.degrees(tyawc) < 44.0
-                    and float(self.env.data.time) < 19.5
-                ):
-                    regrasps += 1
-                    ok1, col1, _, cu1, q_L = self._acquire_l_west_relay(
-                        q_L, q_R, step_cb, cols=self.cfg.s1_cols
-                    )
-                    if ok1:
-                        strokes_used += 1
-                        st1b, q_L = self._run_stage1_l_arc(
-                            col1,
-                            q_L,
-                            q_R,
-                            base_y,
-                            basin,
-                            step_cb,
-                            cu=max(cu1, 22.0),
-                            handoff_yaw_deg=self.cfg.s1_handoff_yaw_deg,
-                            handoff_x_target=0.770,
-                            handoff_y_target=cy + 0.115,
-                            time_budget_s=22.0,
-                            max_ticks=320,
-                            early_cu_ramp=True,
-                        )
-                        tx1b, ty1b, tyaw1b, _ = self.env.get_tank_pose_se2()
-                        stage_history.append(
-                            StageRecord(
-                                "s1_l_relay",
-                                col1,
-                                st1b,
-                                (tx1b, ty1b, math.degrees(tyaw1b)),
+                used_s1_relay = False
+                for _relay_idx in range(1):
+                    txc, tyc, tyawc, _ = self.env.get_tank_pose_se2()
+                    tyc_rel = tyc - cy
+                    tyawc_deg = math.degrees(tyawc)
+                    p_r_chk = self._plan_r_stage2(min_clr_m=0.015)
+                    if _relay_idx == 0:
+                        want_relay = (
+                            st1.startswith("slip")
+                            or p_r_chk is None
+                            or (
+                                not used_n_relay
+                                and float(self.env.data.time) < 18.6
+                                and (
+                                    bool(p_r_chk.get("shallow", False))
+                                    or tyawc_deg < 48.0
+                                    or (
+                                        tyawc_deg < 48.5
+                                        and (
+                                            float(p_r_chk["zy"]) >= 58.0
+                                            or float(p_r_chk["cu"]) >= 40.0
+                                        )
+                                    )
+                                )
                             )
                         )
-                        q_L = self._safe_unload_and_clear_l(
-                            q_L, q_R, col1, base_y, step_cb, post_s1=True
+                    else:
+                        want_relay = (
+                            (
+                                p_r_chk is None
+                                or bool(p_r_chk.get("shallow", False))
+                                or (
+                                    tyawc_deg < 50.0
+                                    and float(self.env.data.time) < 18.2
+                                )
+                            )
+                            and tyawc_deg
+                            < (
+                                56.0
+                                if (
+                                    p_r_chk is None
+                                    or bool(p_r_chk.get("shallow", False))
+                                )
+                                else 50.5
+                            )
+                            and float(self.env.data.time) < 19.2
                         )
+                    if not (
+                        want_relay
+                        and txc >= 0.55
+                        and tyc_rel >= -0.025
+                        and not basin.contains(txc, tyc, tyawc)
+                        and tyawc_deg < (56.0 if st1.startswith("slip") else 54.0)
+                        and float(self.env.data.time)
+                        < (20.5 if p_r_chk is None else 19.5)
+                    ):
+                        break
+                    regrasps += 1
+                    if tyawc_deg < 5.0:
+                        ok1, col1, _, cu1, q_L = self._acquire_l_live_lipz(
+                            self.cfg.s1_high_yaw_cols,
+                            q_L,
+                            q_R,
+                            step_cb,
+                            max_retries=1,
+                            deep_debounce=False,
+                        )
+                    else:
+                        relay_cols = (
+                            self.cfg.s1_cols
+                            if tyawc_deg < 25.0
+                            else self.cfg.s1_high_yaw_cols
+                        )
+                        ok1, col1, _, cu1, q_L = self._acquire_l_west_relay(
+                            q_L, q_R, step_cb, cols=relay_cols
+                        )
+                    if not ok1:
+                        break
+                    used_s1_relay = True
+                    strokes_used += 1
+                    st1b, q_L = self._run_stage1_l_arc(
+                        col1,
+                        q_L,
+                        q_R,
+                        base_y,
+                        basin,
+                        step_cb,
+                        cu=max(cu1, 22.0),
+                        handoff_yaw_deg=self.cfg.s1_handoff_yaw_deg,
+                        handoff_x_target=0.785,
+                        handoff_y_target=cy + 0.105,
+                        time_budget_s=min(
+                            max(20.8, float(self.env.data.time) + 2.0), 22.2
+                        ),
+                        max_ticks=320,
+                        early_cu_ramp=True,
+                    )
+                    tx1b, ty1b, tyaw1b, _ = self.env.get_tank_pose_se2()
+                    stage_history.append(
+                        StageRecord(
+                            "s1_l_relay",
+                            col1,
+                            st1b,
+                            (tx1b, ty1b, math.degrees(tyaw1b)),
+                        )
+                    )
+                    q_L = self._safe_unload_and_clear_l(
+                        q_L, q_R, col1, base_y, step_cb, post_s1=True
+                    )
 
                 txc, tyc, tyawc, _ = self.env.get_tank_pose_se2()
                 if (
@@ -4873,7 +5279,9 @@ class WestFlashPullAligner:
                         if col2 == 3:
                             self.cfg.s2_nw_recovery_time_cap_s = 0.0
                         if used_n_relay:
-                            self.cfg.s2_time_budget_s = 27.65
+                            self.cfg.s2_time_budget_s = 28.20
+                        elif used_s1_relay and float(self.env.data.time) >= 23.0:
+                            self.cfg.s2_time_budget_s = 28.30
                         try:
                             st2, q_R = self._run_stage2_r_finish(
                                 col2,
@@ -4884,7 +5292,11 @@ class WestFlashPullAligner:
                                 basin,
                                 step_cb,
                                 max_ticks=340,
-                                rnw2_end_cap_s=28.1,
+                                rnw2_end_cap_s=0.0,
+                                fast_s2=used_n_relay
+                                or (
+                                    used_s1_relay and float(self.env.data.time) >= 23.0
+                                ),
                             )
                         finally:
                             self.cfg.s2_nw_recovery_time_cap_s = orig_nw_cap
@@ -4905,10 +5317,11 @@ class WestFlashPullAligner:
                             to_ready=False,
                         )
                         txc2, tyc2, tyawc2, _ = self.env.get_tank_pose_se2()
+                        retry_t_lim = 26.5 if math.degrees(tyawc2) >= 70.0 else 25.8
                         if (
                             st2.startswith("slip2")
                             and not basin.contains(txc2, tyc2, tyawc2)
-                            and float(self.env.data.time) < 25.8
+                            and float(self.env.data.time) < retry_t_lim
                         ):
                             regrasps += 1
                             ok2b, col2b, zy2b, cu2b, q_R = self._acquire_r_stage2_clamp(
@@ -4916,16 +5329,27 @@ class WestFlashPullAligner:
                             )
                             if ok2b:
                                 strokes_used += 1
-                                st2b, q_R = self._run_stage2_r_finish(
-                                    col2b,
-                                    zy2b,
-                                    cu2b,
-                                    q_L,
-                                    q_R,
-                                    basin,
-                                    step_cb,
-                                    max_ticks=220,
-                                )
+                                orig_nw_cap2 = self.cfg.s2_nw_recovery_time_cap_s
+                                orig_s2_tb2 = self.cfg.s2_time_budget_s
+                                if col2b == 3 or math.degrees(tyawc2) >= 70.0:
+                                    self.cfg.s2_nw_recovery_time_cap_s = 0.0
+                                if math.degrees(tyawc2) >= 70.0:
+                                    self.cfg.s2_time_budget_s = 28.45
+                                try:
+                                    st2b, q_R = self._run_stage2_r_finish(
+                                        col2b,
+                                        zy2b,
+                                        cu2b,
+                                        q_L,
+                                        q_R,
+                                        basin,
+                                        step_cb,
+                                        max_ticks=220,
+                                        rnw2_end_cap_s=0.0,
+                                    )
+                                finally:
+                                    self.cfg.s2_nw_recovery_time_cap_s = orig_nw_cap2
+                                    self.cfg.s2_time_budget_s = orig_s2_tb2
                                 tx2b, ty2b, tyaw2b, _ = self.env.get_tank_pose_se2()
                                 stage_history.append(
                                     StageRecord(
@@ -4953,9 +5377,9 @@ class WestFlashPullAligner:
             pL, _ = self.env.get_site_pose(self.env.tcp_site_id["L"])
             pR, _ = self.env.get_site_pose(self.env.tcp_site_id["R"])
             if (
-                float(pL[2]) >= self._th + 0.34
-                and float(pR[2]) >= self._th + 0.34
-                and float(self.env.data.time) >= 28.0
+                float(pL[2]) >= self._th + 0.24
+                and float(pR[2]) >= self._th + 0.24
+                and float(self.env.data.time) >= 27.2
             ):
                 for _ in range(2):
                     self.env.command_arm("L", q_L)
@@ -4977,6 +5401,7 @@ class WestFlashPullAligner:
             "in_basin": m1_in_basin,
             "m1_in_basin": m1_in_basin,
             "m2_in_basin": m2_in_basin,
+            "unreachable_initial_clamp": bool(not ok0 and strokes_used == 0),
             "err_xy_init_m": round(err_xy_init, 5),
             "err_xy_final_m": round(err_xy_final, 5),
             "err_yaw_init_deg": round(err_yaw_init_deg, 3),
@@ -5043,6 +5468,9 @@ class WestFlashPullAligner:
             metrics["funnel_in_basin"] = bool(info["in_basin"])
             metrics["m1_in_basin"] = bool(info["m1_in_basin"])
             metrics["m2_in_basin"] = bool(info["m2_in_basin"])
+            metrics["unreachable_initial_clamp"] = bool(
+                info.get("unreachable_initial_clamp", False)
+            )
             metrics["align_improvement_m"] = float(info["improvement_m"])
             metrics["err_xy_init_m"] = float(info["err_xy_init_m"])
             metrics["err_xy_final_m"] = float(info["err_xy_final_m"])
@@ -5065,7 +5493,9 @@ class WestFlashPullAligner:
             ok = bool(info["in_basin"] and no_broken and safety_ok)
 
             failure_reason = ""
-            if not info["in_basin"]:
+            if bool(info.get("unreachable_initial_clamp", False)):
+                failure_reason = "unreachable_initial_clamp"
+            elif not info["in_basin"]:
                 failure_reason = (
                     f"flash_pull_out_of_basin(x_err={info['err_x_final_m'] * 1000:+.1f}mm,"
                     f"y_err={info['err_y_final_m'] * 1000:+.1f}mm,"

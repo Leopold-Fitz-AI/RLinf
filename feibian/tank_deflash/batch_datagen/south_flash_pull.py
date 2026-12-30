@@ -1611,6 +1611,8 @@ class SouthFlashPullAligner:
                 max_step_rad=0.052,
                 settle_ticks=1,
             )
+            # Disable delayed MIT velocity feedforward on low-clearance L outward-C2b
+            # descent so braking overshoot never drives L_jaw1 into the table.
             q_L, q_R = self._smooth_joint_move(
                 arm,
                 plan.q_pre,
@@ -1621,7 +1623,7 @@ class SouthFlashPullAligner:
                 ph,
                 step_cb,
                 max_step_rad=0.024,
-                hold_arm=False,
+                hold_arm=(arm == "L" and plan.cam_up_deg > 0.0),
                 settle_ticks=6,
             )
 
