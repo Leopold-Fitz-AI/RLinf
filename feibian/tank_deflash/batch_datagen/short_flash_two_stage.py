@@ -380,6 +380,7 @@ class TwoStageShortFlashPeeler:
         self._head_pairs: dict[str, list[tuple[int, int]]] = {}
         self._self_fromto = np.zeros(6, dtype=np.float64)
         self._last_s2_used_fallback = False
+        self._last_s2_used_corner_fb = False
         self._neg_y_absent = False
         self._build_self_collision_pairs()
 
@@ -510,6 +511,79 @@ class TwoStageShortFlashPeeler:
         ):
             return self._base_frame_override
         return self.env.get_base_frame()
+
+    def _release_brace_safe(
+        self,
+        step_cb: Callable[[SkillPhase], None],
+        *,
+        hold_other_arm_q: np.ndarray | None = None,
+    ) -> None:
+        """Release active brace while guarding against elbow-to-head grazing on close tanks."""
+        if not self.brace.active:
+            return
+        arm_b = self.brace.arm
+        q_cur_b = self.env.get_arm_qpos(arm_b).copy()
+        p_site, _ = self.env.get_site_pose(self.brace._active_site_id())
+        lift_m = (
+            0.065 if self.brace.press_mode in ("bevel_closed", "bevel_open") else 0.12
+        )
+        ik_up = self.ik.solve_arm_ik(
+            arm_b,
+            p_site + lift_m * self.brace.normal,
+            self.brace.rot_target,
+            site_kind=self.brace.site_kind,
+            q_init=q_cur_b,
+            max_iters=20,
+            check_clearance=True,
+            allow_tank_contact=True,
+            safe_margin=0.024,
+        )
+        d_sc = self.ik._scratch
+        qadr = self.ik.arm_qpos_idx[arm_b]
+        min_d_torso = float("inf")
+        for alpha in (0.25, 0.50, 0.75, 1.0):
+            d_sc.qpos[:] = self.env.data.qpos
+            d_sc.qpos[qadr] = (1.0 - alpha) * q_cur_b + alpha * ik_up.q
+            mujoco.mj_kinematics(self.env.model, d_sc)
+            _, det_b, *_ = self.ik.clearance_breakdown(
+                d_sc, arm_b, allow_tank_contact=True
+            )
+            min_d_torso = min(min_d_torso, float(det_b["d_torso"]))
+        if min_d_torso >= 0.018:
+            self.brace.release(step_cb, hold_other_arm_q=hold_other_arm_q)
+            return
+        _, _, u_left, _ = self._get_base_frame()
+        side_out = -u_left if arm_b == "R" else u_left
+        open_b = float(self.env.read_gripper_open_frac()[0 if arm_b == "L" else 1])
+        p_out = p_site + 0.055 * self.brace.normal + 0.08 * side_out
+        _move_cartesian_guarded(
+            self.env,
+            self.ik,
+            arm_b,
+            p_out,
+            None,
+            self.brace.site_kind,
+            open_b,
+            SkillPhase.RETREAT,
+            step_cb,
+            max_speed_mps=0.22,
+            pos_tol_m=0.018,
+            rot_tol_rad=0.35,
+            max_steps=18,
+            allow_tank_contact=True,
+            safe_margin=0.028,
+            hold_other_arm_q=hold_other_arm_q,
+            q_init=q_cur_b,
+        )
+        self.brace.active = False
+        self.brace._contact_q = None
+        self.brace._wrist_lock_q = None
+        self.brace._anchor_local_3 = None
+        self.brace._tank_xy0 = None
+        self.brace._snap_shed_rem = 0
+        self.brace._snap_shed_cur_n = 0.0
+        if hasattr(self.env, "set_active_front_press"):
+            self.env.set_active_front_press(None)
 
     def _max_pos_y_flap_z(self) -> float:
         """Return live maximum world Z height of ``pos_y`` deformable flash vertices."""
@@ -694,21 +768,21 @@ class TwoStageShortFlashPeeler:
                 self.env.command_arm(self.brace.arm, q_rel, hold_contact=True)
                 self.env.command_gripper(self.brace.arm, self.brace.grip_open_frac)
                 return tfn_brace_live
-            if tfn_brace_live < 2.5 and (
-                (self.brace.arm == "R" and peel_arm == "L" and active_welds <= 2)
-                or (
-                    f_brace_live_mag >= 3.0
-                    and float(
-                        self.env.get_jaw_straddle(self.brace.arm, "pos_y")[
-                            "total_force_n"
-                        ]
-                    )
-                    >= 1.5
+            if (
+                tfn_brace_live < 2.5
+                and (
+                    (self.brace.arm == "R" and peel_arm == "L" and active_welds <= 3)
+                    or f_brace_live_mag >= 3.0
                 )
+            ) or (
+                tfn_brace_live < 0.5
+                and self.brace.arm == "R"
+                and peel_arm is None
+                and active_welds <= 3
             ):
-                # Hold gently in place on a final-seam air gap (active_welds <= 2) or
-                # feather-touch at 5 N when flash brushing masks hold_step()'s in_air_gap
-                # check, preventing downward air-gap acceleration and > 52 N recontact slams.
+                # Hold in place on final 1-2 seam air gaps, or feather-touch gently
+                # with hold_contact=True (no vel_ff) on 3-seam / regrasp / flash-masked
+                # air gaps so recontact resumes bracing without > 52 N slams.
                 q_b_live = self.env.get_arm_qpos(self.brace.arm).copy()
                 if self.brace.arm == "R" and peel_arm == "L" and active_welds <= 2:
                     q_ft = q_b_live
@@ -1312,6 +1386,7 @@ class TwoStageShortFlashPeeler:
         step_cb: Callable[[SkillPhase], None],
         *,
         already_lifted: bool = False,
+        inset_m: float = 0.0,
     ) -> None:
         """Gently hop-and-recenter Stage-2 R bevel onto a live hard boss during regrasp.
 
@@ -1320,7 +1395,7 @@ class TwoStageShortFlashPeeler:
         """
         if not (self.brace.active and self.brace.arm == "R"):
             return
-        if (not already_lifted) and (not self._r_brace_in_soft_zone()):
+        if (not already_lifted) and (not self._r_brace_in_soft_zone(inset_m=inset_m)):
             return
         p_r_tcp, r_r_tcp = self.env.get_site_pose(self.env.tcp_site_id["R"])
         R_tk = self.env.task.tank_rotmat().copy()
@@ -2347,7 +2422,7 @@ class TwoStageShortFlashPeeler:
                     + 2.0 * max(0.0, min(z_above_tbl - 0.075, 0.08))
                 )
             else:
-                s -= 2.00
+                s += -2.00 + 2.40 * max(0.0, (z_above_tbl - 0.025) / 0.030)
             if left_tip - c >= 7:
                 s -= 2.50
             if 0.085 <= flap_w <= 0.25:
@@ -2357,10 +2432,10 @@ class TwoStageShortFlashPeeler:
             else:
                 # Avoid ultra-narrow terminal col 20 (44 mm) unless nothing wider is lifted.
                 s -= 1.20
-            if span <= 0.24:
+            if span <= 0.18:
                 s += 0.50
             elif span <= 0.30:
-                s += 0.15
+                s += 0.50 - 0.35 * ((span - 0.18) / 0.12)
             else:
                 s -= 1.5 * (span - 0.30)
             scored.append((s, c))
@@ -2395,6 +2470,7 @@ class TwoStageShortFlashPeeler:
         th = float(self.env.station_spec.table_height_m)
         min_pre_z = th + 0.108
         dz_corr = 0.0
+        prev_attempt_col: int | None = None
         extra_bite = 0.026 if is_mit else 0.022
         pre_standoff = 0.086
 
@@ -2428,20 +2504,22 @@ class TwoStageShortFlashPeeler:
             q_wait_l = q_arm.copy()
             verts_prev = task.flex_vertices_world(flash_side).reshape(nv, nu, 3)[nv - 1]
             still_checks = 0
-            for k_w in range(75):
+            for k_w in range(110):
                 self.env.command_arm(arm, q_wait_l)
                 self.env.command_gripper(arm, 1.0)
                 self._hold_brace_live()
                 step_cb(SkillPhase.REGRASP)
                 if (k_w + 1) % 5 == 0:
-                    verts_now = task.flex_vertices_world(flash_side).reshape(nv, nu, 3)[
-                        nv - 1
-                    ]
+                    verts_all_w = task.flex_vertices_world(flash_side).reshape(
+                        nv, nu, 3
+                    )
+                    verts_now = verts_all_w[nv - 1]
                     max_disp = float(
                         np.max(np.linalg.norm(verts_now - verts_prev, axis=1))
                     )
                     verts_prev = verts_now
-                    if max_disp < 0.004:
+                    disp_thr = 0.0012
+                    if max_disp < disp_thr:
                         still_checks += 1
                         if still_checks >= 2:
                             break
@@ -2463,14 +2541,21 @@ class TwoStageShortFlashPeeler:
             is_90cm = self.env.station_spec.kind == StationKind.FRONT_90CM
             if is_90cm:
                 col0_h = float(verts[nv - 1, ranked_cols[0], 2]) - th
-                sticky_limit = (
-                    2 if (col0_h >= 0.060 and ranked_cols[0] in active) else 1
-                )
+                if (not first_approach) and ranked_cols[0] <= 15:
+                    sticky_limit = (
+                        1 if (col0_h >= 0.060 and ranked_cols[0] in active) else 0
+                    )
+                else:
+                    sticky_limit = (
+                        2 if (col0_h >= 0.060 and ranked_cols[0] in active) else 1
+                    )
                 primary_col = (
                     ranked_cols[0]
                     if attempt <= sticky_limit
                     else ranked_cols[min(attempt - sticky_limit, len(ranked_cols) - 1)]
                 )
+                if prev_attempt_col is not None and primary_col != prev_attempt_col:
+                    dz_corr = 0.0
                 col_try_order = [primary_col] + [
                     c for c in ranked_cols if c != primary_col
                 ][:3]
@@ -2519,6 +2604,36 @@ class TwoStageShortFlashPeeler:
                     (tyaw_l - math.pi / 2.0 + math.pi) % (2.0 * math.pi) - math.pi
                 )
                 toe_nom = float(np.clip(40.0 - 0.85 * dyaw_deg, 26.0, 46.0))
+                c2_flat_angles = (
+                    (toe_nom, 6.0, 36.0),
+                    (toe_nom - 4.0, 6.0, 36.0),
+                    (toe_nom + 4.0, 6.0, 36.0),
+                    (toe_nom, 8.0, 36.0),
+                    (toe_nom - 6.0, 12.0, 30.0),
+                    (toe_nom, 10.0, 32.0),
+                    (toe_nom + 4.0, 12.0, 42.0),
+                )
+                base_roll_cands = (
+                    (50.0, 6.0, 48.0),
+                    (48.0, 6.0, 45.0),
+                    (46.0, 6.0, 45.0),
+                    (46.0, 8.0, 45.0),
+                    (44.0, 6.0, 42.0),
+                    (44.0, 8.0, 42.0),
+                    (42.0, 6.0, 42.0),
+                    (42.0, 8.0, 40.0),
+                    (40.0, 8.0, 40.0),
+                    (50.0, 10.0, 48.0),
+                    (46.0, 10.0, 26.0),
+                    (46.0, 10.0, 18.0),
+                    (43.0, 10.0, 18.0),
+                    (43.0, 12.0, 18.0),
+                    (46.0, 14.0, 18.0),
+                    (43.0, 14.0, 18.0),
+                    (43.0, 14.0, 26.0),
+                    (40.0, 12.0, 18.0),
+                    (40.0, 14.0, 26.0),
+                )
                 c2_angles = (
                     (toe_nom, 15.0, 32.0),
                     (toe_nom - 4.0, 15.0, 30.0),
@@ -2535,8 +2650,27 @@ class TwoStageShortFlashPeeler:
                     (base_angle_cands, 0.40, 0.60, False),
                     (c2_angles, 0.52, 0.48, True),
                 )
+                corner_retry_tiers: tuple[
+                    tuple[tuple[tuple[float, float, float], ...], float, float, bool],
+                    ...,
+                ] = (
+                    (base_angle_cands, 0.40, 0.60, False),
+                    (base_roll_cands, 0.40, 0.60, False),
+                    (c2_angles, 0.52, 0.48, True),
+                )
+                interior_search_tiers: tuple[
+                    tuple[tuple[tuple[float, float, float], ...], float, float, bool],
+                    ...,
+                ] = (
+                    (base_angle_cands, 0.40, 0.60, False),
+                    (c2_flat_angles, 0.52, 0.48, True),
+                    (c2_angles, 0.52, 0.48, True),
+                )
             else:
+                dyaw_deg = 0.0
                 search_tiers = ((base_angle_cands, 0.40, 0.60, False),)
+                corner_retry_tiers = search_tiers
+                interior_search_tiers = search_tiers
             # Keep primary deep bite on high-flared lips (95 cm); step down smoothly
             # only when a table-edge-draped lip hugs the curved hull (90 cm).
             # On close FRONT_90CM poses (< 0.832 m), allow +5 mm deeper initial seat
@@ -2561,6 +2695,7 @@ class TwoStageShortFlashPeeler:
                     float,
                     float,
                     float,
+                    bool,
                     bool,
                 ]
                 | None
@@ -2603,51 +2738,62 @@ class TwoStageShortFlashPeeler:
                     u_sh_raw = p_seam_c - p_lip_c
                 u_sh = _normalize(u_sh_raw, u_fwd)
                 fwd_lip_c = float(np.dot(p_lip_c - base_pos, u_fwd))
+                use_corner_roll = (
+                    is_90cm
+                    and (20 in active)
+                    and col_c >= 18
+                    and (
+                        ((not first_approach) and float(tx_l) < 0.895)
+                        or float(tx_l) < 0.875
+                        or dyaw_deg < -1.2
+                    )
+                )
                 use_draped_coax = (
                     is_90cm
                     and (not first_approach or max(active) <= 15)
                     and col_c <= 15
                     and float(u_sh[2]) >= 0.14
                 )
-                use_upward_coax = use_draped_coax and (attempt >= 2 or col_c <= 9)
-                use_curtain_straddle = (
+                use_curtain_straddle = use_draped_coax and (
+                    attempt >= 3
+                    or (len(active) == 1 and lip_h_c < 0.045 and attempt >= 2)
+                )
+                use_upward_coax = (
                     use_draped_coax
-                    and (attempt == 1 or attempt >= 3)
-                    and (float(p_r5_c[2] - p_lip_c[2]) >= 0.048 or attempt >= 3)
+                    and (not use_curtain_straddle)
+                    and (lip_h_c < 0.065 or attempt in (1, 2) or col_c <= 9)
                 )
                 sh_right_pre = float(np.dot(u_sh, -u_left))
                 eff_pre_standoff_c = (
                     (
                         0.055
                         if (sh_right_pre < 0.0 and fwd_lip_c < 0.44)
-                        else (
-                            0.062
-                            if (use_upward_coax or use_curtain_straddle)
-                            else 0.068
-                        )
+                        else (0.062 if use_curtain_straddle else 0.068)
                     )
                     if use_draped_coax
                     else (0.056 if (is_90cm and fwd_lip_c < 0.48) else pre_standoff)
                 )
                 if use_draped_coax:
-                    col_min_tcp_z = th + (0.078 if col_c <= 9 else 0.080)
-                    col_min_pre_z = th + (0.078 if col_c <= 9 else 0.084)
+                    col_min_tcp_z = th + (0.074 if use_upward_coax else 0.080)
+                    col_min_pre_z = th + (0.072 if use_upward_coax else 0.084)
                     sh_fwd = max(0.08, float(np.dot(u_sh, u_fwd)))
                     sh_right = float(np.dot(u_sh, -u_left))
-                    # For cols 10..15 on attempt 0, use nearly horizontal pitch (+2..+5 deg)
-                    # so jaw1 neither plunges into table_top nor snowplows drooping lips;
-                    # on attempt 1 or >= 3 for steep vertical curtains (dz >= 48 mm), rotate
-                    # camera +X_tcp skyward (cam_up=84..86 deg) so horizontal jaws straddle
-                    # the curtain cleanly without broadside jaw1 snowplowing;
-                    # on attempt 2 (or col <= 9), use upward coaxial pitch aligned with lip->r5.
+                    # On draped middle columns (cols <= 15):
+                    # - attempt 0 on elevated lips (>= 65 mm): level (26, 0, 40) first,
+                    #   stepping to upward coaxial (-12..-14 deg) if low toe fails IK;
+                    # - low lips (< 65 mm) or attempt 1..2 (or col <= 9): upward coaxial
+                    #   scoop (-12..-14 deg) starting slightly below the hanging lip;
+                    # - attempt 3: horizontal-jaw curtain straddle fallback.
                     if use_curtain_straddle:
                         draped_angles = (
+                            (58.0, 2.0, 84.0),
+                            (64.0, 2.0, 86.0),
+                            (52.0, 2.0, 82.0),
+                            (68.0, 2.0, 86.0),
                             (58.0, 6.0, 84.0),
-                            (64.0, 6.0, 86.0),
-                            (52.0, 6.0, 82.0),
-                            (68.0, 4.0, 86.0),
-                            (56.0, 10.0, 80.0),
-                            (48.0, 8.0, 78.0),
+                            (48.0, 6.0, 78.0),
+                            (44.0, 4.0, 82.0),
+                            (40.0, 4.0, 80.0),
                         )
                         col_search_tiers = (
                             (draped_angles, 0.20, 0.80, False),
@@ -2664,19 +2810,29 @@ class TwoStageShortFlashPeeler:
                             np.clip(
                                 math.degrees(math.atan2(float(u_sh[2]), sh_horiz)),
                                 10.0,
-                                26.0,
+                                22.0,
                             )
                         )
-                        draped_angles = (
-                            (sh_toe, sh_pitch, 42.0),
-                            (min(sh_toe + 8.0, 46.0), sh_pitch, 44.0),
-                            (max(sh_toe - 6.0, 6.0), sh_pitch, 40.0),
-                            (sh_toe, min(sh_pitch + 8.0, -4.0), 44.0),
-                            (max(sh_toe, 28.0), -14.0, 44.0),
-                            (42.0, -10.0, 44.0),
-                        )
+                        if col_c <= 9:
+                            draped_angles = (
+                                (sh_toe, sh_pitch, 42.0),
+                                (min(sh_toe + 8.0, 46.0), sh_pitch, 44.0),
+                                (max(sh_toe - 6.0, 6.0), sh_pitch, 40.0),
+                                (max(sh_toe, 32.0), max(sh_pitch, -14.0), 42.0),
+                                (max(sh_toe, 26.0), -12.0, 42.0),
+                                (42.0, -10.0, 44.0),
+                            )
+                        else:
+                            draped_angles = (
+                                (max(sh_toe, 32.0), max(sh_pitch, -14.0), 42.0),
+                                (max(sh_toe, 26.0), max(sh_pitch, -14.0), 42.0),
+                                (max(sh_toe, 36.0), max(sh_pitch, -14.0), 42.0),
+                                (max(sh_toe, 32.0), -12.0, 42.0),
+                                (max(sh_toe, 26.0), -12.0, 42.0),
+                                (max(sh_toe, 36.0), -12.0, 42.0),
+                            )
                         col_search_tiers = (
-                            (draped_angles, 0.78, 0.22, False),
+                            (draped_angles, 0.55, 0.45, False),
                             *search_tiers,
                         )
                     else:
@@ -2688,20 +2844,30 @@ class TwoStageShortFlashPeeler:
                                 48.0,
                             )
                         )
-                        draped_angles = (
-                            (sh_toe, 2.0, 38.0),
-                            (min(sh_toe + 8.0, 52.0), 2.0, 38.0),
-                            (sh_toe, 5.0, 38.0),
+                        level_primary = ((max(sh_toe, 26.0), 0.0, 40.0),)
+                        draped_fallback = (
+                            (max(sh_toe, 32.0), -12.0, 42.0),
+                            (max(sh_toe, 36.0), -14.0, 42.0),
+                            (max(sh_toe, 32.0), 0.0, 40.0),
                             (max(sh_toe, 36.0), 0.0, 40.0),
-                            (46.0, 4.0, 38.0),
-                            (50.0, 8.0, 35.0),
+                            (44.0, 2.0, 38.0),
                         )
                         col_search_tiers = (
-                            (draped_angles, 0.35, 0.65, False),
+                            (level_primary, 0.35, 0.65, False),
+                            (draped_fallback, 0.35, 0.65, False),
                             *search_tiers,
                         )
                 else:
-                    col_search_tiers = search_tiers
+                    col_search_tiers = (
+                        interior_search_tiers
+                        if (
+                            is_90cm
+                            and (not first_approach)
+                            and (20 not in active)
+                            and col_c <= 17
+                        )
+                        else (corner_retry_tiers if use_corner_roll else search_tiers)
+                    )
 
                 col_best: (
                     tuple[
@@ -2718,6 +2884,7 @@ class TwoStageShortFlashPeeler:
                         float,
                         float,
                         bool,
+                        bool,
                     ]
                     | None
                 ) = None
@@ -2726,8 +2893,35 @@ class TwoStageShortFlashPeeler:
                 ):
                     if col_best is not None and col_best[0] >= 0.9:
                         break
-                    if use_draped_coax and tier_idx == 0:
-                        if use_upward_coax or use_curtain_straddle:
+                    if (
+                        is_90cm
+                        and (not first_approach)
+                        and (20 not in active)
+                        and col_c <= 17
+                        and is_fallback
+                        and tier_idx == len(col_search_tiers) - 1
+                        and col_best is not None
+                        and col_best[1] >= 0.006
+                        and col_best[0] >= -0.05
+                    ):
+                        break
+                    if use_draped_coax and (
+                        tier_idx == 0
+                        or (
+                            not is_fallback
+                            and not use_upward_coax
+                            and not use_curtain_straddle
+                        )
+                    ):
+                        if use_upward_coax:
+                            tier_eb_cands = (
+                                0.044,
+                                0.038,
+                                0.030,
+                                0.022,
+                                0.016,
+                            )
+                        elif use_curtain_straddle:
                             tier_eb_cands = (
                                 min(0.052, extra_bite + 0.022),
                                 min(0.044, extra_bite + 0.014),
@@ -2743,6 +2937,13 @@ class TwoStageShortFlashPeeler:
                                 0.022,
                                 0.016,
                             )
+                    elif (
+                        use_corner_roll
+                        and (not use_draped_coax)
+                        and tier_idx == 1
+                        and (not is_fallback)
+                    ):
+                        tier_eb_cands = (*eb_cands, 0.004)
                     else:
                         tier_eb_cands = eb_cands
                     for eb_idx, eb_c in enumerate(tier_eb_cands):
@@ -2751,27 +2952,47 @@ class TwoStageShortFlashPeeler:
                                 "L", toe_d, pitch_d, cam_u
                             )
                             z_ax_c = rot_c[:, 2]
+                            is_up_cand = bool(
+                                is_90cm
+                                and use_draped_coax
+                                and (not is_fallback)
+                                and (use_upward_coax or pitch_d < 0.0)
+                            )
                             tcp_z_floor = th + (
-                                0.068 if (is_90cm and first_approach) else 0.078
+                                0.068
+                                if (is_90cm and first_approach)
+                                else (0.074 if is_up_cand else 0.078)
                             )
                             eff_min_tcp_z = max(tcp_z_floor, col_min_tcp_z + dz_corr)
                             eff_min_pre_z = max(
                                 th
                                 + (
-                                    0.092
-                                    if (
-                                        is_90cm
-                                        and (use_upward_coax or use_curtain_straddle)
-                                        and tier_idx == 0
-                                        and col_c >= 10
-                                    )
+                                    0.072
+                                    if is_up_cand
                                     else (
-                                        0.074 if (is_90cm and first_approach) else 0.082
+                                        0.092
+                                        if (
+                                            is_90cm
+                                            and use_curtain_straddle
+                                            and tier_idx == 0
+                                            and col_c >= 10
+                                        )
+                                        else (
+                                            0.074
+                                            if (is_90cm and first_approach)
+                                            else 0.082
+                                        )
                                     )
                                 ),
                                 col_min_pre_z + dz_corr,
                             )
-                            p_bite_c = lip_w * p_lip_c + r5_w * p_r5_c + eb_c * z_ax_c
+                            eff_lw = (
+                                0.55 if (is_up_cand and not use_upward_coax) else lip_w
+                            )
+                            eff_r5w = 1.0 - eff_lw
+                            p_bite_c = (
+                                eff_lw * p_lip_c + eff_r5w * p_r5_c + eb_c * z_ax_c
+                            )
                             raw_bite_z = float(p_bite_c[2]) + dz_corr
                             sheet_ref_c = p_lip_c
                             if (
@@ -2784,10 +3005,15 @@ class TwoStageShortFlashPeeler:
                                 )
                             ):
                                 # When a draped lip hangs below table-safe TCP height, aim
-                                # at the physical sheet slice at eff_min_tcp_z rather than
+                                # at the physical sheet slice at slice_z rather than
                                 # floating above the outer lip in empty air.
+                                slice_z_c = (
+                                    max(eff_min_tcp_z, th + 0.096)
+                                    if use_curtain_straddle
+                                    else eff_min_tcp_z
+                                )
                                 sheet_ref_c = _sheet_point_at_z(
-                                    verts[:, col_c], eff_min_tcp_z
+                                    verts[:, col_c], slice_z_c
                                 )
                                 p_bite_c = sheet_ref_c + eb_c * z_ax_c
                                 raw_bite_z = float(p_bite_c[2]) + dz_corr
@@ -2795,8 +3021,8 @@ class TwoStageShortFlashPeeler:
                             z_gap = max(0.0, float(p_bite_c[2]) - raw_bite_z)
                             p_pre_c = sheet_ref_c - eff_pre_standoff_c * z_ax_c
                             p_pre_z_raw = (
-                                float(sheet_ref_c[2]) - 0.014 + dz_corr
-                                if (use_upward_coax and tier_idx == 0)
+                                float(sheet_ref_c[2]) - 0.010 + dz_corr
+                                if is_up_cand
                                 else float(p_pre_c[2]) + dz_corr
                             )
                             p_pre_c[2] = max(p_pre_z_raw, eff_min_pre_z)
@@ -2926,9 +3152,10 @@ class TwoStageShortFlashPeeler:
                                     ik_pre_c.q.copy(),
                                     eb_c,
                                     col_min_tcp_z,
-                                    lip_w,
-                                    r5_w,
+                                    eff_lw,
+                                    eff_r5w,
                                     is_fallback,
+                                    bool(use_corner_roll and tier_idx >= 1),
                                 )
                             if (
                                 max_err <= 0.006
@@ -2966,8 +3193,11 @@ class TwoStageShortFlashPeeler:
                 lip_w_use,
                 r5_w_use,
                 used_fallback,
+                used_corner_fb,
             ) = best_plan
             self._last_s2_used_fallback = bool(used_fallback)
+            self._last_s2_used_corner_fb = bool(used_corner_fb)
+            prev_attempt_col = int(col)
             if best_pre_clr < -0.005:
                 if attempt < max_retries:
                     continue
@@ -3089,7 +3319,16 @@ class TwoStageShortFlashPeeler:
                 p_lip_l = verts_live[nv - 1, col]
                 p_r5_l = verts_live[nv - 2, col]
             eff_min_tcp_z = max(
-                th + (0.068 if (is_90cm and first_approach) else 0.078),
+                th
+                + (
+                    0.068
+                    if (is_90cm and first_approach)
+                    else (
+                        0.074
+                        if (is_90cm and float(z_ax[2]) > 0.05 and col <= 15)
+                        else 0.078
+                    )
+                ),
                 min_tcp_z_use + dz_corr,
             )
             p_bite = lip_w_use * p_lip_l + r5_w_use * p_r5_l + eb_use * z_ax
@@ -3102,9 +3341,58 @@ class TwoStageShortFlashPeeler:
                     or use_curtain_straddle
                 )
             ):
-                p_sheet_l = _sheet_point_at_z(verts_live[:, col], eff_min_tcp_z)
+                slice_z_l = (
+                    max(eff_min_tcp_z, th + 0.096)
+                    if use_curtain_straddle
+                    else eff_min_tcp_z
+                )
+                p_sheet_l = _sheet_point_at_z(verts_live[:, col], slice_z_l)
                 p_bite = p_sheet_l + eb_use * z_ax
             p_bite[2] = max(float(p_bite[2]) + dz_corr, eff_min_tcp_z)
+            if is_90cm and (not first_approach) and float(p_pre[2] - p_bite[2]) > 0.045:
+                # If an inverted/falling flap dropped >45 mm during transit to p_pre,
+                # descend to a fresh pre-grasp at the live lip height before biting
+                # instead of diving steeply downward onto the top of the sheet.
+                p_pre_re = p_lip_l - pre_standoff * z_ax
+                p_pre_re[2] = max(float(p_bite[2]) + 0.008, min_pre_z)
+                q_arm = _move_cartesian_guarded(
+                    self.env,
+                    self.ik,
+                    arm,
+                    p_pre_re,
+                    rot_clamp,
+                    "tcp",
+                    approach_open,
+                    ph,
+                    step_cb,
+                    max_speed_mps=0.20,
+                    pos_tol_m=0.008,
+                    rot_tol_rad=0.14,
+                    max_steps=65,
+                    max_dq_rad=0.048,
+                    allow_tank_contact=False,
+                    safe_margin=0.012,
+                    brace_hold_cb=self._hold_brace_live,
+                    q_init=q_arm,
+                    min_table_clr_m=0.012,
+                )
+                verts_live = task.flex_vertices_world(flash_side).reshape(nv, nu, 3)
+                p_lip_l = verts_live[nv - 1, col]
+                p_r5_l = verts_live[nv - 2, col]
+                p_bite = lip_w_use * p_lip_l + r5_w_use * p_r5_l + eb_use * z_ax
+                if col <= 15 and (
+                    float(p_bite[2]) + dz_corr < eff_min_tcp_z - 0.008
+                    or use_curtain_straddle
+                ):
+                    slice_z_l = (
+                        max(eff_min_tcp_z, th + 0.096)
+                        if use_curtain_straddle
+                        else eff_min_tcp_z
+                    )
+                    p_sheet_l = _sheet_point_at_z(verts_live[:, col], slice_z_l)
+                    p_bite = p_sheet_l + eb_use * z_ax
+                p_bite[2] = max(float(p_bite[2]) + dz_corr, eff_min_tcp_z)
+            broken_before_bite = int(self.env.get_seam_state(flash_side)["broken"])
             q_arm = _move_cartesian_guarded(
                 self.env,
                 self.ik,
@@ -3131,8 +3419,20 @@ class TwoStageShortFlashPeeler:
                 min_metal_clr_m=0.008,
             )
 
-            if int(self.env.get_seam_state(flash_side)["intact"]) == 0:
+            seam_post_bite = self.env.get_seam_state(flash_side)
+            if int(seam_post_bite["intact"]) == 0:
                 return True, q_arm, approach_open
+            bite_broke_seam = (
+                is_90cm
+                and (not first_approach)
+                and int(seam_post_bite["broken"]) > broken_before_bite
+                and bool(self.env.get_jaw_straddle(arm, flash_side)["straddled"])
+            )
+            if bite_broke_seam:
+                # Bleed MIT spring windup when a seam snaps while already straddling
+                # so closing jaws seat cleanly instead of lurching past adjacent seams.
+                q_live_b = self.env.get_arm_qpos(arm).copy()
+                q_arm = q_live_b + 0.45 * (q_arm - q_live_b)
 
             # Closed-loop MIT gravity-droop / flash-drag trim on FRONT_90CM draped
             # regrasps: when static compliance leaves live TCP >24 mm behind/below the
@@ -3142,24 +3442,15 @@ class TwoStageShortFlashPeeler:
                 is_90cm
                 and is_mit
                 and (not first_approach)
-                and (
-                    (
-                        (
-                            use_upward_coax
-                            or use_curtain_straddle
-                            or int(self.env.get_seam_state(flash_side)["intact"]) == 1
-                        )
-                        and col <= 15
-                    )
-                    or col0_h >= 0.105
-                )
+                and (not bite_broke_seam)
+                and (col <= 15 or col0_h >= 0.105)
             ):
                 p_live_t, _ = self.env.get_site_pose(self.env.tcp_site_id[arm])
-                if float(np.linalg.norm(p_bite - p_live_t)) > 0.024:
+                if float(np.linalg.norm(p_bite - p_live_t)) > 0.020:
                     trim_init_broken = int(
                         self.env.get_seam_state(flash_side)["broken"]
                     )
-                    for _ in range(26):
+                    for _ in range(45):
                         seam_t = self.env.get_seam_state(flash_side)
                         if int(seam_t["intact"]) == 0:
                             return True, q_arm, approach_open
@@ -3177,14 +3468,10 @@ class TwoStageShortFlashPeeler:
                             bool(jaw_t["straddled"])
                             and int(jaw_t["jaw1_contacts"]) >= 6
                             and int(jaw_t["jaw2_contacts"]) >= 6
-                            and dist_t <= 0.022
-                        ):
-                            break
-                        f_t, _ = _ext_wrench_world(self.env, arm)
-                        if (
-                            float(np.linalg.norm(f_t)) >= 22.0
-                            or float(self.env.task._filtered_tank_fn.get(arm, 0.0))
-                            > 10.0
+                            and (
+                                dist_t <= 0.014
+                                or (int(seam_t["intact"]) <= 2 and dist_t <= 0.022)
+                            )
                         ):
                             break
                         _, det_t, *_ = self.ik.clearance_breakdown(
@@ -3197,7 +3484,19 @@ class TwoStageShortFlashPeeler:
                             or self._self_min_clearance(self.env.data, arm) < 0.024
                         ):
                             break
-                        v_t = (min(0.095, 2.8 * dist_t) / max(dist_t, 1e-6)) * err_t
+                        f_t, _ = _ext_wrench_world(self.env, arm)
+                        tank_fn_t = float(self.env.task._filtered_tank_fn.get(arm, 0.0))
+                        f_trim_cap = (
+                            36.0
+                            if (
+                                float(det_t["d_tank_metal"]) >= 0.040
+                                and tank_fn_t <= 2.0
+                            )
+                            else 22.0
+                        )
+                        if float(np.linalg.norm(f_t)) >= f_trim_cap or tank_fn_t > 10.0:
+                            break
+                        v_t = (min(0.105, 3.0 * dist_t) / max(dist_t, 1e-6)) * err_t
                         err_rt = rotmat_to_rotvec(rot_clamp @ r_live_t.T)
                         w_t = np.clip(2.0 * err_rt, -0.8, 0.8)
                         q_try_t = self.ik.step_differential_ik(
@@ -3216,6 +3515,12 @@ class TwoStageShortFlashPeeler:
                         d_sc.qpos[:] = self.env.data.qpos
                         d_sc.qpos[qadr] = q_try_t
                         mujoco.mj_kinematics(self.env.model, d_sc)
+                        p_cmd_try = d_sc.site_xpos[self.env.tcp_site_id[arm]]
+                        if (
+                            float(np.linalg.norm(p_cmd_try - p_live_t)) > 0.082
+                            or float(p_cmd_try[2] - p_live_t[2]) > 0.062
+                        ):
+                            break
                         _, det_try, *_ = self.ik.clearance_breakdown(
                             d_sc, arm, allow_tank_contact=False
                         )
@@ -3223,6 +3528,7 @@ class TwoStageShortFlashPeeler:
                             self._self_min_clearance(d_sc, arm) < 0.022
                             or float(det_try["d_other_arm"]) < 0.038
                             or float(det_try["d_tank_metal"]) < 0.014
+                            or float(det_try["d_table"]) < 0.014
                         ):
                             break
                         q_arm = q_try_t
@@ -3230,6 +3536,15 @@ class TwoStageShortFlashPeeler:
                         self.env.command_gripper(arm, approach_open)
                         self._hold_brace_live()
                         step_cb(ph)
+                    # Bleed excessive PD spring windup when already straddling a loose
+                    # 1-2 seam ribbon so closing jaws does not catapult the arm upward
+                    # off the hanging lip once approach drag vanishes.
+                    jaw_post_t = self.env.get_jaw_straddle(arm, flash_side)
+                    if int(self.env.get_seam_state(flash_side)["intact"]) <= 2 and bool(
+                        jaw_post_t["straddled"]
+                    ):
+                        q_live_pt = self.env.get_arm_qpos(arm).copy()
+                        q_arm = q_live_pt + 0.55 * (q_arm - q_live_pt)
 
             open_frac = approach_open
             one_sided_ticks = 0
@@ -3281,13 +3596,21 @@ class TwoStageShortFlashPeeler:
                 if open_frac <= 1e-4:
                     closed_hold_ticks += 1
                     if is_90cm:
+                        fn_hold_min = (
+                            12.0
+                            if (
+                                intact_now == 1
+                                and (attempt == max_retries or use_curtain_straddle)
+                            )
+                            else 35.0
+                        )
                         if (
                             intact_now <= 2
-                            and attempt == max_retries
+                            and (attempt == max_retries or use_curtain_straddle)
                             and closed_hold_ticks >= 12
                             and g_meas <= 0.24
                             and straddled
-                            and fn >= 35.0
+                            and fn >= fn_hold_min
                             and (n1 + n2) >= 6
                         ):
                             break
@@ -3326,17 +3649,41 @@ class TwoStageShortFlashPeeler:
             if intact_acc == 0:
                 return True, q_arm, open_frac
             if is_90cm and intact_acc <= 2:
-                min_accept_fn = 40.0 if attempt < max_retries else 35.0
-                min_contacts = 10 if attempt < max_retries else 6
+                if intact_acc == 1 and (attempt == max_retries or use_curtain_straddle):
+                    min_accept_fn = 12.0
+                    min_contacts = 6
+                else:
+                    min_accept_fn = 40.0 if attempt < max_retries else 35.0
+                    min_contacts = 10 if attempt < max_retries else 6
             else:
                 min_accept_fn = 105.0 if attempt < max_retries else 50.0
                 min_contacts = 10 if attempt == 0 else 4
             g_meas_acc = float(self.env.read_gripper_open_frac()[0])
+            if (
+                is_90cm
+                and intact_acc > 2
+                and attempt == 0
+                and float(jaw["total_force_n"]) >= 150.0
+                and g_meas_acc >= 0.22
+                and n1_f >= 3
+                and n2_f >= 3
+            ):
+                min_contacts = 8
+            flat_mid_full_straddle = bool(
+                is_90cm
+                and (not first_approach)
+                and col <= 15
+                and bool(jaw["straddled"])
+                and n1_f >= 12
+                and n2_f >= 12
+                and float(jaw["total_force_n"]) >= 145.0
+            )
             shallow_tip_pinch = bool(
                 is_90cm
                 and intact_acc > 2
                 and attempt < max_retries
                 and g_meas_acc < 0.18
+                and not flat_mid_full_straddle
             )
             if (
                 bool(jaw["straddled"])
@@ -3599,9 +3946,15 @@ class TwoStageShortFlashPeeler:
                 stall_ramp = float(np.clip(stall_ticks / 22.0, 0.0, 1.0))
                 f_tear_max = 34.0 if intact <= 2 else 28.5
                 if is_90cm_l and span > 0.325:
-                    # Near the 0.34 m tear span, ramp gently from 21.5 N on stall_ramp
-                    # only (never carry stale short-span stiff_alpha into a 1-tick tear spike).
-                    f_tear_safe = 21.5 + (f_tear_max - 21.5) * stall_ramp
+                    # Near the 0.34 m tear span, cap f_tear_safe strictly below the
+                    # warm-sheet tear cliff (26.0 N for regraspable cols >= 4) so
+                    # rapid_tear_unload fires before a 1-tick damage spike tears it.
+                    regraspable_cols = (
+                        bool(seam["active_cols"])
+                        and max(int(c) for c in seam["active_cols"]) >= 4
+                    )
+                    f_tear_hi = 25.5 if regraspable_cols else f_tear_max
+                    f_tear_safe = 21.5 + (f_tear_hi - 21.5) * stall_ramp
                 else:
                     f_tear_safe = 22.0 + (f_tear_max - 22.0) * max(
                         stiff_alpha, stall_ramp
@@ -3637,7 +3990,13 @@ class TwoStageShortFlashPeeler:
                 )
                 tear_need_regrasp = (
                     (not last_far_right_col)
-                    and (not final_seam_hold)
+                    and (
+                        not final_seam_hold
+                        or (
+                            bool(seam["active_cols"])
+                            and max(int(c) for c in seam["active_cols"]) >= 4
+                        )
+                    )
                     and (
                         (
                             tear_dmg >= 0.16
@@ -4005,6 +4364,7 @@ class TwoStageShortFlashPeeler:
                         brace_target_n,
                         step_cb,
                         already_lifted=r_lifted_for_recenter,
+                        inset_m=0.004,
                     )
                     if self.brace.active and float(self.brace.target_force_n) < float(
                         brace_target_n
@@ -4012,6 +4372,7 @@ class TwoStageShortFlashPeeler:
                         brace_target_n = float(self.brace.target_force_n)
                 if int(self.env.get_seam_state("pos_y")["intact"]) == 0:
                     return True, q_arm, open_frac, regrasps
+                intact_before_re = int(self.env.get_seam_state("pos_y")["intact"])
                 regrasps += 1
                 if arm == "L":
                     ok_re, q_arm, open_frac = self._acquire_left_end_clamp(
@@ -4020,6 +4381,63 @@ class TwoStageShortFlashPeeler:
                         max_retries=3 if is_90cm_l else 2,
                         first_approach=False,
                     )
+                    if (
+                        (not ok_re)
+                        and is_90cm_l
+                        and regrasps < allow_regrasps
+                        and 0
+                        < int(self.env.get_seam_state("pos_y")["intact"])
+                        < intact_before_re
+                    ):
+                        # Seams broke during regrasp approach, shifting the active tip;
+                        # open cleanly, retract, recenter R, and spend the remaining
+                        # regrasp budget on the newly exposed tip.
+                        for _ in range(12):
+                            open_frac = min(1.0, open_frac + 0.18)
+                            self.env.command_arm(arm, q_arm)
+                            self.env.command_gripper(arm, open_frac)
+                            self._hold_brace_live(target_force_n=brace_target_n)
+                            step_cb(SkillPhase.REGRASP)
+                        p_r2, r_r2 = self.env.get_site_pose(self.env.tcp_site_id[arm])
+                        p_ret2 = (
+                            p_r2
+                            + np.array([0.0, 0.0, 0.08], dtype=np.float64)
+                            - 0.06 * u_fwd
+                        )
+                        q_arm = _move_cartesian_guarded(
+                            self.env,
+                            self.ik,
+                            arm,
+                            p_ret2,
+                            r_r2,
+                            "tcp",
+                            1.0,
+                            SkillPhase.REGRASP,
+                            step_cb,
+                            max_speed_mps=0.22,
+                            pos_tol_m=0.018,
+                            rot_tol_rad=0.25,
+                            max_steps=25,
+                            allow_tank_contact=False,
+                            safe_margin=0.030,
+                            brace_hold_cb=self._hold_brace_live,
+                            q_init=q_arm,
+                            min_table_clr_m=0.012,
+                        )
+                        self._recenter_stage2_r_brace(
+                            q_arm,
+                            brace_target_n,
+                            step_cb,
+                            already_lifted=False,
+                            inset_m=0.004,
+                        )
+                        regrasps += 1
+                        ok_re, q_arm, open_frac = self._acquire_left_end_clamp(
+                            spec=spec,
+                            step_cb=step_cb,
+                            max_retries=3,
+                            first_approach=False,
+                        )
                 else:
                     ok_re, q_arm, open_frac = self._acquire_right_end_clamp(
                         spec=spec,
@@ -4036,6 +4454,7 @@ class TwoStageShortFlashPeeler:
                     )
                 if not ok_re:
                     break
+                flip_accum = 0.0
                 continue
 
             f_w, t_site = _ext_wrench_world(self.env, arm)
@@ -4052,6 +4471,42 @@ class TwoStageShortFlashPeeler:
                 # so cols 12..20 NEVER trigger the 1.65x pos_y_corner_inplane_lock_mult,
                 # pop corner col 20 first (-t_seam), then sweep cleanly above tank crown!
                 active_set = seam["active_cols"]
+                # After a middle-column regrasp (col 10..12), remaining seams often lie
+                # to the left (-t_seam = +u_fwd, +u_left) of L's TCP; sweeping along
+                # -t_seam seats the sheet into L's jaw throat and unzips across the
+                # remaining seams instead of backing out of the jaws.
+                t_peel = t_seam
+                rev_peel = False
+                mid_rg_xy: np.ndarray | None = None
+                if (
+                    is_90cm_l
+                    and regrasps >= 1
+                    and (20 not in active_set)
+                    and (0 not in active_set)
+                    and active_set
+                ):
+                    fmeta_p = self.env.task.flex_sides["pos_y"]
+                    v_seam_p = self.env.task.flex_vertices_world("pos_y").reshape(
+                        int(fmeta_p["nv"]), int(fmeta_p["nu"]), 3
+                    )[0]
+                    p_act_mid = np.mean(v_seam_p[list(active_set)], axis=0)
+                    if float(np.dot(p_act_mid - p_tcp, -t_seam)) > 0.02:
+                        t_peel = -t_seam
+                        rev_peel = True
+                    d_mid_xy = np.array(
+                        [p_act_mid[0] - p_tcp[0], p_act_mid[1] - p_tcp[1], 0.0],
+                        dtype=np.float64,
+                    )
+                    if (
+                        (float(r_tcp[2, 2]) > 0.02 or flip_accum > 0.0)
+                        and float(np.linalg.norm(d_mid_xy)) > 0.025
+                        and float(np.dot(d_mid_xy, u_fwd)) > 0.02
+                    ):
+                        _, det_mid, *_ = self.ik.clearance_breakdown(
+                            self.env.data, arm, allow_tank_contact=False
+                        )
+                        if float(det_mid["d_other_arm"]) >= 0.085:
+                            mid_rg_xy = _normalize(d_mid_xy, t_peel)
                 if 20 in active_set:
                     if is_90cm_l and self._last_s2_used_fallback:
                         if stall_ticks >= 25 or regrasps >= 1:
@@ -4117,7 +4572,12 @@ class TwoStageShortFlashPeeler:
                             np.array([0.0, 0.0, 1.0]),
                         )
                     else:
-                        if is_90cm_l:
+                        if is_90cm_l and mid_rg_xy is not None:
+                            peel_dir = _normalize(
+                                np.array([0.0, 0.0, 0.82]) + 0.55 * mid_rg_xy,
+                                np.array([0.0, 0.0, 1.0]),
+                            )
+                        elif is_90cm_l:
                             # Pull steep UP + gentle +t_seam with ZERO out_robot (-X) so L
                             # never slides backward along -Z_tcp out of its own open jaw mouth!
                             # After a draped regrasp, add gentle +u_fwd ONLY when clearly
@@ -4137,11 +4597,26 @@ class TwoStageShortFlashPeeler:
                                     )
                                 elif d_oth_live < 0.055:
                                     left_sep = 0.30
-                            peel_dir = _normalize(
+                            peel_raw = (
                                 np.array([0.0, 0.0, 0.94])
-                                + (0.0 if left_sep > 0.0 else 0.24) * t_seam
+                                + (0.0 if left_sep > 0.0 else 0.24) * t_peel
                                 + fwd_seat * u_fwd
-                                + left_sep * u_left,
+                                + left_sep * u_left
+                            )
+                            min_fwd_rg = (
+                                max(fwd_seat, 0.06)
+                                if (regrasps >= 1 and left_sep == 0.0)
+                                else fwd_seat
+                            )
+                            if min_fwd_rg > 0.0 and intact <= 2:
+                                # On final 1-2 seams after regrasp (when clear of R),
+                                # t_seam has a -u_fwd component that backs L's jaws off
+                                # the sheet; keep forward projection >= min_fwd_rg.
+                                fwd_p1 = float(np.dot(peel_raw, u_fwd))
+                                if fwd_p1 < min_fwd_rg:
+                                    peel_raw = peel_raw + (min_fwd_rg - fwd_p1) * u_fwd
+                            peel_dir = _normalize(
+                                peel_raw,
                                 np.array([0.0, 0.0, 1.0]),
                             )
                         else:
@@ -4152,15 +4627,37 @@ class TwoStageShortFlashPeeler:
                                 np.array([0.0, 0.0, 1.0]),
                             )
                 elif float(p_tcp[2]) < th + 0.22:
-                    if is_90cm_l and self._last_s2_used_fallback:
+                    if is_90cm_l and mid_rg_xy is not None:
                         peel_dir = _normalize(
-                            np.array([0.0, 0.0, 0.92]) + 0.24 * t_seam + 0.04 * u_fwd,
+                            np.array([0.0, 0.0, 0.82]) + 0.55 * mid_rg_xy,
+                            np.array([0.0, 0.0, 1.0]),
+                        )
+                    elif is_90cm_l and (
+                        self._last_s2_used_fallback or self._last_s2_used_corner_fb
+                    ):
+                        fwd_cfb = (
+                            0.08
+                            if (
+                                self._last_s2_used_corner_fb
+                                and float(r_tcp[2, 1]) >= 0.86
+                            )
+                            else 0.04
+                        )
+                        peel_dir = _normalize(
+                            np.array([0.0, 0.0, 0.92])
+                            + 0.24 * t_peel
+                            + fwd_cfb * u_fwd,
+                            np.array([0.0, 0.0, 1.0]),
+                        )
+                    elif rev_peel:
+                        peel_dir = _normalize(
+                            np.array([0.0, 0.0, 0.90]) + 0.26 * t_peel + 0.06 * u_fwd,
                             np.array([0.0, 0.0, 1.0]),
                         )
                     else:
                         peel_dir = _normalize(
                             np.array([0.0, 0.0, 0.88])
-                            + 0.24 * t_seam
+                            + 0.24 * t_peel
                             + (0.04 if is_90cm_l else 0.16) * out_robot,
                             np.array([0.0, 0.0, 1.0]),
                         )
@@ -4168,9 +4665,14 @@ class TwoStageShortFlashPeeler:
                     # Climb cleanly above tank crown & R brace while sweeping along +t_seam.
                     # On FRONT_90CM keep outward (-u_fwd) pull at 0.0 so L never yanks
                     # backward along -Z_tcp and slips the flash out the open jaw mouth!
-                    if is_90cm_l:
+                    if is_90cm_l and mid_rg_xy is not None:
                         peel_dir = _normalize(
-                            np.array([0.0, 0.0, 0.95]) + 0.26 * t_seam,
+                            np.array([0.0, 0.0, 0.84]) + 0.50 * mid_rg_xy,
+                            np.array([0.0, 0.0, 1.0]),
+                        )
+                    elif is_90cm_l:
+                        peel_dir = _normalize(
+                            np.array([0.0, 0.0, 0.95]) + 0.26 * t_peel,
                             np.array([0.0, 0.0, 1.0]),
                         )
                     else:
@@ -4185,7 +4687,7 @@ class TwoStageShortFlashPeeler:
                     # peeling flash tail never drags across R_wrist_pitch / R_elbow_yaw!
                     if is_90cm_l:
                         peel_dir = _normalize(
-                            np.array([0.0, 0.0, 0.95]) + 0.28 * t_seam,
+                            np.array([0.0, 0.0, 0.95]) + 0.28 * t_peel,
                             np.array([0.0, 0.0, 1.0]),
                         )
                     else:
@@ -4363,9 +4865,11 @@ class TwoStageShortFlashPeeler:
             if p_tcp[2] < min_z and v_cmd[2] < 0.0:
                 v_cmd[2] = 0.03
 
-            # Coordinated upward wrist curl for Stage-1 R only (keeps col 5 seated during
-            # initial right-half peel); Stage-2 L preserves its clamp angle (w_cmd=0) so the
-            # sheet never slips out the open jaw mouth during cols 20..10 detachment.
+            # Coordinated upward wrist curl for Stage-1 R (keeps col 5 seated during
+            # initial right-half peel); on Stage-2 L middle-column regrasps (regrasps >= 1,
+            # col 20 already peeled), apply downward capstan wrist-wrap (-X_tcp) so upward-
+            # coaxially clamped draped sheets wrap over the serrated upper jaw instead of
+            # sliding straight out the jaw gap.
             if (
                 arm == "R"
                 and float(p_tcp[2]) > th + 0.15
@@ -4378,6 +4882,50 @@ class TwoStageShortFlashPeeler:
                 w_rate = self.cfg.wrist_flip_rate_radps * min(1.0, v_scale)
                 w_cmd = w_rate * flip_axis
                 flip_accum += w_rate * 0.02
+            elif (
+                is_90cm_l
+                and (20 in active_set)
+                and self._last_s2_used_corner_fb
+                and v_scale > 0.20
+                and t_mag < 13.0
+                and float(r_tcp[2, 1]) > 0.35
+                and float(r_tcp[2, 2]) < 0.25
+            ):
+                # Counteract MIT downward wrist droop during Stage-2 L corner zip-start
+                # on non-Tier-1 corner fallback clamps by curling +Z_tcp upward (-X_tcp).
+                w_rate_c = 0.95 * min(1.0, v_scale)
+                w_cmd = -w_rate_c * r_tcp[:, 0]
+            elif (
+                is_90cm_l
+                and regrasps >= 1
+                and (20 not in active_set)
+                and (0 not in active_set)
+                and v_scale > 0.20
+                and t_mag < 13.0
+                and float(r_tcp[2, 1]) > 0.35
+                and (
+                    (intact <= 2 and stall_ticks >= 15 and float(r_tcp[2, 2]) < 0.15)
+                    or (
+                        (
+                            (
+                                float(r_tcp[2, 2]) > 0.02
+                                and (
+                                    stall_ticks >= 22
+                                    or (stall_ticks >= 6 and f_mag >= 17.5)
+                                )
+                            )
+                            or (flip_accum > 0.0 and float(r_tcp[2, 2]) < 0.36)
+                        )
+                        and float(r_tcp[2, 2]) < 0.36
+                        and flip_accum < 1.45
+                    )
+                )
+            ):
+                w_rate_l = (
+                    0.95 if (intact <= 2 and float(r_tcp[2, 2]) < 0.15) else 1.25
+                ) * min(1.0, v_scale)
+                w_cmd = -w_rate_l * r_tcp[:, 0]
+                flip_accum += w_rate_l * 0.02
             else:
                 w_cmd = np.zeros(3, dtype=np.float64)
 
@@ -5536,7 +6084,7 @@ class TwoStageShortFlashPeeler:
                             q_init=q_L,
                         )
                     if self.brace.active:
-                        self.brace.release(step_cb, hold_other_arm_q=q_L)
+                        self._release_brace_safe(step_cb, hold_other_arm_q=q_L)
                     p_r_rel, _ = self.env.get_site_pose(self.env.tcp_site_id["R"])
                     p_r_park = (
                         p_r_rel
@@ -5641,7 +6189,7 @@ class TwoStageShortFlashPeeler:
                         q_init=q_L,
                     )
                     if self.brace.active:
-                        self.brace.release(step_cb, hold_other_arm_q=q_L)
+                        self._release_brace_safe(step_cb, hold_other_arm_q=q_L)
                 else:
                     if need_fwd_shoulder_clear:
                         q_L = self.env.get_arm_qpos("L").copy()
@@ -5736,7 +6284,7 @@ class TwoStageShortFlashPeeler:
                         lift_high=(int(self.env.get_seam_state("pos_y")["intact"]) > 0),
                     )
                     if self.brace.active:
-                        self.brace.release(step_cb, hold_other_arm_q=q_L)
+                        self._release_brace_safe(step_cb, hold_other_arm_q=q_L)
 
         seam_final = self.env.get_seam_state("pos_y")
         if int(seam_final["intact"]) > 0:

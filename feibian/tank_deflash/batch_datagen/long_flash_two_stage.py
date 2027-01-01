@@ -1132,6 +1132,9 @@ class TwoStageLongFlashPeeler:
         stall_ticks_s1 = 0
         s1_stalled_c1 = False
         s1_soft_streak = 0
+        s1_col13_stall_ticks = 0
+        s1_col13_bev_hist: list[float] = []
+        s1_col13_slip_latched = False
         resist_s1 = 0.0
         peak_fm_s1 = 0.0
         s1_ear_fms: list[float] = []
@@ -1304,6 +1307,58 @@ class TwoStageLongFlashPeeler:
                         eff_wp[0] = min(float(eff_wp[0]), 0.255)
                         eff_wp[1] = min(float(eff_wp[1]), -0.58)
                         eff_wp[2] = max(float(eff_wp[2]), 0.62 if wp_i == 2 else 0.72)
+                if (
+                    is_90cm
+                    and clip1_done
+                    and wp_i >= 2
+                    and int(sm["ear_broken"]) == 8
+                    and sm["active_cols"]
+                    and max(sm["active_cols"]) >= 13
+                ):
+                    if max(sm["active_cols"]) == 13:
+                        s1_col13_stall_ticks += 1
+                        p_l_s1_w, r_l_s1_w = self.env.get_site_pose(
+                            self.env.tcp_site_id["L"]
+                        )
+                        bev_x_s1 = float(
+                            (
+                                r_tk.T
+                                @ (
+                                    p_l_s1_w
+                                    + r_l_s1_w @ SILICONE_BEVEL_OFFSET_IN_TCP
+                                    - p_tk
+                                )
+                            )[0]
+                        )
+                        s1_col13_bev_hist.append(bev_x_s1)
+                        if (
+                            s1_col13_stall_ticks >= 20
+                            and len(s1_col13_bev_hist) > 10
+                            and (
+                                (s1_col13_bev_hist[-11] - bev_x_s1) >= 0.0020
+                                or tfn_l < 20.0
+                            )
+                        ):
+                            s1_col13_slip_latched = True
+                    else:
+                        s1_col13_stall_ticks = 0
+                        s1_col13_bev_hist.clear()
+                        s1_col13_slip_latched = False
+                else:
+                    s1_col13_stall_ticks = 0
+                    s1_col13_bev_hist.clear()
+                    s1_col13_slip_latched = False
+                if (
+                    self._s1_far_north
+                    and s1_stiff_live >= 0.5
+                    and s1_col13_slip_latched
+                ):
+                    # When col 13 stalls after Clip 1 pops while the L bevel is
+                    # actively sliding West off long_X_B (or brace preload drops
+                    # below 20 N), pull South-Outward so col 13 snaps before CCW spin.
+                    eff_wp[0] = min(float(eff_wp[0]), 0.21)
+                    eff_wp[1] = min(float(eff_wp[1]), -0.60)
+                    eff_wp[2] = max(float(eff_wp[2]), 0.68)
                 if far_ne_ear_start and wp_i in (2, 3) and (not clip1_done):
                     eff_wp[0] = min(float(eff_wp[0]), 0.235)
                 if wp_i >= 2:
@@ -1394,7 +1449,22 @@ class TwoStageLongFlashPeeler:
                     v_sc = min(v_sc, 0.30 + 0.05 * resist_s1)
                 if wp_i >= 2 and fm < 45.0 and float(jaw_now["total_force_n"]) < 140.0:
                     v_sc = min(v_sc, 0.35)
-                if wp_i >= 2 and tfn_l < 27.0 and fm > 18.0:
+                tfn_l_min_s1 = (
+                    20.0
+                    if (
+                        is_90cm
+                        and self._s1_far_north
+                        and clip1_done
+                        and s1_stiff_live >= 0.5
+                        and s1_col13_slip_latched
+                        and tilt < 0.30
+                        and int(sm["ear_broken"]) == 8
+                        and sm["active_cols"]
+                        and max(sm["active_cols"]) == 13
+                    )
+                    else 27.0
+                )
+                if wp_i >= 2 and tfn_l < tfn_l_min_s1 and fm > 18.0:
                     v_sc = min(v_sc, 0.06)
                 if is_90cm:
                     if tfn_l > 44.0:
@@ -1613,6 +1683,7 @@ class TwoStageLongFlashPeeler:
                     self.brace._anchor_local_3 = s1_anchor_base + np.array(
                         [dx_bias, 0.0, 0.0], dtype=np.float64
                     )
+
                 brace_hold(
                     fm=(None if tilt > 1.80 else fm),
                     fw=(s1_fw_gain * shear_alpha) * fw,
@@ -2304,7 +2375,7 @@ class TwoStageLongFlashPeeler:
 
         def _find_reland_target(
             q_seed: np.ndarray, check_flex: bool
-        ) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        ) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
             p_tk_rc_y = float(self.env.data.xpos[task.tank_body][1])
             _, _, yaw_rc_now, _ = self.env.get_tank_pose_se2()
             south_shifted_rc = (
@@ -2354,6 +2425,22 @@ class TwoStageLongFlashPeeler:
                 )
                 cand_fwds_list.append(_normalize(rz_rc @ fwd_rc, fwd_rc))
             cand_fwds = tuple(cand_fwds_list)
+
+            def _is_valid_reland(pos_err_m: float, det_chk: dict[str, float]) -> bool:
+                return (
+                    pos_err_m <= 0.018
+                    and det_chk["d_torso"] >= 0.022
+                    and det_chk["d_self"] >= 0.010
+                    and det_chk["d_other_arm"] >= 0.012
+                    and det_chk["d_tank_non_hand"] >= 0.008
+                    and det_chk["d_tank_metal"] >= 0.001
+                    and det_chk["d_conveyor"] >= 0.010
+                    and det_chk["d_table"] >= 0.010
+                    and ((not check_flex) or det_chk.get("d_flex", 1.0) >= 0.006)
+                )
+
+            # Pass 1: preserve local branch from q_seed (zero branch jump when torso-safe).
+            hits_rc: list[tuple[np.ndarray, np.ndarray]] = []
             for c_xy in cand_xys:
                 hit_c = self.env.raycast_tank_surface_local(
                     c_xy[0], c_xy[1], normal_out=True
@@ -2361,6 +2448,7 @@ class TwoStageLongFlashPeeler:
                 if hit_c is None:
                     continue
                 p_s, n_s = hit_c
+                hits_rc.append((p_s, n_s))
                 for c_fwd in cand_fwds:
                     rot_c = self.ik.bevel_brace_orientation(
                         n_s,
@@ -2404,32 +2492,79 @@ class TwoStageLongFlashPeeler:
                         allow_tank_contact=True,
                         avoid_flex_sides=("neg_y",) if check_flex else (),
                     )
+                    if _is_valid_reland(float(ik_c.pos_err_m), det_c):
+                        return True, p_t, n_s, rot_c, ik_c.q.copy(), False
+
+            # Pass 2 fallback: when local branch is torso-pinched, search CCW elbow-out
+            # hints (50..100 deg) with upright reseed and pick maximum torso clearance.
+            cand_fwds_ccw = [
+                _normalize(
+                    math.cos(math.radians(a)) * u_fwd
+                    + math.sin(math.radians(a)) * u_left,
+                    fwd_rc,
+                )
+                for a in (50.0, 62.0, 74.0, 86.0, 100.0)
+            ]
+            best_fb: (
+                tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+            ) = None
+            for p_s, n_s in hits_rc:
+                for c_fwd in cand_fwds_ccw:
+                    rot_c = self.ik.bevel_brace_orientation(
+                        n_s,
+                        "R",
+                        pitch_rad=-math.radians(54.5),
+                        forward_hint=c_fwd,
+                    )
+                    p_t = p_s - rot_c @ SILICONE_BEVEL_OFFSET_IN_TCP
+                    ik_c2 = self.ik.solve_arm_ik(
+                        "R",
+                        p_t,
+                        rot_c,
+                        site_kind="tcp",
+                        q_init=UPRIGHT_ERGO_SEED["R"],
+                        q_ref_bias=None,
+                        rot_weight=0.45,
+                        max_iters=45,
+                        check_clearance=False,
+                        allow_tank_contact=True,
+                        allow_reseed=True,
+                    )
+                    _, det_c2, *_ = self.ik.clearance_breakdown(
+                        ik_c2.q,
+                        "R",
+                        allow_tank_contact=True,
+                        avoid_flex_sides=("neg_y",) if check_flex else (),
+                    )
                     if (
-                        float(ik_c.pos_err_m) <= 0.018
-                        and det_c["d_torso"] >= 0.022
-                        and det_c["d_self"] >= 0.010
-                        and det_c["d_other_arm"] >= 0.012
-                        and det_c["d_tank_non_hand"] >= 0.008
-                        and det_c["d_tank_metal"] >= 0.001
-                        and det_c["d_conveyor"] >= 0.010
-                        and det_c["d_table"] >= 0.010
-                        and ((not check_flex) or det_c.get("d_flex", 1.0) >= 0.006)
+                        _is_valid_reland(float(ik_c2.pos_err_m), det_c2)
+                        and float(det_c2["d_other_arm"]) >= 0.045
                     ):
-                        return True, p_t, n_s, rot_c, ik_c.q.copy()
+                        clr_c = min(
+                            float(det_c2["d_torso"]), float(det_c2["d_other_arm"])
+                        )
+                        if clr_c >= 0.045:
+                            return True, p_t, n_s, rot_c, ik_c2.q.copy(), True
+                        if best_fb is None or clr_c > best_fb[0]:
+                            best_fb = (clr_c, p_t, n_s, rot_c, ik_c2.q.copy())
+            if best_fb is not None:
+                return True, best_fb[1], best_fb[2], best_fb[3], best_fb[4], True
             return (
                 False,
                 np.zeros(3, dtype=np.float64),
                 n_lift,
                 self.brace.rot_target.copy(),
                 q_seed.copy(),
+                False,
             )
 
         # Pre-check BEFORE lifting R so we never abandon R during CLIP_POP.
         p_t0 = np.zeros(3, dtype=np.float64)
         n_s0 = n_lift
         rot_c0 = self.brace.rot_target.copy()
+        used_pass2_0 = False
         if not force_park:
-            can_reland0, p_t0, n_s0, rot_c0, q_ik0 = _find_reland_target(
+            can_reland0, p_t0, n_s0, rot_c0, q_ik0, used_pass2_0 = _find_reland_target(
                 self.env.get_arm_qpos("R").copy(), check_flex=clips_done_rc
             )
             if (not can_reland0) and (not clips_done_rc):
@@ -2583,20 +2718,119 @@ class TwoStageLongFlashPeeler:
             return q_l, q_r_park, False
 
         # Re-raycast live settled tank AFTER Step 1/2 using q_ik0 seed so IK converges cleanly.
-        can_reland, p_tcp_tgt, n_surf, rot_tgt, _ = _find_reland_target(
-            q_ik0, check_flex=clips_done_rc
+        can_reland, p_tcp_tgt, n_surf, rot_tgt, q_ik_reland, used_pass2 = (
+            _find_reland_target(q_ik0, check_flex=clips_done_rc)
         )
         if not can_reland:
             if not clips_done_rc:
                 # Fall back to Step-0 verified target during CLIP_POP rather than parking R.
                 can_reland = True
-                p_tcp_tgt, n_surf, rot_tgt = p_t0, n_s0, rot_c0
+                p_tcp_tgt, n_surf, rot_tgt, q_ik_reland, used_pass2 = (
+                    p_t0,
+                    n_s0,
+                    rot_c0,
+                    q_ik0,
+                    used_pass2_0,
+                )
             else:
                 q_r_park = _park_r_high_east()
                 return q_l, q_r_park, False
 
         # 3. Glide in free air to +34 mm above live p_tcp_tgt (clear of draped ribbon).
         p_hov_rc = p_tcp_tgt + 0.034 * n_surf
+        if used_pass2 or used_pass2_0:
+            self._r_used_pass2 = True
+        if (used_pass2 or used_pass2_0) and float(
+            np.max(np.abs(q_ik_reland - q_r))
+        ) > 0.25:
+            p_hov_js = p_tcp_tgt + 0.046 * n_surf
+            ik_hov_rc = self.ik.solve_arm_ik(
+                "R",
+                p_hov_js,
+                rot_tgt,
+                site_kind="tcp",
+                q_init=q_ik_reland,
+                q_ref_bias=q_ik_reland,
+                rot_weight=0.45,
+                max_iters=35,
+                check_clearance=False,
+                allow_tank_contact=True,
+                allow_reseed=False,
+            )
+            if float(ik_hov_rc.pos_err_m) <= 0.025:
+                q_hov_tgt = ik_hov_rc.q.copy()
+                mid_close = False
+                for a_chk in (0.25, 0.50, 0.75):
+                    q_mid_rc = (1.0 - a_chk) * q_r + a_chk * q_hov_tgt
+                    _, det_mid_rc, *_ = self.ik.clearance_breakdown(
+                        q_mid_rc, "R", allow_tank_contact=False
+                    )
+                    if (
+                        min(
+                            float(det_mid_rc.get("d_tank_hand", 1.0)),
+                            float(det_mid_rc.get("d_tank_non_hand", 1.0)),
+                            float(det_mid_rc.get("d_tank_metal", 1.0)),
+                        )
+                        < 0.012
+                    ):
+                        mid_close = True
+                        break
+                if mid_close:
+                    for _ in range(10):
+                        q_r = self.ik.step_differential_ik(
+                            "R",
+                            np.array([0.0, 0.0, 0.20], dtype=np.float64),
+                            np.zeros(3, dtype=np.float64),
+                            site_kind="tcp",
+                            dt=0.02,
+                            max_dq_rad=0.035,
+                            check_clearance=True,
+                            allow_tank_contact=True,
+                            q_cur=q_r,
+                            rot_weight=0.0,
+                            safe_margin=0.010,
+                        )
+                        self.env.command_arm("R", q_r)
+                        self.env.command_gripper("R", 0.0)
+                        self.env.command_arm("L", q_l)
+                        self.env.command_gripper("L", open_l)
+                        step_cb(phase)
+                for _ in range(45):
+                    dq_js = q_hov_tgt - q_r
+                    max_dq_js = float(np.max(np.abs(dq_js)))
+                    if max_dq_js < 0.025:
+                        break
+                    step_js = dq_js * min(1.0, 0.065 / max_dq_js)
+                    q_r_cand = q_r + step_js
+                    _, det_js, *_ = self.ik.clearance_breakdown(
+                        q_r_cand, "R", allow_tank_contact=True
+                    )
+                    _, det_js_cur, *_ = self.ik.clearance_breakdown(
+                        q_r, "R", allow_tank_contact=True
+                    )
+                    d_tor_js = float(det_js.get("d_torso", 1.0))
+                    d_tor_cur = float(det_js_cur.get("d_torso", 1.0))
+                    if (
+                        (d_tor_js < 0.006 and d_tor_js < d_tor_cur - 0.001)
+                        or float(det_js.get("d_self", 1.0)) < 0.008
+                        or float(det_js.get("d_other_arm", 1.0)) < 0.006
+                        or float(det_js.get("d_tank_non_hand", 1.0)) < 0.006
+                        or float(det_js.get("d_table", 1.0)) < 0.006
+                    ):
+                        break
+                    q_r = q_r_cand
+                    self.env.command_arm("R", q_r)
+                    self.env.command_gripper("R", 0.0)
+                    self.env.command_arm("L", q_l)
+                    self.env.command_gripper("L", open_l)
+                    step_cb(phase)
+                for _ in range(4):
+                    self.env.command_arm("R", q_r)
+                    self.env.command_gripper("R", 0.0)
+                    self.env.command_arm("L", q_l)
+                    self.env.command_gripper("L", open_l)
+                    step_cb(phase)
+                q_r = self.env.get_arm_qpos("R").copy()
         for _ in range(18):
             p_cur_r, r_cur_r = self.env.get_site_pose(self.env.tcp_site_id["R"])
             err_h = p_hov_rc - p_cur_r
@@ -3744,11 +3978,16 @@ class TwoStageLongFlashPeeler:
         r_pin_cam_streak = 0
         r_float_oa_streak = 0
         r_air_gap_ticks = 0
+        s2_stiff_zb_ticks = 0
+        s2_stiff_zb_bail = False
+        self._s2_last_zb_bail = False
         is_90cm_mit_s2 = (
             self.env.station_spec.kind == StationKind.FRONT_90CM
             and self.env.control_mode == ControlMode.MIT_PHASE4
         )
         for wp_i, (wp_l, v_nom, fs, fc) in enumerate(eff_wps):
+            if s2_stiff_zb_bail:
+                break
             lost_ticks = 0
             wp_budget = 240 if (obs_stiff >= 0.5 and wp_i <= 2) else 180
             for _ in range(wp_budget):
@@ -3785,13 +4024,18 @@ class TwoStageLongFlashPeeler:
                     if (
                         (not need_cam_park)
                         and clips_now_rc
-                        and obs_stiff >= 0.5
-                        and intact_cur <= 4
+                        and (
+                            (obs_stiff >= 0.5 and intact_cur <= 4)
+                            or getattr(self, "_r_used_pass2", False)
+                        )
                     ):
                         _, det_r_oa_c, *_ = self.ik.clearance_breakdown(
                             self.env.data, "L", allow_tank_contact=True
                         )
-                        if float(det_r_oa_c.get("d_other_arm", 1.0)) < 0.018:
+                        d_oa_c = float(det_r_oa_c.get("d_other_arm", 1.0))
+                        if d_oa_c < (
+                            0.018 if (obs_stiff >= 0.5 and intact_cur <= 4) else 0.012
+                        ):
                             need_cam_park = True
                     if (
                         (not need_cam_park)
@@ -3900,6 +4144,44 @@ class TwoStageLongFlashPeeler:
                 # above 43 N (pre-clip) / 41 N (post-clip) for >=4-5 ticks, or remain deadlocked
                 # at tilt >= 1.35 deg & fm >= 30 N for >=25 ticks (0.50 s) without breaking.
                 seam_just_broke = intact_cur < prev_intact_s2
+                if (
+                    is_90cm_mit_s2
+                    and (not clips_done)
+                    and obs_stiff >= 0.5
+                    and col >= 10
+                    and intact_cur == intact_at_clamp
+                    and fm >= 36.0
+                ):
+                    s2_stiff_zb_ticks += 1
+                    if s2_stiff_zb_ticks >= 160:
+                        # Zero-break stiff CLIP_POP bailout: unwind L before the
+                        # tank drags out of reach so _run_stage2 regrasps the East tip.
+                        for _ in range(24):
+                            fw_zb, _ = _ext_wrench_world(self.env, "L")
+                            fm_zb = float(np.linalg.norm(fw_zb))
+                            if fm_zb <= 8.0:
+                                break
+                            q_l = q_l + 0.35 * (self.env.get_arm_qpos("L") - q_l)
+                            self.env.command_arm("L", q_l)
+                            self.env.command_gripper("L", open_l)
+                            if (
+                                self.brace.active
+                                and float(self.env.get_tank_pose_se2()[3]) > 0.30
+                            ):
+                                self.brace._contact_q = self.env.get_arm_qpos(
+                                    "R"
+                                ).copy()
+                                self.brace._force_cmd_n = min(
+                                    self.brace._force_cmd_n, 16.0
+                                )
+                            brace_hold(f_ov=16.0)
+                            step_cb(SkillPhase.CLIP_POP)
+                        s2_stiff_zb_bail = True
+                        self._s2_last_zb_bail = True
+                        self._s2_any_zb_bail = True
+                        break
+                elif intact_cur < intact_at_clamp or clips_done:
+                    s2_stiff_zb_ticks = 0
                 if seam_just_broke:
                     if not (
                         clips_done and float(fw[2]) > 0.72 * max(fm, 1.0) and fm > 52.0
@@ -5611,7 +5893,7 @@ class TwoStageLongFlashPeeler:
                     < (
                         66.0
                         if int(self.env.get_seam_state("neg_y")["intact"]) <= 4
-                        else 56.0
+                        else (72.0 if getattr(self, "_s2_any_zb_bail", False) else 56.0)
                     )
                 )
                 else self.cfg.stage2_max_regrasps
@@ -5867,9 +6149,16 @@ class TwoStageLongFlashPeeler:
             ac_rem = list(self.env.get_seam_state("neg_y")["active_cols"])
             if not ac_rem:
                 break
-            rcol = self._select_stage2_col(
-                ac_rem, exclude=tried_cols, obs_stiff=obs_stiff
-            )
+            if (
+                getattr(self, "_s2_last_zb_bail", False)
+                and max(ac_rem) >= 12
+                and max(ac_rem) not in tried_cols
+            ):
+                rcol = max(ac_rem)
+            else:
+                rcol = self._select_stage2_col(
+                    ac_rem, exclude=tried_cols, obs_stiff=obs_stiff
+                )
             tried_cols.add(rcol)
             s2_rem_wps = (
                 s2_wps
@@ -6012,7 +6301,11 @@ class TwoStageLongFlashPeeler:
                 # R never pins the detached ribbon or spikes brace/non-hand contacts on drop.
                 self.brace._contact_q = self.env.get_arm_qpos("R").copy()
                 self.brace._force_cmd_n = min(self.brace._force_cmd_n, 14.0)
-                for k_rel in range(18):
+                r_floating_cd = (
+                    float(task._filtered_tank_fn.get("R", 0.0)) < 2.0
+                    and float(self.env.get_tank_pose_se2()[3]) < 0.35
+                )
+                for k_rel in range(0 if r_floating_cd else 18):
                     _, _, _, t_rel = self.env.get_tank_pose_se2()
                     fr_rel, _ = _ext_wrench_world(self.env, "R")
                     self.env.command_arm("L", q_l)
@@ -6065,6 +6358,20 @@ class TwoStageLongFlashPeeler:
                         rot_weight=0.05,
                         safe_margin=0.012,
                     )
+                    if r_floating_cd:
+                        q_r_bleed_cd = self.ik.step_differential_ik(
+                            "R",
+                            np.array([0.0, 0.0, 0.25], dtype=np.float64),
+                            np.zeros(3, dtype=np.float64),
+                            site_kind="tcp",
+                            dt=0.02,
+                            max_dq_rad=0.035,
+                            check_clearance=True,
+                            allow_tank_contact=False,
+                            q_cur=q_r_bleed_cd,
+                            rot_weight=0.0,
+                            safe_margin=0.012,
+                        )
                     self.env.command_arm("L", q_l_yield[0])
                     self.env.command_gripper("L", open_l_cd[0])
                     self.env.command_arm("R", q_r_bleed_cd)
@@ -6591,6 +6898,8 @@ class TwoStageLongFlashPeeler:
                 else _normalize(0.94 * u_fwd - 0.34 * u_left)
             )
             self._brace_recentering = False
+            self._r_used_pass2 = False
+            self._s2_any_zb_bail = False
             self._l_steer_ticks = 0
             self.brace.engage(
                 "L",
