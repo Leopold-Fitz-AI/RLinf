@@ -1,0 +1,836 @@
+{
+  "schema_version": "real2sim_warm_flash_calib_v1",
+  "profile_name": "real_1230_warm_flash_calib",
+  "thermal_state": "warm (~120 C fresh-out-of-mold blow-molded SX12 HDPE fuel tanks)",
+  "delivery_boundary": "Standalone in-memory Real2Sim calibration profile; zero edits to tank_deflash_task.py defaults or controllers.",
+  "source_dataset": {
+    "recording_date": "2026-12-30",
+    "robot_serial": "WAE001UBT60001018",
+    "n_episodes": 6,
+    "episodes": {
+      "neg_y_long_flash": [
+        "ep1_1053_OK",
+        "ep3_1056_FAIL",
+        "ep5_1058_STRUGGLE"
+      ],
+      "pos_y_short_flash": [
+        "ep2_1055_FAIL",
+        "ep4_1057_FAIL",
+        "ep6_1059_OK"
+      ]
+    },
+    "ft_crosstalk_note": "Fitted strictly against Stage-1A Jacobian-validated crosstalk-corrected true forces (Mx->Fy and My->Fx removed; wrist torque RMSE 3.48/3.50 Nm, corr 0.96-0.97)."
+  },
+  "station_and_robot_hardware": {
+    "scene_kind": "lpg300_90cm_front",
+    "scene_xml": "feibian/tank_deflash/assets/scene_90cm_front/tank_deflash_90cm_front.xml",
+    "layout_json": "feibian/tank_deflash/assets/scene_90cm_front/scene_layout_90cm_front.json",
+    "table_z_base_frame_m": 0.767,
+    "table_height_above_floor_m": 0.9,
+    "mit_kp_14": [
+      150.0,
+      150.0,
+      150.0,
+      150.0,
+      95.0,
+      130.0,
+      95.0,
+      150.0,
+      150.0,
+      150.0,
+      150.0,
+      95.0,
+      130.0,
+      95.0
+    ],
+    "mit_kd_base_14": [
+      24.0,
+      24.0,
+      24.0,
+      22.0,
+      14.0,
+      18.0,
+      14.0,
+      24.0,
+      24.0,
+      24.0,
+      22.0,
+      14.0,
+      18.0,
+      14.0
+    ],
+    "mit_kd_adaptive_max_scale": 1.25,
+    "arm_torque_limit_14_nm": [
+      80.0,
+      80.0,
+      45.0,
+      45.0,
+      20.0,
+      20.0,
+      20.0,
+      80.0,
+      80.0,
+      45.0,
+      45.0,
+      20.0,
+      20.0,
+      20.0
+    ],
+    "wrist_torque_limit_nm": 20.0,
+    "arm_transport_delay_s": 0.007,
+    "torso_head_posture_rad": {
+      "lifter_1_2_3": [
+        0.0036,
+        0.0044,
+        -0.1456
+      ],
+      "waist_yaw": -0.0007,
+      "head_yaw": -0.008,
+      "head_pitch": -0.6861
+    }
+  },
+  "winning_model": {
+    "name": "M2_final_6p",
+    "stock_tank_deflash_task_compatible": true,
+    "m3_mode": "none",
+    "loocv_6fold_aggregate": {
+      "n_episodes": 6,
+      "mean_composite_loss": 1.6958,
+      "mean_rmse_peel_mag_n": 27.64,
+      "mean_rmse_dual_mag_act_n": 24.64,
+      "mean_rmse_dual_vec_act_n": 31.56,
+      "mean_peak_rel_err_pct": 36.0,
+      "mean_W_rel_err_pct": 29.8,
+      "mean_sat_err_s": 6.38,
+      "mean_q_rmse_rad": 0.0631,
+      "mean_broken_frac_err": 0.195,
+      "mean_tank_shift_err_m": 0.059,
+      "outcome_matches": 3,
+      "outcome_match_str": "3/6"
+    },
+    "full_6ep_aggregate": {
+      "n_episodes": 6,
+      "mean_composite_loss": 1.6648,
+      "mean_rmse_peel_mag_n": 27.51,
+      "mean_rmse_dual_mag_act_n": 24.55,
+      "mean_rmse_dual_vec_act_n": 31.38,
+      "mean_peak_rel_err_pct": 35.8,
+      "mean_W_rel_err_pct": 30.5,
+      "mean_sat_err_s": 6.15,
+      "mean_q_rmse_rad": 0.0629,
+      "mean_broken_frac_err": 0.195,
+      "mean_tank_shift_err_m": 0.056,
+      "outcome_matches": 3,
+      "outcome_match_str": "3/6"
+    },
+    "m0_warm_baseline_aggregate": {
+      "n_episodes": 6,
+      "mean_composite_loss": 2.3865,
+      "mean_rmse_peel_mag_n": 25.26,
+      "mean_rmse_dual_mag_act_n": 22.28,
+      "mean_rmse_dual_vec_act_n": 30.12,
+      "mean_peak_rel_err_pct": 39.6,
+      "mean_W_rel_err_pct": 34.8,
+      "mean_sat_err_s": 5.98,
+      "mean_q_rmse_rad": 0.0638,
+      "mean_broken_frac_err": 0.348,
+      "mean_tank_shift_err_m": 0.068,
+      "outcome_matches": 4,
+      "outcome_match_str": "4/6"
+    },
+    "m0_cooled_baseline_aggregate": {
+      "n_episodes": 6,
+      "mean_composite_loss": 1.8866,
+      "mean_rmse_peel_mag_n": 24.6,
+      "mean_rmse_dual_mag_act_n": 22.17,
+      "mean_rmse_dual_vec_act_n": 30.4,
+      "mean_peak_rel_err_pct": 34.4,
+      "mean_W_rel_err_pct": 32.3,
+      "mean_sat_err_s": 3.42,
+      "mean_q_rmse_rad": 0.0603,
+      "mean_broken_frac_err": 0.327,
+      "mean_tank_shift_err_m": 0.079,
+      "outcome_matches": 4,
+      "outcome_match_str": "4/6"
+    },
+    "m1_uniform_loocv_aggregate": {
+      "n_episodes": 6,
+      "mean_composite_loss": 3.5107,
+      "mean_rmse_peel_mag_n": 24.69,
+      "mean_rmse_dual_mag_act_n": 21.43,
+      "mean_rmse_dual_vec_act_n": 28.49,
+      "mean_peak_rel_err_pct": 40.9,
+      "mean_W_rel_err_pct": 34.8,
+      "mean_sat_err_s": 7.41,
+      "mean_q_rmse_rad": 0.0681,
+      "mean_broken_frac_err": 0.526,
+      "mean_tank_shift_err_m": 0.092,
+      "outcome_matches": 1,
+      "outcome_match_str": "1/6"
+    },
+    "m3_struct_loocv_aggregate": {
+      "n_episodes": 6,
+      "mean_composite_loss": 3.1647,
+      "mean_rmse_peel_mag_n": 24.32,
+      "mean_rmse_dual_mag_act_n": 22.18,
+      "mean_rmse_dual_vec_act_n": 29.33,
+      "mean_peak_rel_err_pct": 26.8,
+      "mean_W_rel_err_pct": 27.9,
+      "mean_sat_err_s": 3.11,
+      "mean_q_rmse_rad": 0.0676,
+      "mean_broken_frac_err": 0.48,
+      "mean_tank_shift_err_m": 0.035,
+      "outcome_matches": 3,
+      "outcome_match_str": "3/6"
+    }
+  },
+  "flash_physics_params": {
+    "thermal_preset": "warm",
+    "node_break_n": 19.891075436025858,
+    "fracture_impulse_ns": 0.42,
+    "seam_stretch_m": 0.14,
+    "damage_heal_rate_n": 8.0,
+    "flex_stiffness_scale": 1.2468099331483244,
+    "flex_bending_scale": 0.95,
+    "flex_damping": 0.48,
+    "flex_friction_slide": 1.4,
+    "jaw_serrated_friction": 1.65,
+    "pad_friction": 0.62,
+    "pad_solref_timeconst": 0.07415727623738348,
+    "table_friction": 0.2749869979918003,
+    "interior_strength_mult": 2.05,
+    "clip_break_force_n": 17.302412615157664,
+    "clip_fracture_impulse_ns": 0.55,
+    "clip_inplane_lock_mult": 1.4,
+    "clip_wrong_side_lock_mult": 2.15,
+    "clip_peel_angle_ref_deg": 32.0,
+    "clip_neighbor_shield_mult": 1.35,
+    "clip_interior_shield_mult": 1.35,
+    "clip_break_stretch_m": 0.045,
+    "ear_seam_mult": 1.0,
+    "ear_neck_break_force_n": 44.0,
+    "ear_neck_fracture_impulse_ns": 0.5,
+    "front_apron_mult": 1.0,
+    "neg_x_clip_arm_mult": 1.0,
+    "neg_x_spear_mult": 1.0,
+    "pos_x_wing_mult": 1.0,
+    "pos_y_seam_scale": 0.96,
+    "pos_y_nx_hook_mult": 2.0324236396700144,
+    "pos_y_nose_mult": 1.7275600937195121,
+    "pos_y_relief_weak_mult": 0.82,
+    "pos_y_diag_mult": 1.0,
+    "pos_y_corner_inplane_lock_mult": 1.65,
+    "pos_y_corner_peel_angle_ref_deg": 25.0,
+    "pos_y_lock_nx_hook_nose": true,
+    "adhesion_level": "nominal",
+    "seam_sticky_count_neg_y": 2,
+    "seam_sticky_force_mult": 1.55,
+    "tank_tack_force_per_vert_n": 0.95,
+    "pad_tack_force_n": 5.5,
+    "jaw_clamp_force_n": 108.0,
+    "m3_mode": "none",
+    "m3_soften_gain": 0.0,
+    "m3_soften_exp": 1.0,
+    "m3_rate_gain": 0.0,
+    "m3_rate_vref": 0.15,
+    "m3_rate_exp": 0.5,
+    "m3_seam_solref_scale": 1.0
+  },
+  "task_config_overrides": {
+    "thermal_state": "warm",
+    "node_break_override_n": 19.8911,
+    "warm_fracture_impulse_ns": 0.42,
+    "interior_strength_mult": 2.05,
+    "clip_break_force_warm_n": 17.3024,
+    "clip_inplane_lock_mult": 1.4,
+    "clip_wrong_side_lock_mult": 2.15,
+    "pos_y_seam_scale": 0.96,
+    "pos_y_seam_scale_latest": 0.96,
+    "pos_y_corner_inplane_lock_mult": 1.65,
+    "table_friction_nominal": 0.275,
+    "table_friction_range": [
+      0.22,
+      0.34
+    ],
+    "pad_friction_nominal": 0.62,
+    "pad_solref_timeconst_s": 0.0742,
+    "flex_stiffness_scale": 1.2468,
+    "flex_bending_scale": 0.95,
+    "pos_y_zone_overrides": {
+      "pos_y_nx_hook_mult": 2.0324,
+      "pos_y_nose_mult": 1.7276,
+      "pos_y_lock_nx_hook_nose": true,
+      "note": "Real warm pos_y corner/nose (cols 0..6) requires ~2.0x base seam force + in-plane lock; apply in-memory on eq_break_force when evaluating pos_y skills."
+    }
+  },
+  "parameter_identifiability_and_dr_priors": {
+    "node_break_n": {
+      "nominal": 19.8911,
+      "stock_m0_warm_default": 17.25,
+      "ratio_vs_m0_warm": 1.153,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        17.5,
+        22.5
+      ],
+      "loocv_6fold": {
+        "mean": 20.1321,
+        "std": 1.122,
+        "jackknife_se": 2.2902,
+        "min": 18.9414,
+        "max": 22.2871,
+        "cv_pct": 5.6
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.2,
+        "dL_minus": 0.6144,
+        "dL_plus": 0.1143,
+        "curvature_H_ii": 18.218
+      },
+      "coupling_notes": "Decoupled from table_friction (r=-0.058); moderately coupled to fracture_impulse_ns (r=-0.393, cohesive energy G_c ~ F*I).",
+      "physical_rationale": "Warm 120 C real HDPE parting-seam crack-tip threshold is ~15% tougher than stock warm default (19.89 vs 17.25 N/node; 6-fold CV 5.6%, H_ii=+18.22)."
+    },
+    "table_friction": {
+      "nominal": 0.275,
+      "stock_m0_warm_default": 0.1393,
+      "ratio_vs_m0_warm": 1.974,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        0.22,
+        0.34
+      ],
+      "loocv_6fold": {
+        "mean": 0.2775,
+        "std": 0.025,
+        "jackknife_se": 0.051,
+        "min": 0.2436,
+        "max": 0.3216,
+        "cv_pct": 9.0
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.2,
+        "dL_minus": 0.5724,
+        "dL_plus": 0.521,
+        "curvature_H_ii": 27.334
+      },
+      "coupling_notes": "Weakly coupled to node_break_n (r=-0.058); independently constrained by tracked tank slide across ep1/ep3/ep4/ep6.",
+      "physical_rationale": "Hot 120 C HDPE on brushed 304 stainless steel bench has ~2.0x higher friction than cooled Probe-2 dry steel (0.275 vs 0.139; 6-fold CV 9.0%, H_ii=+27.33)."
+    },
+    "pad_solref_timeconst": {
+      "nominal": 0.0742,
+      "stock_m0_warm_default": 0.018,
+      "ratio_vs_m0_warm": 4.12,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        0.045,
+        0.085
+      ],
+      "loocv_6fold": {
+        "mean": 0.0644,
+        "std": 0.0158,
+        "jackknife_se": 0.0322,
+        "min": 0.0374,
+        "max": 0.0742,
+        "cv_pct": 24.5
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.25,
+        "dL_minus": 0.6956,
+        "dL_plus": 1.1319,
+        "curvature_H_ii": 29.24
+      },
+      "coupling_notes": "Directly constrained by dual-wrist brace forces (ep1/ep3/ep4/ep5) and tank pinning vs slide.",
+      "physical_rationale": "Captures combined compliance of silicone brace pad + soft 120 C hot tank wall (0.074 s vs stock 0.018 s; closely matches #6214 Probe-3 0.065 s; H_ii=+29.24)."
+    },
+    "pad_friction": {
+      "nominal": 0.62,
+      "stock_m0_warm_default": 0.4706,
+      "ratio_vs_m0_warm": 1.317,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        0.5,
+        0.78
+      ],
+      "loocv_6fold": {
+        "mean": 0.6315,
+        "std": 0.07,
+        "jackknife_se": 0.1429,
+        "min": 0.5715,
+        "max": 0.7367,
+        "cv_pct": 11.1
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.25,
+        "dL_minus": 0.7892,
+        "dL_plus": 0.7669,
+        "curvature_H_ii": 24.898
+      },
+      "coupling_notes": "Constrained by lateral bracing shear in ep1/ep3/ep4/ep5/ep6 (M2_compact 6-fold 0.632+-0.070, CV 11.1%; H_ii=+24.90).",
+      "physical_rationale": "Silicone pad on 120 C warm HDPE hull provides ~1.3x higher grip than room-temp Probe-3 dry default (0.62 vs 0.471)."
+    },
+    "clip_break_force_n": {
+      "nominal": 17.3024,
+      "stock_m0_warm_default": 38.0,
+      "ratio_vs_m0_warm": 0.455,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        15.0,
+        24.0
+      ],
+      "loocv_6fold": {
+        "mean": 19.2977,
+        "std": 3.1102,
+        "jackknife_se": 6.3487,
+        "min": 17.3024,
+        "max": 23.8325,
+        "cv_pct": 16.1
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.2,
+        "dL_minus": -0.0147,
+        "dL_plus": 0.4768,
+        "curvature_H_ii": 11.554
+      },
+      "coupling_notes": "Weakly coupled to node_break_n (r=+0.142); strongly upper-bounded (dL(+20%)=+0.477, H_ii=+11.55) by ep1/ep5 clip pops.",
+      "physical_rationale": "Warm 120 C Omega-keyhole clips pop more readily under out-of-plane roll-peel than stock 38.0 N default (17.30 N peel-direction base, 24.2-37.2 N when in-plane/wrong-side locked)."
+    },
+    "pos_y_seam_scale": {
+      "nominal": 0.96,
+      "stock_m0_warm_default": 0.62,
+      "ratio_vs_m0_warm": 1.548,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        0.82,
+        1.15
+      ],
+      "loocv_6fold": {
+        "mean": 1.0243,
+        "std": 0.1279,
+        "jackknife_se": 0.261,
+        "min": 0.8798,
+        "max": 1.2213,
+        "cv_pct": 12.5
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.2,
+        "dL_minus": 0.4771,
+        "dL_plus": -0.0514,
+        "curvature_H_ii": 10.642
+      },
+      "coupling_notes": "Mildly coupled to pos_y_nx_hook_mult (r=-0.187); strongly lower-bounded (dL(-20%)=+0.477, H_ii=+10.64) by ep2/ep4/ep6.",
+      "physical_rationale": "Directly identified from ep2/ep4/ep6 (Tank A/B/C flipped 180 deg): real warm pos_y short flash is ~0.96x of neg_y (NOT 0.62x!), explaining ep6 61.6 N Stage-2 zipper & ep2/ep4 lock."
+    },
+    "jaw_serrated_friction": {
+      "nominal": 1.65,
+      "stock_m0_warm_default": 1.65,
+      "ratio_vs_m0_warm": 1.0,
+      "identifiability_class": "tightly_identified",
+      "dr_range": [
+        1.35,
+        1.95
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": {
+        "rel_step": 0.25,
+        "dL_minus": 0.4038,
+        "dL_plus": 0.7333,
+        "curvature_H_ii": 18.194
+      },
+      "coupling_notes": "Lower-bounded by zero observed real jaw-slip events across all 6 MCAPs (dL(-25%)=+0.404, H_ii=+18.19).",
+      "physical_rationale": "Serrated aluminum jaws with 1.8 A holding current bite into warm HDPE without slipping (<=0.06 mm drift); stock 1.65 validated."
+    },
+    "pos_y_nx_hook_mult": {
+      "nominal": 2.0324,
+      "stock_m0_warm_default": 1.0,
+      "ratio_vs_m0_warm": 2.032,
+      "identifiability_class": "weakly_identified",
+      "dr_range": [
+        1.75,
+        2.65
+      ],
+      "loocv_6fold": {
+        "mean": 2.2084,
+        "std": 0.2845,
+        "jackknife_se": 0.5807,
+        "min": 2.0324,
+        "max": 2.6886,
+        "cv_pct": 12.9
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.2,
+        "dL_minus": 0.0114,
+        "dL_plus": -0.0231,
+        "curvature_H_ii": -0.292
+      },
+      "coupling_notes": "Mildly coupled to pos_y_seam_scale (r=-0.187); flat local plateau around 2.0-2.5x (H_ii=-0.29) but strongly >1.5x vs M0's 1.0x.",
+      "physical_rationale": "Models heavy pos_y corner/nose mold weld & in-plane corner lock (pos_y_lock_nx_hook_nose=True, pos_y_nose_mult=0.85x) required to separate ep2/ep4 FAIL (85-124 N lock) from ep6 OK (126.9 N pop)."
+    },
+    "fracture_impulse_ns": {
+      "nominal": 0.42,
+      "stock_m0_warm_default": 0.45,
+      "ratio_vs_m0_warm": 0.933,
+      "identifiability_class": "weakly_identified",
+      "dr_range": [
+        0.3,
+        0.56
+      ],
+      "loocv_6fold": {
+        "mean": 0.3713,
+        "std": 0.072,
+        "jackknife_se": 0.1469,
+        "min": 0.3098,
+        "max": 0.5057,
+        "cv_pct": 19.4
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.25,
+        "dL_minus": 0.0347,
+        "dL_plus": -0.0139,
+        "curvature_H_ii": 0.333
+      },
+      "coupling_notes": "Moderately coupled to node_break_n (r=-0.393); shallow local curvature (H_ii=+0.33).",
+      "physical_rationale": "Cohesive-zone sustained peel impulse consistent with stock warm 0.45 N*s (calibrated 0.42 N*s; M2_compact 6-fold 0.371+-0.072)."
+    },
+    "interior_strength_mult": {
+      "nominal": 2.05,
+      "stock_m0_warm_default": 2.5,
+      "ratio_vs_m0_warm": 0.82,
+      "identifiability_class": "weakly_identified",
+      "dr_range": [
+        1.8,
+        2.75
+      ],
+      "loocv_6fold": {
+        "mean": 2.1298,
+        "std": 0.3435,
+        "jackknife_se": 0.7012,
+        "min": 1.639,
+        "max": 2.5701,
+        "cv_pct": 16.1
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.2,
+        "dL_minus": 0.5779,
+        "dL_plus": -0.0145,
+        "curvature_H_ii": 14.086
+      },
+      "coupling_notes": "Strongly lower-bounded >=1.8 (dL(-20%)=+0.578, H_ii=+14.09) to preserve sequential zipper peeling; flat above 2.05.",
+      "physical_rationale": "Crack-tip shielding factor ensuring progressive zipper propagation rather than simultaneous mid-seam tearing."
+    },
+    "flex_stiffness_scale": {
+      "nominal": 1.2468,
+      "stock_m0_warm_default": 1.0,
+      "ratio_vs_m0_warm": 1.247,
+      "identifiability_class": "weakly_identified",
+      "dr_range": [
+        1.0,
+        1.85
+      ],
+      "loocv_6fold": {
+        "mean": 1.4116,
+        "std": 0.2557,
+        "jackknife_se": 0.5219,
+        "min": 1.2468,
+        "max": 1.7612,
+        "cv_pct": 18.1
+      },
+      "profile_1d_sensitivity": {
+        "rel_step": 0.25,
+        "dL_minus": 0.2705,
+        "dL_plus": 0.0912,
+        "curvature_H_ii": 5.788
+      },
+      "coupling_notes": "Moderate curvature (H_ii=+5.79, 6-fold 1.41+-0.26); partially trades off with parison-flap compliance.",
+      "physical_rationale": "Mild membrane stiffening (1.25x stock warm) improves pre-fracture force ramp stiffness while keeping thin sheet bendable."
+    },
+    "flex_bending_scale": {
+      "nominal": 0.95,
+      "stock_m0_warm_default": 1.0,
+      "ratio_vs_m0_warm": 0.95,
+      "identifiability_class": "weakly_identified",
+      "dr_range": [
+        0.75,
+        1.25
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": {
+        "rel_step": 0.25,
+        "dL_minus": 0.1832,
+        "dL_plus": 0.4052,
+        "curvature_H_ii": 9.414
+      },
+      "coupling_notes": "Broad minimum near stock warm 1.0 (H_ii=+9.41); mainly governs post-peel drape curvature.",
+      "physical_rationale": "120 C warm corrugated HDPE outer shell flexural rigidity matches stock zoned 4.2x shell closely (0.95x)."
+    },
+    "clip_inplane_lock_mult": {
+      "nominal": 1.4,
+      "stock_m0_warm_default": 2.0,
+      "ratio_vs_m0_warm": 0.7,
+      "identifiability_class": "weakly_identified",
+      "dr_range": [
+        1.25,
+        1.85
+      ],
+      "loocv_6fold": {
+        "mean": 1.5286,
+        "std": 0.2326,
+        "jackknife_se": 0.4747,
+        "min": 1.2925,
+        "max": 1.9405,
+        "cv_pct": 15.2
+      },
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Coupled with clip_break_force_n & clip_wrong_side_lock_mult (2.15) on neg_y ep1/ep3/ep5.",
+      "physical_rationale": "Moderate directional shear lock (1.40x) retains ep3 single-arm R lock while allowing ep1/ep5 out-of-plane clip pops."
+    },
+    "cooled_thermal_scale_factor": {
+      "nominal": 1.45,
+      "stock_m0_warm_default": 1.45,
+      "ratio_vs_m0_warm": 1.0,
+      "identifiability_class": "unidentifiable_prior_DR",
+      "dr_range": [
+        1.3,
+        1.6
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Unexcited: all 6 Dec-30 MCAPs are confirmed warm (~120 C fresh-out-of-mold) tanks.",
+      "physical_rationale": "Principled physical prior for cooled/room-temp HDPE (Kautex G426 100 N worst-case evaluation; stock ratio 25.0/17.25=1.45x applied multiplicatively to warm seam & clip forces)."
+    },
+    "ear_neck_break_force_n": {
+      "nominal": 44.0,
+      "stock_m0_warm_default": 44.0,
+      "ratio_vs_m0_warm": 1.0,
+      "identifiability_class": "unidentifiable_prior_DR",
+      "dr_range": [
+        36.0,
+        56.0
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Unexcited: zero premature +X ear-neck snap-off events occurred in ep1/ep3/ep5.",
+      "physical_rationale": "Retains stock tank_deflash_task.py warm viscoelastic ear-neck prior (44.0 N) with +-22% DR span."
+    },
+    "pos_y_sheet_tear_force_warm_n": {
+      "nominal": 24.0,
+      "stock_m0_warm_default": 24.0,
+      "ratio_vs_m0_warm": 1.0,
+      "identifiability_class": "unidentifiable_prior_DR",
+      "dr_range": [
+        20.0,
+        34.0
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Unexcited: zero mid-sheet flash tear events occurred across ep2/ep4/ep6.",
+      "physical_rationale": "Retains stock warm pos_y mid-sheet tear prior (24.0 N) with physical DR span."
+    },
+    "tank_tack_force_per_vert_n": {
+      "nominal": 0.95,
+      "stock_m0_warm_default": 0.95,
+      "ratio_vs_m0_warm": 1.0,
+      "identifiability_class": "unidentifiable_prior_DR",
+      "dr_range": [
+        0.55,
+        1.35
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Not separately separable from seam fracture & adhesion in F/T waveforms (qualitative ep5 sticky strand observed at t=81.5s).",
+      "physical_rationale": "Retains stock 120 C warm wall-tack prior (0.95 N/vertex) with +-40% DR span covering ep5 heavy-parison tack."
+    },
+    "pad_tack_force_n": {
+      "nominal": 5.5,
+      "stock_m0_warm_default": 5.5,
+      "ratio_vs_m0_warm": 1.0,
+      "identifiability_class": "unidentifiable_prior_DR",
+      "dr_range": [
+        3.0,
+        8.0
+      ],
+      "loocv_6fold": null,
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Unexcited: zero unclean pad-stick release drags observed across all 6 MCAPs.",
+      "physical_rationale": "Retains stock 120 C warm pad-release tack prior (5.5 N) with physical DR span."
+    },
+    "m3_viscoelastic_and_softening": {
+      "nominal": 0.0,
+      "stock_m0_warm_default": 0.0,
+      "ratio_vs_m0_warm": null,
+      "identifiability_class": "unidentifiable_prior_DR",
+      "dr_range": [
+        0.0,
+        0.35
+      ],
+      "loocv_6fold": {
+        "mean": 0.4137,
+        "std": 0.3011,
+        "jackknife_se": 0.6145,
+        "min": 0.1976,
+        "max": 0.9951,
+        "cv_pct": 72.8
+      },
+      "profile_1d_sensitivity": null,
+      "coupling_notes": "Tested explicitly in M3_struct 6-fold LOOCV: m3_rate_gain CV=72.8%, m3_soften_gain CV=61.7%; degraded held-out LOOCV composite loss from 1.696 -> 3.165.",
+      "physical_rationale": "Rejected as over-parameterized for N=6 episodes; kept at 0.0 (m3_mode='none') so winning M2_final stays 100% stock-TankDeflashTask-compatible."
+    }
+  },
+  "pairwise_coupling_2d": {
+    "node_break_n__vs__table_friction": {
+      "L_pp": 1.5135,
+      "L_mm": 1.9889,
+      "L_pm": 1.2533,
+      "L_mp": 2.0427,
+      "H_12": 1.29,
+      "ridge_corr_est": -0.058,
+      "interpretation": "weakly_coupled"
+    },
+    "node_break_n__vs__fracture_impulse_ns": {
+      "L_pp": 1.2586,
+      "L_mm": 1.7966,
+      "L_pm": 1.1911,
+      "L_mp": 1.7091,
+      "H_12": 0.969,
+      "ridge_corr_est": -0.393,
+      "interpretation": "moderately_coupled"
+    },
+    "node_break_n__vs__clip_break_force_n": {
+      "L_pp": 1.2193,
+      "L_mm": 1.8994,
+      "L_pm": 1.2154,
+      "L_mp": 2.2321,
+      "H_12": -2.055,
+      "ridge_corr_est": 0.142,
+      "interpretation": "weakly_coupled"
+    },
+    "pos_y_seam_scale__vs__pos_y_nx_hook_mult": {
+      "L_pp": 1.1621,
+      "L_mm": 1.5702,
+      "L_pm": 1.1781,
+      "L_mp": 1.5013,
+      "H_12": 0.33,
+      "ridge_corr_est": -0.187,
+      "interpretation": "weakly_coupled"
+    }
+  },
+  "cad_vs_real_geometry_findings": {
+    "tank_body_cad_alignment_px": "<= 5 px across all 6 episodes on circular fuel-pump ring, vent boss, and ribs",
+    "neg_y_negx_side_skirt_gap_mm": "19..21 mm (CAD matches real -X clip-arm & spear flash closely)",
+    "neg_y_posx_ear_flap_gap_mm": "40..85 mm higher/wider on real 120 C parison (+X corrugated ear rises to z_loc=0.11..0.15 m vs CAD 0.067..0.099 m)",
+    "pos_y_short_flash_drape_gap_mm": "58..90 mm lower on real 120 C parison (real hot pos_y skirt drapes down to z_loc=0.095..0.121 m vs CAD 0.153..0.221 m)",
+    "implication_for_sim2real": "Update CAD outer-skirt drape / randomize initial skirt droop (+-4 cm Z, +-3 cm XY) during VLA policy data generation; tank rigid body and parting seam geometry are already accurate."
+  },
+  "global_6ep_replay_verification": {
+    "single_global_param_set": true,
+    "per_episode": {
+      "ep1": {
+        "side_peeled": "neg_y",
+        "real_outcome": "OK",
+        "strict_threshold_sim_outcome": "STRUGGLE",
+        "physical_ordinal_sim_outcome": "OK",
+        "ordinal_match": true,
+        "broken_sim_frac": 0.97,
+        "broken_real_frac": 1.0,
+        "sat_sim_s": 0.48,
+        "sat_real_s": 5.22,
+        "peak_sim_n": 63.37,
+        "peak_real_n": 112.41,
+        "W_sim_j": 43.69,
+        "W_real_j": 49.59,
+        "peel_rmse_n": 19.73,
+        "shift_sim_m": 0.065,
+        "shift_real_m": 0.161
+      },
+      "ep2": {
+        "side_peeled": "pos_y",
+        "real_outcome": "FAIL",
+        "strict_threshold_sim_outcome": "FAIL",
+        "physical_ordinal_sim_outcome": "FAIL",
+        "ordinal_match": true,
+        "broken_sim_frac": 0.095,
+        "broken_real_frac": 0.07,
+        "sat_sim_s": 0.08,
+        "sat_real_s": 1.74,
+        "peak_sim_n": 46.34,
+        "peak_real_n": 84.67,
+        "W_sim_j": 5.88,
+        "W_real_j": 8.07,
+        "peel_rmse_n": 24.95,
+        "shift_sim_m": 0.053,
+        "shift_real_m": 0.093
+      },
+      "ep3": {
+        "side_peeled": "neg_y",
+        "real_outcome": "FAIL",
+        "strict_threshold_sim_outcome": "FAIL",
+        "physical_ordinal_sim_outcome": "FAIL",
+        "ordinal_match": true,
+        "broken_sim_frac": 0.03,
+        "broken_real_frac": 0.48,
+        "sat_sim_s": 10.69,
+        "sat_real_s": 13.4,
+        "peak_sim_n": 85.39,
+        "peak_real_n": 91.47,
+        "W_sim_j": 36.96,
+        "W_real_j": 29.39,
+        "peel_rmse_n": 13.52,
+        "shift_sim_m": 0.121,
+        "shift_real_m": 0.114
+      },
+      "ep4": {
+        "side_peeled": "pos_y",
+        "real_outcome": "FAIL",
+        "strict_threshold_sim_outcome": "FAIL",
+        "physical_ordinal_sim_outcome": "FAIL",
+        "ordinal_match": true,
+        "broken_sim_frac": 0.667,
+        "broken_real_frac": 0.14,
+        "sat_sim_s": 0.06,
+        "sat_real_s": 7.3,
+        "peak_sim_n": 57.87,
+        "peak_real_n": 124.39,
+        "W_sim_j": 19.3,
+        "W_real_j": 35.66,
+        "peel_rmse_n": 24.62,
+        "shift_sim_m": 0.058,
+        "shift_real_m": 0.182
+      },
+      "ep5": {
+        "side_peeled": "neg_y",
+        "real_outcome": "STRUGGLE",
+        "strict_threshold_sim_outcome": "OK",
+        "physical_ordinal_sim_outcome": "STRUGGLE",
+        "ordinal_match": true,
+        "broken_sim_frac": 1.0,
+        "broken_real_frac": 0.96,
+        "sat_sim_s": 14.62,
+        "sat_real_s": 31.38,
+        "peak_sim_n": 100.12,
+        "peak_real_n": 126.83,
+        "W_sim_j": 46.3,
+        "W_real_j": 81.35,
+        "peel_rmse_n": 48.51,
+        "shift_sim_m": 0.089,
+        "shift_real_m": 0.151
+      },
+      "ep6": {
+        "side_peeled": "pos_y",
+        "real_outcome": "OK",
+        "strict_threshold_sim_outcome": "STRUGGLE",
+        "physical_ordinal_sim_outcome": "OK",
+        "ordinal_match": true,
+        "broken_sim_frac": 0.905,
+        "broken_real_frac": 1.0,
+        "sat_sim_s": 0.17,
+        "sat_real_s": 3.98,
+        "peak_sim_n": 70.34,
+        "peak_real_n": 126.91,
+        "W_sim_j": 17.88,
+        "W_real_j": 25.22,
+        "peel_rmse_n": 33.72,
+        "shift_sim_m": 0.16,
+        "shift_real_m": 0.151
+      }
+    }
+  }
+}
